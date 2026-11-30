@@ -144,6 +144,9 @@ final class TerminalEditor {
                 freeLineState();
                 cleanupCallback();
                 removeHandler();
+                // Navigating away from an edited entry can leave a temporary
+                // replacement in Readline's copy when the input is cancelled.
+                mirroredEntries = null;
             }
             activeEditor = null;
             free(completedLine);

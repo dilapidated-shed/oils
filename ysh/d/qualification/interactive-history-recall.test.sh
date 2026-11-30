@@ -52,6 +52,14 @@ def terminal(shell, arguments, history):
     def send(value):
         os.write(master, value)
 
+    def cancel(prompt):
+        send(b"\x03")
+        # The Python reference can receive SIGINT before it waits in select.
+        # Repeat once if the first signal produced no terminal output.
+        if not pending and not select.select([master], [], [], 0.1)[0]:
+            send(b"\x03")
+        return expect(NEWLINE + prompt)
+
     def finish(visible_eof=True):
         nonlocal status
         send(b"\x04")
@@ -67,7 +75,7 @@ def terminal(shell, arguments, history):
         raise AssertionError("shell did not exit after terminal EOF")
 
     try:
-        yield expect, send, finish
+        yield expect, send, finish, cancel
     finally:
         if status is None:
             try:
@@ -81,7 +89,7 @@ ysh = Path(sys.argv[1]).resolve()
 history = Path("ysh.history")
 history.write_text("write -- loaded\n")
 prompt = b"ysh recall> "
-with terminal(ysh, [], history) as (expect, send, finish):
+with terminal(ysh, [], history) as (expect, send, finish, cancel):
     expect(prompt)
 
     send(UP + END + b"-edited" + ENTER)
@@ -104,8 +112,9 @@ with terminal(ysh, [], history) as (expect, send, finish):
     expect(NEWLINE + b"> ")
     send(b"write -- skipped" + ENTER)
     expect(NEWLINE + b"> ")
-    send(b"\x03")
-    cancelled = expect(NEWLINE + prompt)
+    send(b"unsubmitted")
+    expect(b"unsubmitted")
+    cancelled = cancel(prompt)
     send(b"write -- status:$?" + ENTER)
     resumed = expect(NEWLINE + b"status:1" + NEWLINE + prompt)
     assert NEWLINE + b"skipped" + NEWLINE not in cancelled + resumed, (cancelled, resumed)
@@ -121,14 +130,14 @@ else:
     osh = ysh.with_name("osh")
 history = Path("osh.history")
 history.write_text("echo from-osh\n")
-with terminal(osh, ["--norc", "-i"], history) as (expect, send, finish):
+with terminal(osh, ["--norc", "-i"], history) as (expect, send, finish, _):
     expect(b"recall> ")
     send(UP + ENTER)
     expect(NEWLINE + b"from-osh" + NEWLINE + b"recall> ")
     finish()
 assert history.read_text().splitlines() == ["echo from-osh", "echo from-osh"]
 
-with terminal(ysh, ["--norc", "-i"], Path("redirect.history")) as (expect, send, finish):
+with terminal(ysh, ["--norc", "-i"], Path("redirect.history")) as (expect, send, finish, _):
     expect(prompt)
     send(b"exec > redirected" + ENTER)
     expect(NEWLINE + prompt)
