@@ -25,6 +25,10 @@ final class CommandHistory {
     private string[] entries;
     private string previousInput;
 
+    // Entries are append-only within a storage slice. Clear and delete can
+    // replace the slice, which lets an editor decide when to resynchronize.
+    const(string)[] editorEntries() const { return entries; }
+
     void record(string line) {
         auto length = line.length;
         while (length && " \t\r\n\v\f".indexOf(line[length - 1]) >= 0) --length;

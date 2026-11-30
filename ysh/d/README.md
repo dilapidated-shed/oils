@@ -100,10 +100,15 @@ November 19 help runtime's actual Icky Lua producer and all thirteen controls pa
 The preceding reporter/shift and umask controls remain historical evidence. The
 producer uses the exact pinned compiler and private verified GCC13 support
 mounted at the original path inside a namespace with a read-only root. A clean
-same-host rebuild reproduces the current executable bytes. Interactive
-operation, full shared-shell parity, independent ai-ci acceptance and Cat Food
-delivery remain incomplete; the binary stays
-`ysh-d`.
+same-host rebuild reproduces the current executable bytes. Full shared-shell
+parity, independent ai-ci acceptance and Cat Food delivery remain incomplete.
+The binary stays `ysh-d`.
+
+An interactive stdin session uses GNU Readline for editing and history recall
+when both stdin and stdout are terminals and a compatible shared library is
+available. Redirected input or output and hosts without the library use the
+plain interactive reader. The shell owns history expansion, entries and
+persistence. Shell-aware completion and terminal job control remain partial.
 
 ## Source map
 
