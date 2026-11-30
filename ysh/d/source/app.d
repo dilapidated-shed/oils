@@ -8,7 +8,7 @@ import std.path : baseName, buildPath;
 import core.stdc.errno : ENOENT;
 import core.stdc.locale : setlocale, LC_CTYPE, LC_COLLATE;
 import core.sys.posix.pwd : getpwuid;
-import core.sys.posix.unistd : getuid;
+import core.sys.posix.unistd : getuid, isatty;
 
 import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
@@ -207,16 +207,33 @@ private void runStartupRc(Memory mem, StartupRc rc, string home) {
 
 private int runInteractiveStdin(Memory mem) {
     import yshd.io_stream : StreamReadError, readRawLine;
+    import yshd.terminal_editor : TerminalEditor;
+
+    auto editor = TerminalEditor.open(mem.inputFile, mem.outputFile);
+    scope (exit) if (editor !is null) editor.close();
 
     return executeInteractiveCommand(null, mem, (bool continuing) {
         mem.outputFile.flush();
         auto prompt = continuing ? "> " : renderInteractivePrompt(mem.interactivePrompt(), mem);
-        mem.errorFile.write(prompt);
-        mem.errorFile.flush();
         string line;
         bool eof;
-        try { line = readRawLine(mem.inputFile, eof, true, () { mem.traps.runPending(mem); }); }
-        catch (StreamReadError error) {
+        try {
+            if (editor is null) {
+                mem.errorFile.write(prompt);
+                mem.errorFile.flush();
+                line = readRawLine(mem.inputFile, eof, true, () { mem.traps.runPending(mem); });
+            } else {
+                auto input = editor.readLine(prompt, mem.history.editorEntries());
+                if (input.interrupted) {
+                    mem.outputFile.writeln();
+                    mem.outputFile.flush();
+                    mem.traps.runPending(mem, true);
+                    return InteractiveInputLine(null, false, true);
+                }
+                line = input.text;
+                eof = line is null;
+            }
+        } catch (StreamReadError error) {
             mem.diagnostic("ysh-d: I/O error (interactive input): " ~ error.msg);
             throw new ShellExit(2);
         }
@@ -409,6 +426,7 @@ int main(string[] args) {
                 return 2;
             }
         }
+        if (!commandString && sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
         if (rc.interactive && !commandString) {
             auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
             auto mem = shellMemory(args[0], argumentZero, args[sourceIndex .. $], options);

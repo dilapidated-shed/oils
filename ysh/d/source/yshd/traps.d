@@ -220,7 +220,7 @@ class TrapState {
         }
     }
 
-    void runPending(Memory mem) {
+    void runPending(Memory mem, bool readingTerminal = false) {
         if (runningSignals) return;
         runningSignals = true;
         scope (exit) runningSignals = false;
@@ -229,7 +229,8 @@ class TrapState {
             foreach (item; signalNames()) if (number == item.number) { name = item.name; break; }
             auto action = name in actions;
             if (action is null) {
-                if (number == SIGINT) throw new ShellExit(130);
+                // The editor has already discarded the interrupted input.
+                if (number == SIGINT && !readingTerminal) throw new ShellExit(130);
                 continue;
             }
             if (action.ignored) continue;
