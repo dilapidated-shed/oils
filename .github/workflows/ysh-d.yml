@@ -600,6 +600,7 @@ jobs:
             ysh/d/.build/environment-values/
             ysh/d/.build/negated-command/
             ysh/d/.build/inherited-spec/
+            !ysh/d/.build/inherited-spec/tmp/**
             ysh/d/.build/help-data/*.log
             ysh/d/.build/help-data/*.tsv
             ysh/d/.build/help-contract/paired-*.log
