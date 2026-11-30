@@ -108,7 +108,9 @@ An interactive stdin session uses GNU Readline for editing and history recall
 when both stdin and stdout are terminals and a compatible shared library is
 available. Redirected input or output and hosts without the library use the
 plain interactive reader. The shell owns history expansion, entries and
-persistence. Shell-aware completion and terminal job control remain partial.
+persistence. The `!^`, `!$`, and `!*` selectors copy original word spelling
+from the last simple command parsed in the previous entry. Shell-aware
+completion and terminal job control remain partial.
 
 ## Source map
 

@@ -14,6 +14,9 @@ import std.stdio : File, StdioException;
 import std.string : fromStringz, indexOf, split, startsWith, toStringz;
 
 import yshd.value : UsageError;
+import yshd.help_resources : historyEntryRepr = resourcePathRepr;
+import yshd.options : ShellOptions;
+import yshd.program : HistoryWordSelections, selectHistoryWords;
 
 struct HistoryExpansion {
     string line;
@@ -39,11 +42,13 @@ final class CommandHistory {
 
     // History syntax operates on a physical input line before shell parsing.
     // Inserted text is copied into the result without scanning it again.
-    HistoryExpansion expand(string line) const {
+    HistoryExpansion expand(string line, ShellOptions options) const {
         if (!entries.length || line.indexOf('!') < 0) return HistoryExpansion(line);
         string expanded;
         size_t copiedThrough;
         size_t cursor;
+        HistoryWordSelections selections;
+        bool selectedWords;
         while (cursor < line.length) {
             const start = cursor;
             const marker = line[cursor++];
@@ -60,6 +65,21 @@ final class CommandHistory {
             size_t end = cursor;
             if (line[cursor] == '!') {
                 replacement = entries[$ - 1];
+                ++end;
+            } else if ("^$*".indexOf(line[cursor]) >= 0) {
+                auto previous = entries[$ - 1];
+                if (!selectedWords) {
+                    selections = selectHistoryWords(previous, options);
+                    selectedWords = true;
+                }
+                string missing;
+                switch (line[cursor]) {
+                case '^': replacement = selections.firstArgument; missing = "No first word in "; break;
+                case '$': replacement = selections.lastWord; missing = "No last word in "; break;
+                case '*': replacement = selections.arguments; missing = "Couldn't find words in "; break;
+                default: assert(0);
+                }
+                if (replacement is null) return HistoryExpansion(line, missing ~ historyEntryRepr(previous));
                 ++end;
             } else {
                 const digits = cursor + (line[cursor] == '-');

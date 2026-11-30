@@ -24,5 +24,5 @@ compare ysh/d/qualification/interactive-syntax.test.sh 0-15 interactive-syntax 3
 compare ysh/d/qualification/interactive-heredoc.test.sh 0-12 interactive-heredoc 26
 compare ysh/d/qualification/interactive-input.test.sh 0-14 interactive-input 30
 compare ysh/d/qualification/interactive-history.test.sh 0-11 interactive-history 24
-compare ysh/d/qualification/interactive-history-expansion.test.sh 0-8 interactive-history-expansion 18
+compare ysh/d/qualification/interactive-history-expansion.test.sh 0-15 interactive-history-expansion 32
 compare ysh/d/qualification/interactive-history-recall.test.sh 0 interactive-history-recall 2

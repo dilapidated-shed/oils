@@ -130,3 +130,85 @@ history: !99: not found
     4  history
 ^D
 ## END
+
+#### selectors preserve quotes and use the same previous entry throughout a line
+write -- "echo 'first word'   \"last word\"" > session.history
+write -- 'echo !^ :: !$ :: !*' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE=session.history $[ENV.SH] --norc -i
+## STDOUT:
+! echo 'first word' :: "last word" :: 'first word'   "last word"
+
+first word :: last word :: first word last word
+^D
+## END
+
+#### selectors use the final simple command and skip its prefix assignments and redirect operands
+write -- "echo earlier | NAME=ignored echo 'retained word' > skipped tail > trailing" > session.history
+write -- 'echo !^ :: !$' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE=session.history $[ENV.SH] --norc -i
+test ! -e skipped
+test ! -e trailing
+## STDOUT:
+! echo 'retained word' :: tail
+
+retained word :: tail
+^D
+## END
+
+#### the all-arguments selector preserves intervening source bytes
+write -- 'echo first > skipped   last' > session.history
+write -- 'echo "!*"' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE=session.history $[ENV.SH] --norc -i
+test ! -e skipped
+## STDOUT:
+! echo "first > skipped   last"
+
+first > skipped   last
+^D
+## END
+
+#### selecting a saved substitution parses it without running it
+write -- 'echo $(touch executed; echo marker) tail' > session.history
+write -- 'if (false) { echo !^ }' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE=session.history $[ENV.SH] --norc -i
+test ! -e executed
+## STDOUT:
+! if (false) { echo $(touch executed; echo marker) }
+
+^D
+## END
+
+#### a previous compound command contributes the last simple command in its body
+write -- 'if (true) { echo early; echo first last }' > session.history
+write -- 'echo !*' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE=session.history $[ENV.SH] --norc -i
+## STDOUT:
+! echo first last
+
+first last
+^D
+## END
+
+#### missing arguments reject the line without executing it or changing status
+write -- 'false' 'echo should-not-run; echo !^' 'echo !*' 'echo status=$?' 'history 2' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE= $[ENV.SH] --norc -i
+## STDOUT:
+history: No first word in 'false'
+history: Couldn't find words in 'false'
+status=1
+    2  echo status=$?
+    3  history 2
+^D
+## END
+
+#### the last-word selector accepts the command name but rejects a pure assignment
+write -- 'NAME=ignored' 'echo !$' 'echo' 'echo !$' |
+  env "HOME=$[ENV.TMP]/home" YSH_HISTFILE= $[ENV.SH] --norc -i
+## STDOUT:
+history: No last word in 'NAME=ignored'
+
+! echo echo
+
+echo
+^D
+## END

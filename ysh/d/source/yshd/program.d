@@ -475,6 +475,14 @@ private class BraceRedirectError : Exception {
     this() { super("Brace expansion not allowed (try adding quotes)"); }
 }
 
+private struct HistoryWordSpan {
+    size_t start, end;
+}
+
+private final class HistoryWordTrail {
+    HistoryWordSpan[] words;
+}
+
 /// First command-language parser layer for the D translation.
 ///
 /// Oils already has a split between command parsing and YSH expression
@@ -523,6 +531,8 @@ class ProgramParser {
     private size_t nestedSyntaxRestart_ = size_t.max;
     private bool lastWordTriple_;
     private bool lastWordStatic_;
+    private HistoryWordTrail historyTrail_;
+    private size_t historySourceOffset_;
     private bool attributeScope_;
     private bool multiline_;
     private size_t lastBlockEnd_;
@@ -574,7 +584,11 @@ class ProgramParser {
         if (tryParseShellFunction(null) || tryExecuteTopLevelRedirect(null)) {
             return;
         }
-        if (tryBareDeclaration(null) || tryRetainedAssignment(null)) return;
+        if (tryBareDeclaration(null)) return;
+        if (tryRetainedAssignment(null)) {
+            if (historyTrail_ !is null) historyTrail_.words = null;
+            return;
+        }
         switch (current_.kind) {
         case TokenKind.leftBrace: parseProgram(collectBlock()); break;
         case TokenKind.leftParen: parseSubshell(null); break;
@@ -594,7 +608,8 @@ class ProgramParser {
             validateExpression(collectRhs());
             break;
         case TokenKind.returnKeyword:
-            parseReturn(null);
+            if (historyTrail_ !is null && returnMode_ != ReturnMode.functionValue) parseCommandWords();
+            else parseReturn(null);
             break;
         case TokenKind.bang:
             parseNegatedCommand(null);
@@ -610,8 +625,12 @@ class ProgramParser {
                 if (current_.kind != TokenKind.procKeyword) throw new ParseError("Expected proc after typed");
                 parseProc(null);
             } else if (current_.text == "try") {
-                advance();
-                parseBlockArgument(collectBlock(), false);
+                if (historyTrail_ !is null && (parserOptions_ is null || parserOptions_.get("parse_brace")))
+                    parseCommandWords();
+                else {
+                    advance();
+                    parseBlockArgument(collectBlock(), false);
+                }
             } else if (current_.text == "call") {
                 advance();
                 validateExpression(collectRhs());
@@ -621,7 +640,8 @@ class ProgramParser {
                     ? collectBracketedExpression("assert") : collectRhs());
             } else if (current_.text == "shopt") {
                 parsedSimple_ = true;
-                parseShopt(null);
+                if (historyTrail_ !is null) parseCommandWords();
+                else parseShopt(null);
             } else {
                 parseCommandWords();
             }
@@ -674,6 +694,7 @@ class ProgramParser {
         parsedSimple_ = current_.kind != TokenKind.breakKeyword && current_.kind != TokenKind.continueKeyword &&
             !(current_.kind == TokenKind.name && current_.text == "exit" && completeCommandWord(source_, current_));
         bool hasTyped;
+        HistoryWordSpan[] historyWords;
         while (!isEndStatement(current_.kind)) {
             if (atTypedArguments()) {
                 if (hasTyped) throw new ParseError("Unexpected second typed argument list");
@@ -685,13 +706,36 @@ class ProgramParser {
                 break;
             } else {
                 if (hasTyped) throw new ParseError("Unexpected words after typed arguments");
-                auto parts = readCommandWord(null, firstWord, firstWord ? WordUse.command : WordUse.argument);
+                auto start = current_.offset;
+                size_t end;
+                auto parts = readCommandWord(null, firstWord, firstWord ? WordUse.command : WordUse.argument,
+                    true, historyTrail_ is null ? null : &end);
+                if (historyTrail_ !is null) {
+                    string name, value;
+                    if (historyWords.length || !splitTempBinding(source_[start .. end], name, value))
+                        historyWords ~= historyWordSpan(start, end);
+                }
                 if (firstWord) {
                     attributeBlock = lastWordStatic_ && parts.length == 1 && attributeCommandName(parts[0]);
                     firstWord = false;
                 }
             }
         }
+        if (historyTrail_ !is null) historyTrail_.words = historyWords;
+    }
+
+    private HistoryWordSpan historyWordSpan(size_t start, size_t end) const {
+        return HistoryWordSpan(historySourceOffset_ + start, historySourceOffset_ + end);
+    }
+
+    private void parseHistoryFragment(string source, size_t offset, ReturnMode mode, bool attributeScope,
+            bool multiline, bool suppressTime = false) {
+        auto fragment = new ProgramParser(source, true, mode, false, parserOptions_, variableChecker_,
+            attributeScope, multiline, &spliceSyntax_);
+        fragment.historyTrail_ = historyTrail_;
+        fragment.historySourceOffset_ = historySourceOffset_ + offset;
+        fragment.suppressInitialTimeKeyword_ = suppressTime;
+        fragment.parse();
     }
 
     private void parseProgram(string source) {
@@ -703,8 +747,13 @@ class ProgramParser {
     }
 
     private void parseNestedProgram(string source, bool attributeScope, ReturnMode mode) {
-        if (trackSyntaxCursor_ && source.length && source.ptr >= source_.ptr &&
-                source.ptr + source.length <= source_.ptr + source_.length) {
+        const sourceSlice = source.length && source.ptr >= source_.ptr &&
+            source.ptr + source.length <= source_.ptr + source_.length;
+        if (historyTrail_ !is null && sourceSlice) {
+            parseHistoryFragment(source, cast(size_t)(source.ptr - source_.ptr), mode, attributeScope, multiline_);
+            return;
+        }
+        if (trackSyntaxCursor_ && sourceSlice) {
             auto nested = new ProgramParser(source, true, mode, false, parserOptions_,
                 variableChecker_, attributeScope, multiline_, &spliceSyntax_, true, ParameterWordMode.none, true,
                 documentPreview_);
@@ -1276,8 +1325,9 @@ class ProgramParser {
         }
         if (!content) throw new ParseError("Expected a command after ...");
         auto fragment = source_[start .. start + end];
-        .parseProgram(fragment, returnMode_, parserOptions_, variableChecker_, attributeScope_, true, false,
-            &spliceSyntax_, documentPreview_);
+        if (historyTrail_ !is null) parseHistoryFragment(fragment, start, returnMode_, attributeScope_, true);
+        else .parseProgram(fragment, returnMode_, parserOptions_, variableChecker_, attributeScope_, true, false,
+                &spliceSyntax_, documentPreview_);
         if (!syntaxOnly_) .executeProgram(fragment, mem, attributeScope_, true, null, false, &spliceSyntax_);
         moveTo(start + end);
         return true;
@@ -1579,6 +1629,15 @@ class ProgramParser {
         return parts[0];
     }
 
+    private string removedRedirect(size_t length) const {
+        if (historyTrail_ is null) return " ";
+        // The history trail points back into the input. Keep each subsequent
+        // word's byte offset when masking its redirects for the parser.
+        auto spaces = new char[length];
+        spaces[] = ' ';
+        return cast(string)spaces;
+    }
+
     private bool atControlFlowCommand() {
         return current_.kind == TokenKind.returnKeyword || current_.kind == TokenKind.breakKeyword ||
             current_.kind == TokenKind.continueKeyword ||
@@ -1706,7 +1765,8 @@ class ProgramParser {
             if (kind == TokenKind.shiftLeft) {
                 auto document = token.offset in scanner.documents();
                 if (document is null) throw new ParseError("expected here document");
-                commandSource ~= source_[statementStart + copiedThrough .. statementStart + begin] ~ " ";
+                commandSource ~= source_[statementStart + copiedThrough .. statementStart + begin] ~
+                    removedRedirect(document.wordEnd - begin);
                 copiedThrough = document.wordEnd;
                 if (syntaxOnly_ && !document.quoted) {
                     try { evaluateDoubleQuoted(document.body, null, QuoteContext.hereDocument); }
@@ -1730,8 +1790,9 @@ class ProgramParser {
             auto rawStart = operandStart + operandParser.current_.offset;
             auto parts = operandParser.readCommandWord(null);
             if (parts.length != 1) throw new YshError("redirect requires exactly one operand");
-            commandSource ~= source_[statementStart + copiedThrough .. statementStart + begin] ~ " ";
-            copiedThrough = operandStart + operandParser.current_.offset;
+            auto end = operandStart + operandParser.current_.offset;
+            commandSource ~= source_[statementStart + copiedThrough .. statementStart + begin] ~ removedRedirect(end - begin);
+            copiedThrough = end;
             redirects ~= Redirection(descriptor, kind, duplicate,
                 source_[statementStart + rawStart .. statementStart + copiedThrough], false, false,
                 kind == TokenKind.tripleLess && operandParser.lastWordTriple_);
@@ -1747,9 +1808,12 @@ class ProgramParser {
         if (redirectedCommand !is null) *redirectedCommand = commandSource;
 
         if (syntaxOnly_) {
-            if (strip(commandSource).length)
-                .parseProgram(commandSource, returnMode_, parserOptions_, variableChecker_, attributeScope_, multiline_,
+            if (strip(commandSource).length) {
+                if (historyTrail_ !is null) parseHistoryFragment(commandSource, statementStart, returnMode_,
+                    attributeScope_, multiline_, leadingRedirect);
+                else .parseProgram(commandSource, returnMode_, parserOptions_, variableChecker_, attributeScope_, multiline_,
                     leadingRedirect, &spliceSyntax_, documentPreview_);
+            }
             consumeStatement();
             return true;
         }
@@ -2431,6 +2495,8 @@ class ProgramParser {
     }
 
     private void parseShellDeclare(Memory mem) {
+        HistoryWordSpan[] historyWords;
+        if (historyTrail_ !is null) historyWords ~= historyWordSpan(current_.offset, lexer_.offset);
         advance();
         ShellDeclarationFlags flags;
         bool options = true;
@@ -2438,22 +2504,33 @@ class ProgramParser {
         // parsed because -A selects how its initializer keys are read.
         while (!isEndStatement(current_.kind) &&
                 (source_[current_.offset] == '-' || source_[current_.offset] == '+')) {
-            auto end = current_.offset;
+            auto start = current_.offset;
+            auto end = start;
             while (end < source_.length && !isCommandWhitespace(source_[end])) ++end;
-            auto word = source_[current_.offset .. end];
+            auto word = source_[start .. end];
             if (word == "--") {
+                if (historyTrail_ !is null) historyWords ~= historyWordSpan(start, end);
                 moveTo(end);
                 options = false;
                 break;
             }
             if (!flags.consume(word)) break;
+            if (historyTrail_ !is null) historyWords ~= historyWordSpan(start, end);
             moveTo(end);
         }
-        if (tryRetainedAssignment(mem, &flags)) return;
+        auto start = current_.offset;
+        size_t end;
+        if (tryRetainedAssignment(mem, &flags, historyTrail_ is null ? null : &end)) {
+            if (historyTrail_ !is null) historyTrail_.words = historyWords ~ historyWordSpan(start, end);
+            return;
+        }
         string[] words;
         while (!isEndStatement(current_.kind)) {
-            words ~= readCommandWord(mem, false, WordUse.assignmentBuiltin);
+            start = current_.offset;
+            words ~= readCommandWord(mem, false, WordUse.assignmentBuiltin, true, historyTrail_ is null ? null : &end);
+            if (historyTrail_ !is null) historyWords ~= historyWordSpan(start, end);
         }
+        if (historyTrail_ !is null) historyTrail_.words = historyWords;
         if (!syntaxOnly_) runShellDeclarations(words, mem, flags, options);
     }
 
@@ -2496,7 +2573,8 @@ class ProgramParser {
 
     /// Retained assignments have their own lvalues and array values. They do
     /// not turn a typed List/Dict/Eggex into a shell container.
-    private bool tryRetainedAssignment(Memory mem, const ShellDeclarationFlags* declaration = null) {
+    private bool tryRetainedAssignment(Memory mem, const ShellDeclarationFlags* declaration = null,
+            size_t* sourceEnd = null) {
         auto subEpoch = syntaxOnly_ ? 0 : mem.commandSubEpoch;
         if (current_.kind != TokenKind.name) return false;
         auto start = current_.offset;
@@ -2579,14 +2657,16 @@ class ProgramParser {
                     if (!syntaxOnly_) foreach (word; words) elements.set(to!string(nextIndex++), Value.str(word));
                 }
             }
+            if (sourceEnd !is null) *sourceEnd = lexer_.offset;
             advance(); // )
             if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after array literal");
             if (!syntaxOnly_) assignRetained(Value.shellArray(elements, isAssociative));
         } else {
             if (indexed && syntaxOnly_) parseShellArithmetic(indexSource, parserOptions_);
             string value;
+            if (sourceEnd !is null) *sourceEnd = offset;
             if (offset < source_.length && !isCommandWhitespace(source_[offset]) && !isEndStatement(current_.kind))
-                value = readScalarWord(mem).text(syntaxOnly_);
+                value = readScalarWord(mem, false, false, false, null, false, sourceEnd).text(syntaxOnly_);
             if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after shell assignment");
             if (!syntaxOnly_) {
                 if (indexed || isAssociative || (cell !is null && cell.value.kind == ValueKind.bashArrayValue)) {
@@ -5203,7 +5283,7 @@ class ProgramParser {
     }
 
     private string[] readCommandWord(Memory mem, bool assignmentPosition = false, WordUse use = WordUse.argument,
-            bool braceExpansion = true) {
+            bool braceExpansion = true, size_t* sourceEnd = null) {
         lastWordTriple_ = false;
         lastWordStatic_ = true;
         if (current_.kind == TokenKind.at) {
@@ -5214,7 +5294,7 @@ class ProgramParser {
             bool builtinSplice = source_[after .. $].startsWith("{.");
             if (spliceToken && spliceEnabled) {
                 lastWordStatic_ = false;
-                return parseArraySplice(mem);
+                return parseArraySplice(mem, sourceEnd);
             }
             if (builtinSplice && spliceEnabled)
                 throw new ParseError("Builtin word splice @{. ...} is not translated");
@@ -5233,7 +5313,7 @@ class ProgramParser {
                 readBraceWord(mem, expanded, use, assignment))
             return expanded;
         auto word = readScalarWord(mem, false, false, assignmentPosition || assignmentBuiltin,
-            null, !assignment || assignmentBuiltin);
+            null, !assignment || assignmentBuiltin, sourceEnd);
         if (syntaxOnly_) return [word.text(true)];
         return commandWordArguments(word, mem, use, assignment);
     }
@@ -5343,7 +5423,7 @@ class ProgramParser {
 
     private ShellWord readScalarWord(Memory mem, bool pattern = false, bool regex = false,
             bool literalBraces = false, BraceWordPart[]* sourceParts = null,
-            bool preserveArrays = false) {
+            bool preserveArrays = false, size_t* sourceEnd = null) {
         if (spliceSyntax_.enabled && lexer_.atParameterWordTopLevel && current_.kind == TokenKind.at &&
                 lexer_.canOpenLeadingAtExtendedGlob) throw new ParseError("Unexpected token after @()");
         auto end = current_.offset;
@@ -5430,6 +5510,7 @@ class ProgramParser {
                 throw new ParseError("Invalid quoted word part in YSH (OILS-ERR-17)");
         }
         lastWordTriple_ = tripleQuoted;
+        if (sourceEnd !is null) *sourceEnd = end;
         return result;
     }
 
@@ -6573,7 +6654,7 @@ class ProgramParser {
         }
     }
 
-    private string[] parseArraySplice(Memory mem) {
+    private string[] parseArraySplice(Memory mem, size_t* sourceEnd = null) {
         auto atOffset = current_.offset;
         advance();
         if (current_.offset != atOffset + 1) {
@@ -6584,6 +6665,7 @@ class ProgramParser {
             auto command = collectParenthesizedCommand("@ command substitution",
                 commandEnd);
             requireSpliceWordEnd(commandEnd);
+            if (sourceEnd !is null) *sourceEnd = commandEnd;
             return decodeSplitCommandOutput(captureCommandOutput(command, mem));
         }
         if (current_.kind == TokenKind.leftBracket) {
@@ -6595,6 +6677,7 @@ class ProgramParser {
             if (contents.endsWith(",")) throw new ParseError("Invalid trailing comma in @ splice");
             auto expression = "(" ~ contents ~ ")";
             requireSpliceWordEnd(expressionEnd);
+            if (sourceEnd !is null) *sourceEnd = expressionEnd;
             if (syntaxOnly_) {
                 validateExpression(expression);
                 return [""];
@@ -6602,6 +6685,7 @@ class ProgramParser {
             return spliceArray(evaluate(expression, mem));
         }
         requireSpliceWordEnd(current_.offset + current_.text.length);
+        if (sourceEnd !is null) *sourceEnd = current_.offset + current_.text.length;
         auto value = Value.nullValue();
         if (!syntaxOnly_) {
             auto cell = mem.getCell(current_.text);
@@ -7234,6 +7318,34 @@ int executeInteractiveCommand(string source, Memory mem,
 string renderInteractivePrompt(string prompt, Memory mem) {
     auto parser = new ProgramParser("", false, mem.returnMode, false, mem.options);
     return parser.evaluateParameterPrompt(prompt, mem);
+}
+
+struct HistoryWordSelections {
+    string firstArgument;
+    string lastWord;
+    string arguments;
+}
+
+/// Keep the most recent simple command's original words, as osh/history.py
+/// does with the command parser's trail. Parsing never executes a substitution.
+HistoryWordSelections selectHistoryWords(string source, ShellOptions options) {
+    auto trail = new HistoryWordTrail();
+    try {
+        auto parser = new ProgramParser(source, true, ReturnMode.shell, false, options);
+        parser.historyTrail_ = trail;
+        if (parser.current_.kind != TokenKind.eof && parser.current_.kind != TokenKind.newline)
+            parser.parseLogicalLine();
+    } catch (YshError) {
+        // The reference retains words from commands parsed before a syntax error.
+    }
+    HistoryWordSelections result;
+    auto words = trail.words;
+    if (words.length) result.lastWord = source[words[$ - 1].start .. words[$ - 1].end];
+    if (words.length > 1) {
+        result.firstArgument = source[words[1].start .. words[1].end];
+        result.arguments = source[words[1].start .. words[$ - 1].end];
+    }
+    return result;
 }
 
 void executeProcedureBody(string source, Memory mem, bool attributeScope = false, bool multiline = false,
