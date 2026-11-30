@@ -720,28 +720,54 @@ class Memory {
         return value.stringValue;
     }
 
-    string[string] childEnvironment() {
+    private YshDict childEnvironmentObject() {
         auto env = get("ENV");
         if (env.kind != ValueKind.dict) {
             throw new YshError("ENV must be a Dict");
         }
+        return env.dictValue;
+    }
 
-        string[string] result;
-        foreach (name, value; env.dictValue) {
-            // core/state.py:_FillEnvObj ignores non-Str properties rather
-            // than stringifying them or rejecting process creation.
-            if (value.kind == ValueKind.stringValue) result[name] = value.stringValue;
+    private static void visitEnvironmentStrings(YshDict env, scope void delegate(string, string) visit) {
+        // _FillEnvObj ignores non-Str properties, including an ENV property
+        // shadowing an exported Str when both environment modes are enabled.
+        foreach (name, value; env) {
+            if (value.kind == ValueKind.stringValue) visit(name, value.stringValue);
         }
-        if (!options.get("env_obj") && shellEnvironmentInitialized) result = null;
+    }
+
+    private void visitExportedStrings(scope void delegate(string, string) visit) {
         if (!options.get("no_exported")) foreach (frame; frameStack) foreach (name, cell; frame.cells) {
-            if (cell.exported && cell.value.kind == ValueKind.stringValue) result[name] = cell.value.stringValue;
+            if (cell.exported && cell.value.kind == ValueKind.stringValue) visit(name, cell.value.stringValue);
         }
-        // ENV strings overlay exported cells in ysh:upgrade. Non-Str ENV
-        // members leave those earlier exported entries intact, as _FillEnvObj does.
-        if (options.get("env_obj")) foreach (name, value; env.dictValue) {
-            if (value.kind == ValueKind.stringValue) result[name] = value.stringValue;
-        }
+    }
+
+    string[string] childEnvironment() {
+        auto env = childEnvironmentObject();
+        string[string] result;
+        auto set = (string name, string value) { result[name] = value; };
+        const useEnvObject = options.get("env_obj");
+        if (!shellEnvironmentInitialized || useEnvObject) visitEnvironmentStrings(env, set);
+        visitExportedStrings(set);
+        if (useEnvObject) visitEnvironmentStrings(env, set);
         return result;
+    }
+
+    /// GetEnv enumerates each name at its first appearance, even after a
+    /// later frame or ENV property replaces the exported value.
+    string[] completionExportNames() {
+        string[] names;
+        bool[string] seen;
+        auto append = (string name, string value) {
+            if (name in seen) return;
+            seen[name] = true;
+            names ~= name;
+        };
+        const useEnvObject = options.get("env_obj");
+        if (!shellEnvironmentInitialized && !useEnvObject) visitEnvironmentStrings(childEnvironmentObject(), append);
+        visitExportedStrings(append);
+        if (useEnvObject) visitEnvironmentStrings(childEnvironmentObject(), append);
+        return names;
     }
 
     Value get(string name) {
@@ -807,15 +833,21 @@ class Memory {
         return lookupFrame(globalFrame, name, false, found);
     }
 
-    /// Prefix expansion lists active bindings, including shadowed names.
-    /// Startup imports into shell frames participate through their cells.
-    string[] shellVariableNamesStartingWith(string prefix) {
-        import std.algorithm : sort;
+    /// Completion reads active frames in insertion order and keeps names
+    /// from both frames when a local shadows an outer binding.
+    string[] completionVariableNames(string prefix = "") {
         import std.string : startsWith;
         string[] names;
         foreach (frame; frameStack) foreach (name, cell; frame.cells) {
             if (name.startsWith(prefix)) names ~= name;
         }
+        return names;
+    }
+
+    /// Prefix expansion sorts the active bindings instead.
+    string[] shellVariableNamesStartingWith(string prefix) {
+        import std.algorithm : sort;
+        auto names = completionVariableNames(prefix);
         sort(names);
         return names;
     }

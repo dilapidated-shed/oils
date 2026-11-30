@@ -3546,10 +3546,27 @@ class ProgramParser {
         };
     }
 
-    // builtin/completion_osh.py:CompGen and core/completion.py:DynamicWordsAction.
+    private enum CompletionAction { file, directory, variable, exported }
+
+    private static CompletionAction compgenAction(string name) {
+        switch (name) {
+        case "file": return CompletionAction.file;
+        case "directory": return CompletionAction.directory;
+        case "variable": return CompletionAction.variable;
+        case "export": return CompletionAction.exported;
+        case "alias", "binding", "builtin", "command", "function", "helptopic", "job",
+                "keyword", "setopt", "shopt", "signal", "stopped", "user":
+            throw new YshError("Untranslated compgen action: " ~ name);
+        default: throw new UsageError("compgen: invalid action " ~ name);
+        }
+    }
+
+    // builtin/completion_osh.py:CompGen and core/completion.py:UserSpec.
     private int runCompgen(string[] args, Memory mem) {
+        import yshd.completion_files : completionPaths;
         string wordSource, prefix, suffix;
-        bool hasWordSource;
+        CompletionAction[] actions;
+        bool hasWordSource, defaultFiles, fallbackDirectories, extraDirectories;
         size_t index;
         for (; index < args.length; ++index) {
             auto arg = args[index];
@@ -3568,42 +3585,82 @@ class ProgramParser {
                     break;
                 case 'o':
                     if (++index >= args.length) break;
+                    auto enabled = arg[0] == '-';
                     switch (args[index]) {
                     case "bashdefault", "filenames", "nospace": break;
-                    case "default", "dirnames", "plusdirs":
-                        throw new YshError("Untranslated compgen option: " ~ args[index]);
+                    case "default": defaultFiles = enabled; break;
+                    case "dirnames": fallbackDirectories = enabled; break;
+                    case "plusdirs": extraDirectories = enabled; break;
                     default: throw new UsageError("compgen: invalid option " ~ args[index]);
                     }
                     break;
-                case 'A', 'F', 'C', 'X', 'a', 'b', 'c', 'd', 'e', 'f', 'j', 'k', 'u', 'v':
+                case 'A':
+                    if (++index >= args.length) throw new UsageError("compgen: expected argument to -A");
+                    actions ~= compgenAction(args[index]);
+                    break;
+                case 'd': actions ~= CompletionAction.directory; break;
+                case 'e': actions ~= CompletionAction.exported; break;
+                case 'f': actions ~= CompletionAction.file; break;
+                case 'v': actions ~= CompletionAction.variable; break;
+                case 'F', 'C', 'X', 'a', 'b', 'c', 'j', 'k', 'u':
                     throw new YshError("Untranslated compgen flag: -" ~ flag);
                 default: throw new UsageError("compgen: invalid flag -" ~ flag);
                 }
             }
         }
-        if (!hasWordSource) throw new UsageError("compgen: no actions defined in completion");
+        if (!actions.length && !hasWordSource && !defaultFiles && !fallbackDirectories)
+            throw new UsageError("compgen: no actions defined in completion");
         auto toComplete = index < args.length ? args[index] : "";
 
         // Parse the entire argument before evaluating any substitutions.
         try {
-            auto syntax = new ProgramParser("", true, returnMode_, false, mem.options);
-            syntax.evaluateDoubleQuoted(wordSource, null, QuoteContext.plugin);
+            if (hasWordSource) {
+                auto syntax = new ProgramParser("", true, returnMode_, false, mem.options);
+                syntax.evaluateDoubleQuoted(wordSource, null, QuoteContext.plugin);
+            }
         } catch (YshError error) {
             throw new UsageError("compgen: " ~ error.msg);
         }
 
-        string expanded;
-        try {
-            auto evaluator = new ProgramParser("", false, returnMode_, false, mem.options);
-            expanded = evaluator.evaluateDoubleQuoted(wordSource, mem, QuoteContext.plugin);
-        } catch (FatalRuntimeError error) {
-            mem.writeDiagnostic("ysh-d: compgen: " ~ error.msg);
-            return 1;
-        } catch (Errexit error) {
-            mem.writeDiagnostic("ysh-d: compgen: " ~ error.diagnostic);
-            return 1;
+        bool matched;
+        void emit(string[] candidates, bool decorate) {
+            foreach (candidate; candidates) {
+                if (!candidate.startsWith(toComplete)) continue;
+                if (decorate) mem.outputFile.writeln(prefix, candidate, suffix);
+                else mem.outputFile.writeln(candidate);
+                matched = true;
+            }
         }
+        foreach (action; actions) {
+            final switch (action) {
+            case CompletionAction.file: emit(completionPaths(toComplete, false), true); break;
+            case CompletionAction.directory: emit(completionPaths(toComplete, true), true); break;
+            case CompletionAction.variable: emit(mem.completionVariableNames(), true); break;
+            case CompletionAction.exported: emit(mem.completionExportNames(), true); break;
+            }
+        }
+        // The -W action runs after named/short actions, even if it was specified first.
+        if (hasWordSource) {
+            try { emit(compgenWords(wordSource, mem), true); }
+            catch (FatalRuntimeError error) {
+                mem.writeDiagnostic("ysh-d: compgen: " ~ error.msg);
+                return 1;
+            } catch (Errexit error) {
+                mem.writeDiagnostic("ysh-d: compgen: " ~ error.diagnostic);
+                return 1;
+            }
+        }
+        // Extra and fallback path actions are emitted without -P/-S.
+        const useFallback = !matched;
+        if (extraDirectories) emit(completionPaths(toComplete, true), false);
+        if (useFallback && defaultFiles) emit(completionPaths(toComplete, false), false);
+        if (useFallback && fallbackDirectories) emit(completionPaths(toComplete, true), false);
+        return matched ? 0 : 1;
+    }
 
+    private string[] compgenWords(string wordSource, Memory mem) {
+        auto evaluator = new ProgramParser("", false, returnMode_, false, mem.options);
+        auto expanded = evaluator.evaluateDoubleQuoted(wordSource, mem, QuoteContext.plugin);
         string ifs = " \t\n";
         if (auto cell = mem.findDynamicCell("IFS")) {
             if (cell.value.kind != ValueKind.stringValue) {
@@ -3613,13 +3670,7 @@ class ProgramParser {
             ifs = cell.value.stringValue;
         }
         import yshd.split : splitWords;
-        int status = 1;
-        foreach (candidate; splitWords(expanded, ifs)) {
-            if (!candidate.startsWith(toComplete)) continue;
-            mem.outputFile.writeln(prefix, candidate, suffix);
-            status = 0;
-        }
-        return status;
+        return splitWords(expanded, ifs);
     }
 
     private void flushBuiltinOutput(Memory mem, string builtinName, bool reportErrors) {
