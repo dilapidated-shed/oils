@@ -209,7 +209,8 @@ private int runInteractiveStdin(Memory mem) {
     import yshd.io_stream : StreamReadError, readRawLine;
     import yshd.terminal_editor : TerminalEditor;
 
-    auto editor = TerminalEditor.open(mem.inputFile, mem.outputFile);
+    TerminalEditor editor;
+    bool triedEditor;
     scope (exit) if (editor !is null) editor.close();
 
     return executeInteractiveCommand(null, mem, (bool continuing) {
@@ -218,12 +219,20 @@ private int runInteractiveStdin(Memory mem) {
         string line;
         bool eof;
         try {
-            if (editor is null) {
+            auto inputFile = mem.inputFile;
+            auto outputFile = mem.outputFile;
+            // An exec redirection can change the descriptors between prompts.
+            auto terminal = TerminalEditor.supports(inputFile, outputFile);
+            if (terminal && !triedEditor) {
+                editor = TerminalEditor.open();
+                triedEditor = true;
+            }
+            if (!terminal || editor is null) {
                 mem.errorFile.write(prompt);
                 mem.errorFile.flush();
-                line = readRawLine(mem.inputFile, eof, true, () { mem.traps.runPending(mem); });
+                line = readRawLine(inputFile, eof, true, () { mem.traps.runPending(mem); });
             } else {
-                auto input = editor.readLine(prompt, mem.history.editorEntries());
+                auto input = editor.readLine(inputFile, outputFile, prompt, mem.history.editorEntries());
                 if (input.interrupted) {
                     mem.outputFile.writeln();
                     mem.outputFile.flush();

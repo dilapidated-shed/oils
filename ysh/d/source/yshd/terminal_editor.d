@@ -36,15 +36,17 @@ final class TerminalEditor {
     private PendingSignal pendingSignal;
     private ReadlineAction clearHistory;
     private AddHistory addHistory;
+    private FILE** inputStream, outputStream;
     private const(string)[] mirroredEntries;
-    private int descriptor;
     private bool complete;
     private char* completedLine;
 
-    static TerminalEditor open(File input, File output) {
+    static bool supports(File input, File output) {
         auto descriptor = input.fileno();
-        if (descriptor >= FD_SETSIZE || !isatty(descriptor) || !isatty(output.fileno())) return null;
+        return descriptor < FD_SETSIZE && isatty(descriptor) && isatty(output.fileno());
+    }
 
+    static TerminalEditor open() {
         // Keep the D executable usable in batch mode and on hosts that lack
         // GNU Readline. An absent library leaves the plain interactive reader.
         foreach (name; ["libreadline.so.8", "libreadline.so.7", "libreadline.so"]) {
@@ -52,14 +54,13 @@ final class TerminalEditor {
             if (library is null) continue;
             auto editor = new TerminalEditor;
             editor.library = library;
-            editor.descriptor = descriptor;
-            if (editor.bind(input, output)) return editor;
+            if (editor.bind()) return editor;
             dlclose(library);
         }
         return null;
     }
 
-    private bool bind(File input, File output) {
+    private bool bind() {
         installHandler = cast(InstallHandler)dlsym(library, "rl_callback_handler_install");
         removeHandler = cast(ReadlineAction)dlsym(library, "rl_callback_handler_remove");
         readCharacter = cast(ReadlineAction)dlsym(library, "rl_callback_read_char");
@@ -69,8 +70,8 @@ final class TerminalEditor {
         pendingSignal = cast(PendingSignal)dlsym(library, "rl_pending_signal");
         clearHistory = cast(ReadlineAction)dlsym(library, "clear_history");
         addHistory = cast(AddHistory)dlsym(library, "add_history");
-        auto inputStream = cast(FILE**)dlsym(library, "rl_instream");
-        auto outputStream = cast(FILE**)dlsym(library, "rl_outstream");
+        inputStream = cast(FILE**)dlsym(library, "rl_instream");
+        outputStream = cast(FILE**)dlsym(library, "rl_outstream");
         auto name = cast(const(char)**)dlsym(library, "rl_readline_name");
         auto catchSignals = cast(int*)dlsym(library, "rl_catch_signals");
         auto persistentSignals = cast(int*)dlsym(library, "rl_persistent_signal_handlers");
@@ -78,8 +79,6 @@ final class TerminalEditor {
         if (!installHandler || !removeHandler || !readCharacter || !freeLineState || !cleanupCallback ||
             !checkSignals || !pendingSignal || !clearHistory || !addHistory || !inputStream ||
             !outputStream || !name || !catchSignals || !persistentSignals || !inhibitCompletion) return false;
-        *inputStream = input.getFP();
-        *outputStream = output.getFP();
         *name = "oils";
         // Readline restores the tty and forwards signals to the shell's
         // existing actions. Dispatch them even between keyboard reads.
@@ -113,7 +112,7 @@ final class TerminalEditor {
         activeEditor.removeHandler();
     }
 
-    private bool waitForInput() {
+    private bool waitForInput(int descriptor) {
         // Atomically unblock signals while waiting. Ctrl-C can arrive after
         // the pending check and the kernel can also discard the typed bytes.
         sigset_t blocked, previous;
@@ -129,9 +128,12 @@ final class TerminalEditor {
         return count > 0;
     }
 
-    TerminalLine readLine(string prompt, const(string)[] entries) {
+    TerminalLine readLine(File input, File output, string prompt, const(string)[] entries) {
         assert(activeEditor is null);
         synchronizeHistory(entries);
+        *inputStream = input.getFP();
+        *outputStream = output.getFP();
+        auto descriptor = input.fileno();
         activeEditor = this;
         complete = false;
         completedLine = null;
@@ -149,7 +151,7 @@ final class TerminalEditor {
         }
 
         while (!complete) {
-            auto ready = waitForInput();
+            auto ready = waitForInput(descriptor);
             checkSignals();
             if (TrapState.interruptSignal()) return TerminalLine(null, true);
             if (ready) readCharacter();

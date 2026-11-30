@@ -52,10 +52,11 @@ def terminal(shell, arguments, history):
     def send(value):
         os.write(master, value)
 
-    def finish():
+    def finish(visible_eof=True):
         nonlocal status
         send(b"\x04")
-        expect(b"^D" + NEWLINE)
+        if visible_eof:
+            expect(b"^D" + NEWLINE)
         while time.monotonic() < deadline:
             pid, result = os.waitpid(child, os.WNOHANG)
             if pid:
@@ -126,5 +127,14 @@ with terminal(osh, ["--norc", "-i"], history) as (expect, send, finish):
     expect(NEWLINE + b"from-osh" + NEWLINE + b"recall> ")
     finish()
 assert history.read_text().splitlines() == ["echo from-osh", "echo from-osh"]
+
+with terminal(ysh, ["--norc", "-i"], Path("redirect.history")) as (expect, send, finish):
+    expect(prompt)
+    send(b"exec > redirected" + ENTER)
+    expect(NEWLINE + prompt)
+    send(b"write -- after-redirect" + ENTER)
+    expect(NEWLINE + prompt)
+    finish(visible_eof=False)
+assert Path("redirected").read_bytes() == b"after-redirect\n^D\n"
 ''' $[ENV.SH]
 ## stdout-json: ""
