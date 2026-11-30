@@ -18,4 +18,10 @@ proc compare (fixture, range, name, count) {
 compare spec/builtin-completion.test.sh 40-41 compgen-split 4
 compare spec/builtin-completion.test.sh 43-43 compgen-runtime-error 2
 compare spec/builtin-completion.test.sh 45-45 compgen-empty 2
+compare spec/builtin-completion.test.sh 5-5 compgen-invalid-action 2
+compare spec/builtin-completion.test.sh 10-18 compgen-paths-and-names-original 18
+compare spec/builtin-completion.test.sh 23-24 compgen-action-paths-original 4
+compare spec/builtin-completion.test.sh 32-34 compgen-fallback-original 6
 compare ysh/d/qualification/compgen.test.sh 0-13 compgen-word-list 28
+compare ysh/d/qualification/compgen-files.test.sh 0-9 compgen-files 20
+compare ysh/d/qualification/compgen-names.test.sh 0-5 compgen-names 12

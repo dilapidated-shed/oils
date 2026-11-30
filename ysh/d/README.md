@@ -91,8 +91,10 @@ Native defaults embed the original generated data; explicit file and ZIP routes
 retain their separate Python-reference compatibility contract. Main `--help`
 preserves the reference's buffered completion behavior, including status 0 for
 a failed final small-output drain and status 2 for a write failure in the body.
-The next measured ordinary builtin gap is `compgen -W 'first second' ''`: D
-returns 3 while both original reference modes return the two words.
+
+Native `compgen` generates word-list, file, directory, variable, and environment
+name candidates. It preserves action order and duplicate matches. Directory
+fallbacks and extra directory matches follow the original completion rules.
 
 The October 27 checkpoint's 39 CLI/module suites, 38 library suites, original
 owner smoke and producer controls remain historical evidence. The final
