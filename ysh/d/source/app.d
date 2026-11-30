@@ -249,7 +249,7 @@ private int runInteractiveStdin(Memory mem) {
         // A partial line without LF is only returned after the descriptor
         // reaches EOF. The parser still gets to evaluate that last line.
         if (line.length && line[$ - 1] != '\n') eof = true;
-        auto expansion = mem.history.expand(line);
+        auto expansion = mem.history.expand(line, mem.options);
         if (expansion.error !is null) {
             mem.outputFile.writeln("history: ", expansion.error);
             return InteractiveInputLine(null, eof, true);
