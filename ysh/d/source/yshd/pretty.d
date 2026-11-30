@@ -3,12 +3,15 @@ module yshd.pretty;
 import std.algorithm : max;
 import std.array : replicate;
 import std.conv : to;
+import std.format : format;
 import std.math : isFinite, isNaN;
 import std.string : indexOf;
 import std.utf : toUTF32;
-import yshd.io_ysh : encodeBString, encodeJsonString, utf8ScalarLength;
+import yshd.io_ysh : encodeBString, encodeJ8String, utf8ScalarLength;
 import yshd.libc_text : wchar_t, wcswidth, winsize, ioctl, TIOCGWINSZ;
-import yshd.value : Value, ValueKind, kindName, stringify;
+import yshd.state : Cell;
+import yshd.traps : shellQuote;
+import yshd.value : Value, ValueKind, kindName, shellArrayKeys, stringify;
 
 /// display/pretty.py's measured document algebra. Suffix measures let groups
 /// choose a layout without rescanning or guessing the enclosing value's width.
@@ -81,9 +84,9 @@ private Doc joined(Doc[] items, string separator = ",", string spacing = " ") {
     }
     return concat(result);
 }
-private Doc surrounded(string left, Doc child, string right) {
+private Doc surrounded(string left, Doc child, string right, string spacing = "", size_t indentation = 4) {
     return wrap(DocKind.group, concat([text(left),
-        wrap(DocKind.indent, concat([lineBreak(""), child]), 4),
+        wrap(DocKind.indent, concat([lineBreak(spacing), child]), indentation),
         lineBreak(""), text(right)]));
 }
 private Doc tabular(Doc[] items) {
@@ -167,6 +170,21 @@ private bool identifier(string value) {
     return value.length != 0;
 }
 
+private Doc shellArray(Value value) {
+    auto label = "(" ~ kindName(value);
+    auto elements = value.shellContainer;
+    if (!elements.length) return text(label ~ ")");
+
+    bool associative = value.kind == ValueKind.bashAssocValue;
+    Doc[] entries;
+    foreach (key; shellArrayKeys(value)) {
+        auto index = associative ? shellQuote(key) : key;
+        auto element = elements.find(key).stringValue;
+        entries ~= text("[" ~ index ~ "]=" ~ shellQuote(element));
+    }
+    return surrounded(label, joined(entries, ""), ")", " ");
+}
+
 private class ValueEncoder {
     bool[Object] visiting;
     Doc encode(Value value) {
@@ -202,19 +220,20 @@ private class ValueEncoder {
                 wrap(DocKind.indent, concat([lineBreak(" "), joined([
                     text(to!string(value.rangeLower)), text("..<"), text(to!string(upper))], "", " ")]), 4),
                 lineBreak(""), text(")")]));
+        case ValueKind.bashArrayValue: case ValueKind.bashAssocValue:
+            return shellArray(value);
+        case ValueKind.eggexValue:
+            return text(format("<Eggex 0x%x>", cast(size_t)cast(void*)value.regexValue));
         case ValueKind.sliceValue:
         case ValueKind.functionValue:
         case ValueKind.procValue:
         case ValueKind.placeValue:
-        case ValueKind.eggexValue:
         case ValueKind.matchValue:
         case ValueKind.expressionValue:
         case ValueKind.commandValue:
         case ValueKind.builtinFunctionValue:
         case ValueKind.builtinProcValue:
         case ValueKind.boundFunctionValue:
-        case ValueKind.bashArrayValue:
-        case ValueKind.bashAssocValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
             // IDs and terminal styles await the rest of the value/display model.
@@ -247,18 +266,20 @@ string prettyValue(Value value, size_t width = 80) {
 /// notation. Share measured layout with ordinary printing.
 private Doc asdlRecord(string name, Doc[] fields) {
     if (!fields.length) return text("(" ~ name ~ ")");
-    return wrap(DocKind.group, concat([text("(" ~ name),
-        wrap(DocKind.indent, concat([lineBreak(" "), joined(fields, "", " ")]), 4),
-        lineBreak(""), text(")")]));
+    return surrounded("(" ~ name, joined(fields, ""), ")", " ", 2);
 }
 
 private class AsdlEncoder {
     bool[Object] active;
     private Doc leaf(string value) {
-        bool plain = value.length != 0;
+        bool plain = value.length != 0 && value != "true" && value != "false" && value != "null";
         foreach (ch; value) if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                 (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '/' || ch == '-')) plain = false;
-        return text(plain ? value : encodeJsonString(value));
+        auto encoded = plain ? value : encodeJ8String(value);
+        auto doc = text(encoded);
+        // HNodeEncoder treats its encoded leaves as byte-width text.
+        doc.measure.flat = encoded.length;
+        return doc;
     }
     private Doc record(string name, Doc[] fields) {
         return asdlRecord(name, fields);
@@ -270,6 +291,16 @@ private class AsdlEncoder {
         case ValueKind.integer: return record("value.Int", [text("i:" ~ stringify(value))]);
         case ValueKind.floating: return record("value.Float", [text("f:" ~ stringify(value))]);
         case ValueKind.stringValue: return record("value.Str", [concat([text("s:"), leaf(value.stringValue)])]);
+        case ValueKind.stdinValue: return text("(value.Stdin)");
+        case ValueKind.bashArrayValue: case ValueKind.bashAssocValue:
+            auto keys = shellArrayKeys(value);
+            Doc[] items;
+            foreach (key; keys) items ~= [leaf(key), leaf(value.shellContainer.find(key).stringValue)];
+            auto map = items.length ? surrounded("{", joined(items, ""), "}", "", 2) : text("{}");
+            Doc[] fields = [concat([text("d:"), map])];
+            if (value.kind == ValueKind.bashArrayValue)
+                fields ~= text("max_index:" ~ (keys.length ? keys[$ - 1] : "-1"));
+            return record("value." ~ kindName(value), fields);
         case ValueKind.list:
             Object identity = value.listValue;
             if (identity in active) return text("...");
@@ -299,9 +330,11 @@ string asdlValue(Value value, size_t width = 80) {
     return render((new AsdlEncoder()).encode(value), width);
 }
 
-string prettyCell(string name, Value value, bool readOnly, size_t width = 80) {
-    auto doc = asdlRecord("Cell", [text("exported:F"), text("readonly:" ~ (readOnly ? "T" : "F")),
-        text("nameref:F"), concat([text("val:"), (new AsdlEncoder()).encode(value)])]);
+string prettyCell(string name, Cell cell, size_t width = 80) {
+    auto val = cell.shellUndefined ? text("(value.Undef)") : (new AsdlEncoder()).encode(cell.value);
+    auto doc = asdlRecord("Cell", [text("exported:" ~ (cell.exported ? "T" : "F")),
+        text("readonly:" ~ (cell.readOnly ? "T" : "F")),
+        text("nameref:" ~ (cell.nameRef ? "T" : "F")), concat([text("val:"), val])]);
     // Pp writes the name before invoking the ASDL printer, whose column starts
     // at zero. It therefore does not subtract the prefix from max_width.
     return name ~ " = " ~ render(doc, width);

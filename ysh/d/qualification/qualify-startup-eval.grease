@@ -1,0 +1,27 @@
+#!/usr/bin/env grease
+set -eu -o pipefail
+var root = $(realpath "$(dirname "$0")/../../..")
+cd "$root"
+var output = "$root/ysh/d/.build/startup-eval"
+
+proc compare (fixture, range, name, count) {
+  env "PYTHONPATH=$root:$root/vendor" python2.7 "$root/test/sh_spec.py" --details --range "$range" --timeout=3 \
+    --tmp-env "$output/tmp/$name" \
+    --path-env "$root/spec/bin:$[ENV.PATH]" \
+    --env-pair LC_ALL=C.UTF-8 --env-pair "REPO_ROOT=$root" \
+    --tsv-output "$output/$name.tsv" \
+    "$root/$fixture" "$root/ysh/d/.build/ysh-d" "$root/bin/ysh"
+  var actual = $(grep -Ec '	(ysh-d|ysh)	pass$' "$output/$name.tsv")
+  test "$actual" -eq "$count"
+}
+
+compare spec/ysh-usage.test.sh 1 startup-rcfile-original 2
+compare spec/ysh-usage.test.sh 4-9 startup-eval-original 12
+compare ysh/d/qualification/startup-eval.test.sh 0-10 startup-eval 22
+compare ysh/d/qualification/startup-rcfile.test.sh 0-17 startup-rcfile 36
+compare ysh/d/qualification/startup-rc-discovery.test.sh 0-14 startup-rc-discovery 30
+compare ysh/d/qualification/interactive-syntax.test.sh 0-15 interactive-syntax 32
+compare ysh/d/qualification/interactive-heredoc.test.sh 0-12 interactive-heredoc 26
+compare ysh/d/qualification/interactive-input.test.sh 0-14 interactive-input 30
+compare ysh/d/qualification/interactive-history.test.sh 0-11 interactive-history 24
+compare ysh/d/qualification/interactive-history-expansion.test.sh 0-8 interactive-history-expansion 18

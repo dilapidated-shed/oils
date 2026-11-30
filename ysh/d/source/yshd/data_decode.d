@@ -106,7 +106,7 @@ private class Decoder {
                 if (quote != '\'' || !bytes) throw error("Byte escapes not allowed in Unicode strings");
                 output ~= cast(char)hex(2);
                 break;
-            case 'u':
+            case 'u': case 'U':
                 uint code;
                 if (quote == '\'') {
                     if (position == source.length || source[position++] != '{')
@@ -122,6 +122,7 @@ private class Decoder {
                     if (code > 0x10ffff) throw error("Code point can't be greater than U+10ffff");
                     if (code >= 0xd800 && code < 0xe000) throw error("Unicode escape is in the surrogate range");
                 } else {
+                    if (ch != 'u') throw error("Bad backslash escape in string");
                     code = hex(4);
                     if (code >= 0xd800 && code <= 0xdbff && position + 6 <= source.length &&
                             source[position .. position + 2] == "\\u") {
@@ -145,6 +146,89 @@ private class Decoder {
         }
         end = position;
         throw error("Unexpected EOF while lexing string");
+    }
+
+    private static bool lineSpace(char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\r';
+    }
+
+    private void skipLineSpace() {
+        while (position < source.length && lineSpace(source[position])) ++position;
+    }
+
+    private size_t lineQuoteWidth() {
+        auto ch = source[position];
+        if (ch == '"' || ch == '\'') return 1;
+        if (position + 1 == source.length) return 0;
+        auto next = source[position + 1];
+        return (ch == 'j' && next == '"') ||
+            ((ch == 'b' || ch == 'u') && next == '\'') ? 2 : 0;
+    }
+
+    private string lineString(size_t width) {
+        start = position;
+        bool bytes = width == 2 && source[position] == 'b';
+        position += width - 1;
+        return stringToken(source[position], bytes);
+    }
+
+    private string unquotedLine() {
+        auto first = position;
+        auto last = first;
+        while (position < source.length && source[position] != '\n') {
+            if (lineSpace(source[position])) {
+                skipLineSpace();
+                continue;
+            }
+            auto width = lineQuoteWidth();
+            if (width) {
+                // Embedded quoted tokens are validated but kept verbatim.
+                lineString(width);
+            } else {
+                // Consume a literal token as a unit. For example, the j in
+                // abcj"..." belongs to the literal token abcj.
+                start = position;
+                do {
+                    end = position + 1;
+                    if (cast(ubyte) source[position] < 32)
+                        throw error("J8 Lines can't have unescaped ASCII control chars");
+                    auto length = utf8ScalarLength(source, position);
+                    if (!length) throw error("Invalid UTF-8 in J8 string literal");
+                    position += length;
+                } while (position < source.length && !lineSpace(source[position]) &&
+                    source[position] != '\n' && source[position] != '"' && source[position] != '\'');
+            }
+            last = position;
+        }
+        return source[first .. last];
+    }
+
+    string[] parseLines() {
+        string[] result;
+        while (position < source.length) {
+            skipLineSpace();
+            if (position == source.length) break;
+            if (source[position] != '\n') {
+                auto width = lineQuoteWidth();
+                if (width) {
+                    auto word = lineString(width);
+                    skipLineSpace();
+                    if (position < source.length && source[position] != '\n') {
+                        start = position;
+                        end = position + 1;
+                        throw error("Unexpected text after J8 Line");
+                    }
+                    result ~= word;
+                } else {
+                    result ~= unquotedLine();
+                }
+            }
+            if (position < source.length) {
+                ++position;
+                ++line;
+            }
+        }
+        return result;
     }
 
     private static bool digit(char c) { return c >= '0' && c <= '9'; }
@@ -296,18 +380,28 @@ Value decodeDataValue(string source, bool j8 = false) {
     return (new Decoder(source, j8)).parse();
 }
 
+string[] decodeJ8Lines(string source) {
+    import std.string : indexOf;
+    // The reference lexer treats raw NUL as end of input. Escaped byte
+    // strings can still produce NUL in a decoded word.
+    auto end = source.indexOf('\0');
+    if (end >= 0) source = source[0 .. end];
+    return (new Decoder(source, true)).parseLines();
+}
+
 unittest {
     import yshd.value : repr;
     assert(repr(decodeDataValue(` {"x": [true, null, -1, 2.5], "x": "last"} `)) == `{"x": "last"}`);
     assert(decodeDataValue(`"\ud83e\udd26"`).stringValue == "🤦");
     assert(decodeDataValue(`"\ud83e"`).stringValue == "\xed\xa0\xbe");
     assert(decodeDataValue(`b'\yff\u{3bc}' # comment`, true).stringValue == "\xffμ");
-    foreach (bad; [`[1,]`, `{"x":0,}`, `truex`, `01`, `1.`, `1e`, `1]`, `"\'"`, `"\u{1}"`, `9223372036854775808`, "\"\xff\""]) {
+    assert(decodeDataValue(`b'\yff\U{3bc}'`, true).stringValue == "\xffμ");
+    foreach (bad; [`[1,]`, `{"x":0,}`, `truex`, `01`, `1.`, `1e`, `1]`, `"\'"`, `"\u{1}"`, `"\U03bc"`, `9223372036854775808`, "\"\xff\""]) {
         bool failed;
         try { decodeDataValue(bad); } catch (DataDecodeError e) { failed = true; }
         assert(failed, bad);
     }
-    foreach (bad; [`u'\yff'`, `'\u{d800}'`, `b'\x41'`, `u'\u0041'`]) {
+    foreach (bad; [`u'\yff'`, `'\u{d800}'`, `'\U{d800}'`, `'\U{110000}'`, `b'\x41'`, `u'\u0041'`, `j"\U03bc"`]) {
         bool failed;
         try { decodeDataValue(bad, true); } catch (DataDecodeError e) { failed = true; }
         assert(failed, bad);

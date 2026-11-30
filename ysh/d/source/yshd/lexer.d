@@ -94,7 +94,13 @@ enum TokenKind {
     dollar,
     question,
     semicolon,
+    extendedGlobOpen,
+    extendedGlobPipe,
+    extendedGlobClose,
+    parameterSlash,
 }
+
+enum ParameterWordMode { none, argument, replacementPattern, nonemptyReplacementPattern }
 
 struct Token {
     TokenKind kind;
@@ -117,6 +123,26 @@ struct HereDocument {
     bool quoted;
     bool stripTabs;
 }
+
+// Interactive lookahead can find a missing body before the parser accepts its
+// header. Keep the first missing body's start in the original input.
+final class HereDocumentPreview {
+    private string input_;
+    private size_t missingAfter_ = size_t.max;
+
+    this(string input) { input_ = input; }
+
+    void recordMissing(string source, size_t bodyStart) {
+        if (source.ptr < input_.ptr || source.ptr + source.length > input_.ptr + input_.length) return;
+        auto start = cast(size_t)(source.ptr - input_.ptr) + bodyStart;
+        if (start < missingAfter_) missingAfter_ = start;
+    }
+
+    bool missingThrough(size_t end) const { return missingAfter_ <= end; }
+    bool missingBefore(size_t end) const { return missingAfter_ < end; }
+}
+
+enum missingHereDocument = "Couldn't find terminator for here document";
 
 bool asciiDigit(char c) {
     return c >= '0' && c <= '9';
@@ -150,11 +176,14 @@ class Lexer {
     private bool emitNewlines_;
     private bool recognizeHereDocuments_;
     private ShellOptions options_;
+    private ParameterWordMode parameterWordMode_;
     bool expressionStrings;
+    bool extendedGlobEnabled;
     // The command parser enables this only for the ... and/or production.
     // Source bytes and offsets stay intact; only emitted newline tokens change.
     bool multiline;
     private size_t newlineState_;
+    private size_t newlineErrorOffset_;
     private bool commandStart_ = true;
     private bool expressionCommand_;
     private bool bracketArguments_;
@@ -167,19 +196,27 @@ class Lexer {
         bool expression;
         bool conditional;
         bool multiline;
+        bool extendedGlob;
+        bool shellCommands;
     }
     private Boundary[] boundaries_;
     private Token previousToken_;
     private HereDocument[] pendingDocuments_;
     private size_t priorDocumentEnd_;
+    private HereDocumentPreview documentPreview_;
     HereDocument[size_t] hereDocuments;
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
-            ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0) {
+            ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
+            bool extendedGlobEnabled = true, ParameterWordMode parameterWordMode = ParameterWordMode.none,
+            HereDocumentPreview documentPreview = null) {
         input_ = input;
         emitNewlines_ = emitNewlines;
         recognizeHereDocuments_ = recognizeHereDocuments;
         options_ = options;
+        parameterWordMode_ = parameterWordMode;
+        documentPreview_ = documentPreview;
+        this.extendedGlobEnabled = extendedGlobEnabled;
         expressionStrings = !emitNewlines;
         assert(startOffset <= input.length);
         position_ = startOffset;
@@ -189,6 +226,37 @@ class Lexer {
     }
 
     @property size_t offset() const { return position_; }
+    @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
+
+    @property bool inExtendedGlobArm() const {
+        return boundaries_.length != 0 && boundaries_[$ - 1].extendedGlob;
+    }
+
+    @property bool atParameterWordTopLevel() const {
+        return parameterWordMode_ != ParameterWordMode.none && !boundaries_.length;
+    }
+
+    // A leading @ is ambiguous until the command parser has committed to
+    // the current logical line's parse_at option. Let it resolve the @
+    // that was already read by lookahead when the preceding line finished.
+    @property bool canOpenLeadingAtExtendedGlob() const {
+        return (inExtendedGlobArm || atParameterWordTopLevel || extendedGlobWordMode()) &&
+            previousToken_.kind == TokenKind.at && previousToken_.offset + 1 == position_ && startsWith("(");
+    }
+
+    Token openLeadingAtExtendedGlob() {
+        assert(canOpenLeadingAtExtendedGlob);
+        auto start = previousToken_.offset;
+        ++position_;
+        return enterExtendedGlob(Token(TokenKind.extendedGlobOpen, input_[start .. position_], start));
+    }
+
+    // The scalar parser already knows the end of this substitution. Preserve
+    // the containing lexical mode and any already queued here documents.
+    void skipScalarExpansion(size_t endOffset) {
+        assert(position_ <= endOffset && endOffset <= input_.length);
+        position_ = endOffset;
+    }
 
     private bool tripleQuoteAllowed() const {
         if (!emitNewlines_) return true;
@@ -232,12 +300,16 @@ class Lexer {
     }
 
     Token next() {
+        newlineErrorOffset_ = 0;
         while (true) {
             auto token = nextRaw();
             if (token.kind == TokenKind.newline) {
                 ++newlineState_;
                 if (multilineActive()) {
-                    if (newlineState_ > 1) throw new LexError("Invalid blank line in multiline mode");
+                    if (newlineState_ > 1) {
+                        newlineErrorOffset_ = token.offset + 1;
+                        throw new LexError("Invalid blank line in multiline mode");
+                    }
                     continue;
                 }
             } else newlineState_ = 0;
@@ -268,11 +340,29 @@ class Lexer {
         return after < input_.length && !shellWordBoundary(input_[after]);
     }
 
+    private Token enterExtendedGlob(Token opener) {
+        boundaries_ ~= Boundary(TokenKind.extendedGlobClose, false, false, false, false, true);
+        previousToken_ = opener;
+        commandStart_ = false;
+        return opener;
+    }
+
     private Token nextRaw() {
+        bool insideExtendedGlob = inExtendedGlobArm;
         auto token = nextToken();
+        if (token.kind == TokenKind.extendedGlobOpen) return enterExtendedGlob(token);
         auto boundary = boundaries_.length ? boundaries_[$ - 1]
             : Boundary(TokenKind.eof, false, !emitNewlines_ || expressionCommand_, false, multiline);
         bool substitution = previousToken_.kind == TokenKind.dollar && previousToken_.offset + 1 == token.offset;
+        bool splitSubstitution = previousToken_.kind == TokenKind.at && previousToken_.offset + 1 == token.offset &&
+            token.kind == TokenKind.leftParen;
+        bool opensSubstitution = (substitution || splitSubstitution) &&
+            (token.kind == TokenKind.leftParen || token.kind == TokenKind.leftBrace || token.kind == TokenKind.leftBracket);
+        if ((insideExtendedGlob || atParameterWordTopLevel) && !opensSubstitution) {
+            if (token.kind == TokenKind.extendedGlobClose) --boundaries_.length;
+            previousToken_ = token;
+            return token;
+        }
         bool conditional = boundary.conditional || (commandStart_ && token.kind == TokenKind.leftBracket &&
             token.offset + 1 < input_.length && input_[token.offset + 1] == '[');
         bool declarationBody = declarationHeader_ && !expressionDepth_ && token.kind == TokenKind.leftBrace;
@@ -285,17 +375,21 @@ class Lexer {
         if (!token.wordBracket && (token.kind == TokenKind.leftBrace || token.kind == TokenKind.leftBracket || token.kind == TokenKind.leftParen)) {
             auto close = token.kind == TokenKind.leftBrace ? TokenKind.rightBrace
                 : token.kind == TokenKind.leftBracket ? TokenKind.rightBracket : TokenKind.rightParen;
-            if (substitution) {
+            if (opensSubstitution) {
                 boundary.parameter = token.kind == TokenKind.leftBrace;
                 boundary.expression = token.kind == TokenKind.leftBracket;
             }
             // A substitution has a fresh word parser in Oils. Likewise typed
             // expressions own their newlines rather than inheriting ... mode.
             bool nestedMultiline = boundary.multiline;
-            if (substitution || expressionCommand_ || boundary.expression ||
+            if (opensSubstitution || expressionCommand_ || boundary.expression ||
                     (token.kind == TokenKind.leftParen && !commandStart_) ||
                     (token.kind == TokenKind.leftBracket && !conditional)) nestedMultiline = false;
-            boundaries_ ~= Boundary(close, boundary.parameter, boundary.expression, conditional, nestedMultiline);
+            bool shellCommands = token.kind == TokenKind.leftParen &&
+                (opensSubstitution || (commandStart_ && !boundary.expression));
+            shellCommands |= token.kind == TokenKind.leftBrace && !boundary.parameter && !boundary.expression;
+            boundaries_ ~= Boundary(close, boundary.parameter, boundary.expression, conditional, nestedMultiline,
+                false, shellCommands);
         } else if (!token.wordBracket && boundaries_.length && token.kind == boundaries_[$ - 1].close) --boundaries_.length;
         previousToken_ = token;
         if (!emitNewlines_) return token;
@@ -383,11 +477,124 @@ class Lexer {
             }
             document.body ~= input_[begin .. cursor];
         }
-        throw new LexError("Couldn't find terminator for here document");
+        if (documentPreview_ is null) {
+            position_ = cursor;
+            throw new LexError(missingHereDocument);
+        }
+        // Keep the header's redirection shape, without skipping any text that
+        // has yet to be accepted as a body.
+        documentPreview_.recordMissing(input_, document.bodyStart);
+        document.endOffset = document.bodyStart;
+        document.body = null;
+        pendingDocuments_ ~= document;
+        hereDocuments[offset] = document;
+    }
+
+    private bool extendedGlobWordMode() const {
+        return extendedGlobEnabled && shellWordMode();
+    }
+
+    private bool shellWordMode() const {
+        if (!emitNewlines_) return false;
+        if (!boundaries_.length) return !expressionCommand_;
+        const boundary = boundaries_[$ - 1];
+        return !boundary.expression && (boundary.conditional || boundary.shellCommands);
+    }
+
+    private bool beginsExtendedGlob() const {
+        if (position_ + 1 >= input_.length || input_[position_ + 1] != '(' ||
+                ",@*+?!".indexOf(input_[position_]) < 0) return false;
+        if (atParameterWordTopLevel && input_[position_] == ',') {
+            // VSub_ArgUnquoted gives a longer literal priority over ',('.
+            return position_ + 2 == input_.length || parameterLiteralStop(input_[position_ + 2]);
+        }
+        if (input_[position_] != '@') return true;
+        // `$@` is a scalar-word fragment followed by a parenthesis.
+        if (previousToken_.kind == TokenKind.dollar && previousToken_.offset + 1 == position_) return false;
+        if (inExtendedGlobArm)
+            return previousToken_.kind != TokenKind.extendedGlobOpen &&
+                previousToken_.kind != TokenKind.extendedGlobPipe;
+        if (atParameterWordTopLevel) return previousToken_.kind != TokenKind.eof;
+        size_t before = position_;
+        while (before >= 2 && input_[before - 2 .. before] == "\\\n") before -= 2;
+        if (!before) return false;
+        const lastByte = input_[before - 1];
+        return !shellWordBoundary(lastByte) || (lastByte == ')' &&
+            (previousToken_.kind == TokenKind.extendedGlobClose || previousToken_.kind == TokenKind.rightParen));
     }
 
     private Token nextToken() {
+        if (inExtendedGlobArm || atParameterWordTopLevel) return nextPatternWordToken();
         skipTrivia();
+        if (extendedGlobWordMode() && beginsExtendedGlob()) return readExtendedGlobOpen();
+        return nextPlainToken();
+    }
+
+    private Token readExtendedGlobOpen() {
+        auto start = position_;
+        position_ += 2;
+        return Token(TokenKind.extendedGlobOpen, input_[start .. position_], start);
+    }
+
+    private static bool parameterLiteralStop(char ch) {
+        return "$`~/}\"'\0\\#%<>@!?+*".indexOf(ch) >= 0;
+    }
+
+    private Token nextPatternWordToken() {
+        // These words preserve spaces and shell operators as pattern bytes.
+        // Only an arm uses | and ) as delimiters. A replacement's pattern
+        // additionally ends at the first outer, unquoted slash.
+        bool arm = inExtendedGlobArm;
+        while (startsWith("\\\n")) position_ += 2;
+        auto start = position_;
+        if (start == input_.length) {
+            if (arm) throw new LexError("Unexpected EOF reading extended glob");
+            return Token(TokenKind.eof, "", start);
+        }
+        auto ch = input_[start];
+        if (beginsExtendedGlob()) return readExtendedGlobOpen();
+        if (previousToken_.offset + 1 == start &&
+                ((previousToken_.kind == TokenKind.dollar && "{[(".indexOf(ch) >= 0) ||
+                 (previousToken_.kind == TokenKind.at && ch == '('))) return nextPlainToken();
+        if (arm && (ch == '|' || ch == ')')) {
+            ++position_;
+            return Token(ch == '|' ? TokenKind.extendedGlobPipe : TokenKind.extendedGlobClose,
+                input_[start .. position_], start);
+        }
+        if (!arm && ch == '/' && (parameterWordMode_ == ParameterWordMode.replacementPattern ||
+                (parameterWordMode_ == ParameterWordMode.nonemptyReplacementPattern &&
+                    previousToken_.kind != TokenKind.eof))) {
+            ++position_;
+            return Token(TokenKind.parameterSlash, "/", start);
+        }
+        if (ch == '\\') {
+            if (start + 1 == input_.length) throw new LexError("Unexpected EOF reading extended glob escape");
+            auto escaped = input_[start + 1];
+            if (options_ !is null && options_.get("no_parse_backslash") &&
+                    " !\"#$%&'()*+,:;<=>?@[\\]^_`{|}~".indexOf(escaped) < 0)
+                throw new LexError("Invalid char escape in unquoted word (OILS-ERR-13)");
+            position_ += 2;
+            return Token(TokenKind.charValue, input_[start + 1 .. position_], start);
+        }
+        if (ch == '$' && start + 1 < input_.length) {
+            auto afterDollar = input_[start + 1];
+            if (identifierStart(afterDollar) || asciiDigit(afterDollar) ||
+                    "!?@#$*-{[(\"'".indexOf(afterDollar) >= 0) return nextPlainToken();
+        }
+        if (ch == '\'' || ch == '"' || ch == '`') return nextPlainToken();
+        if (ch == '@' && startsWith("@("))
+            return nextPlainToken();
+        ++position_;
+        if (arm) {
+            while (position_ < input_.length && "\\$|'\"`),@*+?!".indexOf(input_[position_]) < 0)
+                ++position_;
+        } else {
+            while (position_ < input_.length && !parameterLiteralStop(input_[position_])) ++position_;
+        }
+        return Token(TokenKind.name, input_[start .. position_], start);
+    }
+
+    private Token nextPlainToken() {
         if (position_ == input_.length) {
             return Token(TokenKind.eof, "", position_);
         }
@@ -643,6 +850,11 @@ class Lexer {
         case '#':
             return Token(TokenKind.name, "#", start);
         default:
+            if (cast(ubyte)c >= 0x80 && shellWordMode()) {
+                while (position_ < input_.length && (cast(ubyte)input_[position_] & 0xc0) == 0x80)
+                    ++position_;
+                return Token(TokenKind.name, input_[start .. position_], start);
+            }
             throw new LexError(format("unexpected byte '%s' at byte %s", c, start));
         }
     }
@@ -690,7 +902,7 @@ class Lexer {
         }
     }
 
-    private bool startsWith(string spelling) {
+    private bool startsWith(string spelling) const {
         if (position_ + spelling.length > input_.length) {
             return false;
         }
@@ -1160,6 +1372,7 @@ class Lexer {
             ++position_;
         }
 
+        position_ = input_.length;
         throw new LexError(format(
             "unterminated triple-quoted %s string at byte %s",
             prefix, start));
@@ -1349,10 +1562,10 @@ class Lexer {
         while (position_ < input_.length) {
             if (input_[position_] == '$' &&
                     position_ + 1 < input_.length &&
-                    (input_[position_ + 1] == '[' ||
-                     input_[position_ + 1] == '(')) {
+                    "[({".indexOf(input_[position_ + 1]) >= 0) {
                 auto open = input_[position_ + 1];
-                skipDollarDelimited(open, open == '[' ? ']' : ')', position_);
+                auto close = open == '[' ? ']' : open == '(' ? ')' : '}';
+                skipDollarDelimited(open, close, position_);
                 continue;
             }
             if (input_[position_] == '"' && (!triple ||
@@ -1422,4 +1635,52 @@ unittest {
     assert(commandLexer.next().kind == TokenKind.integer);
     assert(commandLexer.next().kind == TokenKind.newline);
     assert(commandLexer.next().kind == TokenKind.setvarKeyword);
+}
+
+unittest {
+    alias Kind = TokenKind;
+    auto lexer = new Lexer("p@(a ( # <<||+(b|$(echo c))) @(seq 3) | next", true);
+    assert(lexer.next().text == "p");
+    assert(lexer.next().kind == Kind.extendedGlobOpen);
+    assert(lexer.next().text == "a ( # <<");
+    assert(lexer.next().kind == Kind.extendedGlobPipe);
+    assert(lexer.next().kind == Kind.extendedGlobPipe);
+    assert(lexer.next().kind == Kind.extendedGlobOpen);
+    assert(lexer.next().text == "b");
+    assert(lexer.next().kind == Kind.extendedGlobPipe);
+    assert(lexer.next().kind == Kind.dollar);
+    assert(lexer.next().kind == Kind.leftParen);
+    assert(lexer.next().text == "echo");
+    assert(lexer.next().text == "c");
+    assert(lexer.next().kind == Kind.rightParen);
+    assert(lexer.next().kind == Kind.extendedGlobClose);
+    assert(lexer.next().kind == Kind.extendedGlobClose);
+    assert(lexer.next().kind == Kind.at);
+    assert(lexer.canOpenLeadingAtExtendedGlob);
+    assert(lexer.next().kind == Kind.leftParen);
+    assert(lexer.next().text == "seq");
+    assert(lexer.next().text == "3");
+    assert(lexer.next().kind == Kind.rightParen);
+    assert(lexer.next().kind == Kind.pipe);
+
+    auto leading = new Lexer("@($word|\\)x)", true);
+    assert(leading.next().kind == Kind.at && leading.canOpenLeadingAtExtendedGlob);
+    assert(leading.openLeadingAtExtendedGlob().text == "@(");
+    assert(leading.next().kind == Kind.dollar);
+    leading.skipScalarExpansion(7);
+    assert(leading.next().kind == Kind.extendedGlobPipe);
+    assert(leading.next().text == ")");
+    assert(leading.next().text == "x");
+    assert(leading.next().kind == Kind.extendedGlobClose);
+
+    auto expression = new Lexer("var x = 2*(3)", true);
+    foreach (kind; [Kind.varKeyword, Kind.name, Kind.equal, Kind.integer, Kind.star, Kind.leftParen])
+        assert(expression.next().kind == kind);
+
+    auto literals = new Lexer(",($.|$|x\\`)", true);
+    assert(literals.next().kind == Kind.extendedGlobOpen);
+    assert(literals.next().text == "$." && literals.next().kind == Kind.extendedGlobPipe);
+    assert(literals.next().text == "$" && literals.next().kind == Kind.extendedGlobPipe);
+    assert(literals.next().text == "x" && literals.next().text == "`");
+    assert(literals.next().kind == Kind.extendedGlobClose);
 }

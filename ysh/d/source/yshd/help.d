@@ -4,7 +4,7 @@ import std.stdio : File;
 import std.string : indexOf;
 import core.sys.posix.unistd : isatty;
 
-import yshd.help_resources : ResourceLoader, ResourceError;
+import yshd.help_resources : ResourceLoader, ResourceError, resourcePathRepr;
 import yshd.state : Memory;
 import yshd.value : InterpreterFailure, UsageError;
 
@@ -41,25 +41,6 @@ void printHelpFlag(ResourceLoader loader, string topic, File output) {
         throw new InterpreterFailure("Missing embedded help topic shell-flags");
 }
 
-// Python 2 repr(str) is byte-oriented; in particular, a non-ASCII topic
-// cannot appear literally in the missing-topic diagnostic.
-private string topicRepr(string topic) {
-    auto quote = topic.indexOf('\'') >= 0 && topic.indexOf('"') < 0 ? '"' : '\'';
-    string result = [quote];
-    foreach (character; topic) {
-        if (character == quote || character == '\\') result ~= "\\" ~ character;
-        else if (character == '\t') result ~= "\\t";
-        else if (character == '\n') result ~= "\\n";
-        else if (character == '\r') result ~= "\\r";
-        else if (character < ' ' || character >= 0x7f) {
-            result ~= "\\x";
-            result ~= "0123456789abcdef"[cast(ubyte)character >> 4];
-            result ~= "0123456789abcdef"[character & 15];
-        } else result ~= character;
-    }
-    return result ~ quote;
-}
-
 private string asciiLower(string text) {
     char[] result = text.dup;
     foreach (ref character; result)
@@ -75,6 +56,8 @@ class HelpBuiltin {
     private ResourceLoader loader;
     private const(string[string]) metadata;
     private string versionString;
+
+    @property string shellLanguage() const { return language; }
 
     this(string language, ResourceLoader loader, const(string[string]) metadata = null) {
         this.language = language;
@@ -99,7 +82,7 @@ class HelpBuiltin {
             return 0;
         }
         if (printEmbeddedHelp(loader, topic, mem.outputFile)) return 0;
-        mem.writeDiagnostic("no help topics match " ~ topicRepr(topic));
+        mem.writeDiagnostic("no help topics match " ~ resourcePathRepr(topic));
         return 1;
     }
 

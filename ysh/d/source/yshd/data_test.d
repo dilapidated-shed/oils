@@ -91,7 +91,8 @@ version (unittest) {
         assert(prettyValue(Value.range(1, 100)) == "(Range 1 ..< 100)");
         auto cellDict = new YshDict();
         cellDict.set("age", Value.integer(42));
-        assert(prettyCell("x", Value.dictRef(cellDict), false) ==
+        import yshd.state : Cell;
+        assert(prettyCell("x", new Cell(Value.dictRef(cellDict))) ==
             "x = (Cell exported:F readonly:F nameref:F val:(value.Dict d:{age (value.Int i:42)}))");
     }
 

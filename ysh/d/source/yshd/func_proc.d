@@ -457,7 +457,8 @@ class YshProc {
         auto scopeOptions = [ShellOptions.number("dynamic_scope")];
         memory.options.push(scopeOptions, memory.options.get("dynamic_scope"));
         scope (exit) memory.options.pop(scopeOptions);
-        memory.pushEnclosed(null);
+        auto shellFrame = memory.pushEnclosed(null);
+        shellFrame.shellFunctionName = name;
         scope (exit) {
             memory.popFrame();
             memory.setActiveGlobalFrame(previousGlobal);

@@ -10,7 +10,7 @@ import std.string : indexOf, strip;
 import yshd.expr : ParseError;
 import yshd.options : ShellOptions;
 import yshd.state : Memory, ReturnMode;
-import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError;
+import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError, UnsetVariableError;
 
 private bool nameStart(char ch) { return ch == '_' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z'; }
 private bool namePart(char ch) { return nameStart(ch) || ch >= '0' && ch <= '9'; }
@@ -318,7 +318,7 @@ private struct Reference {
         auto cell = mem.getShellAssignmentCell(name);
         defined = cell !is null;
         if (!defined) {
-            if (mem.nounset) throw new FatalRuntimeError("Undefined arithmetic variable " ~ name);
+            if (mem.nounset) throw new UnsetVariableError("Undefined arithmetic variable " ~ name);
             return Value.nullValue();
         }
         if (!indexed) {
@@ -346,7 +346,7 @@ private struct Reference {
         if (cell !is null && cell.readOnly) throw new FatalRuntimeError("Can't assign to readonly arithmetic variable " ~ name);
         if (!indexed) { mem.setShellVar(name, value); return; }
         Value array;
-        if (cell is null) array = Value.shellArray(new YshDict());
+        if (cell is null || cell.shellUndefined) array = Value.shellArray(new YshDict());
         else if (cell.value.kind == ValueKind.stringValue) {
             auto entries = new YshDict();
             entries.set("0", cell.value);
@@ -368,12 +368,12 @@ private class ArithmeticContext {
     Value lookup(string name, out bool defined) {
         if (name == "PIPESTATUS") { defined = true; return mem.get(name); }
         if (name == "LINENO" || name == "BASHPID") { defined = true; return Value.str(mem.wordVariable(name)); }
-        auto cell = mem.getCell(name);
+        auto cell = mem.getShellCell(name);
         if (cell !is null) { defined = true; return cell.value; }
         auto environment = mem.get("ENV").dictValue.find(name);
         if (environment !is null) { defined = true; return *environment; }
         defined = false;
-        if (mem.nounset) throw new FatalRuntimeError("Undefined arithmetic variable " ~ name);
+        if (mem.nounset) throw new UnsetVariableError("Undefined arithmetic variable " ~ name);
         return Value.nullValue();
     }
 
@@ -530,6 +530,7 @@ class ShellArithmetic {
     private Node root;
     private this(Node root) { this.root = root; }
     BigInt evaluate(Memory mem) { return (new ArithmeticContext(mem)).eval(root); }
+    string evaluateIndex(Value array, Memory mem) { return (new ArithmeticContext(mem)).indexKey(root, array); }
 }
 
 ShellArithmetic parseShellArithmetic(string source, ShellOptions options = null) {

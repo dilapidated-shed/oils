@@ -12,7 +12,7 @@ import core.sys.posix.signal;
 import yshd.libc_patterns : SIGWINCH;
 
 import yshd.state : Memory;
-import yshd.program : executeProgram, parseProgram, ProgramParser, ShellExit;
+import yshd.program : Errexit, executeProgram, parseProgram, ProgramParser, ShellExit;
 import yshd.func_proc : ProcReturn;
 import yshd.value : UsageError, YshError;
 
@@ -273,16 +273,21 @@ class TrapState {
     }
 
     int finish(Memory mem, int status) {
-        mem.lastStatus = status;
+        auto interactive = mem.options.get("interactive");
+        if (!interactive) mem.lastStatus = status;
         try { runPending(mem); }
-        catch (ShellExit control) { status = control.status; mem.lastStatus = status; }
+        catch (ShellExit control) {
+            if (!interactive) status = mem.lastStatus = control.status;
+        }
         catch (YshError error) { mem.errorFile.writeln("ysh-d: ", error.msg); }
         auto action = "EXIT" in actions;
         if (action !is null && !action.ignored) {
             auto source = action.source;
             auto multiline = action.multiline;
             try { executeProgram(source, mem, false, multiline); }
-            catch (ShellExit control) { status = control.status; }
+            catch (ShellExit control) {
+                if (!interactive || cast(Errexit)control is null) status = control.status;
+            }
             catch (ProcReturn control) { status = control.status; }
             catch (YshError error) { mem.errorFile.writeln("ysh-d: ", error.msg); }
         }

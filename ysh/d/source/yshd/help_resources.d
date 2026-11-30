@@ -7,6 +7,7 @@ import std.zip : ZipArchive, ZipException;
 
 import yshd.value : InterpreterFailure;
 import yshd.help_data : canonicalHelpResources, sourceVersionBytes;
+import yshd.resources : standardLibrarySource;
 
 /// The IOError/OSError boundary used by core/util.py:PrintEmbeddedHelp.
 class ResourceError : Exception {
@@ -15,6 +16,24 @@ class ResourceError : Exception {
 
 interface ResourceLoader {
     string get(string relativePath);
+}
+
+// The retained reference formats resource names with Python 2 repr(str).
+string resourcePathRepr(string path) {
+    auto quote = path.indexOf('\'') >= 0 && path.indexOf('"') < 0 ? '"' : '\'';
+    string result = [quote];
+    foreach (character; path) {
+        if (character == quote || character == '\\') result ~= "\\" ~ character;
+        else if (character == '\t') result ~= "\\t";
+        else if (character == '\n') result ~= "\\n";
+        else if (character == '\r') result ~= "\\r";
+        else if (character < ' ' || character >= 0x7f) {
+            result ~= "\\x";
+            result ~= "0123456789abcdef"[cast(ubyte)character >> 4];
+            result ~= "0123456789abcdef"[character & 15];
+        } else result ~= character;
+    }
+    return result ~ quote;
 }
 
 private string resourcePath(string root, string relativePath) {
@@ -35,7 +54,7 @@ class FileResourceLoader : ResourceLoader {
 }
 
 /// The native backend has a closed resource table, as in cpp/core.cc's
-/// _ResourceLoader. Both cards and version come from the original build's
+/// _ResourceLoader. Cards, the standard library and version come from the build's
 /// inputs; an unknown path does not fall through to the working directory.
 class EmbeddedResourceLoader : ResourceLoader {
     private bool includeHelp;
@@ -44,6 +63,10 @@ class EmbeddedResourceLoader : ResourceLoader {
 
     string get(string relativePath) {
         if (relativePath == "oils-version.txt") return sourceVersionBytes;
+        enum stdlibPrefix = "stdlib/";
+        string source;
+        if (relativePath.length > stdlibPrefix.length && relativePath[0 .. stdlibPrefix.length] == stdlibPrefix &&
+                standardLibrarySource(relativePath[stdlibPrefix.length .. $], source)) return source;
         if (includeHelp) {
             foreach (resource; canonicalHelpResources)
                 if (resource.path == relativePath) return resource.contents;

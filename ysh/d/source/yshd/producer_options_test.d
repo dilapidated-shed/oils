@@ -2,10 +2,18 @@ module yshd.producer_options_test;
 
 // Executable producer-language cases, not claims of complete shell parity.
 unittest {
+    import core.stdc.locale : LC_CTYPE, setlocale;
     import std.stdio : File;
+    import std.string : fromStringz, toStringz;
     import yshd.program : ShellExit, executeProgram;
     import yshd.state : Memory;
     import yshd.value : YshError;
+
+    // Direct executeProgram bypasses the CLI locale startup. Pin the C
+    // locale for these embedded cases and cover UTF-8 through the CLI fixture.
+    auto previousLocale = setlocale(LC_CTYPE, null).fromStringz().idup;
+    assert(setlocale(LC_CTYPE, "C") !is null);
+    scope (exit) setlocale(LC_CTYPE, previousLocale.toStringz());
 
     struct Case { string source; int status; string output; }
     Case[] cases = [
@@ -40,7 +48,7 @@ unittest {
         Case("setglobal ENV.IL0_CASE = 'environment'; set -u; echo $IL0_CASE", 0, "environment\n"),
         Case("var x = 'hash  path with spaces'; echo \"${x%% *}\"", 0, "hash\n"),
         Case("var x = 'a/b/c'; echo \"${x%/*}\" \"${x%%/*}\" \"${x#*/}\" \"${x##*/}\"", 0, "a/b a b/c c\n"),
-        Case("var x = 'αβ'; echo \"${x%?}\" \"${x#?}\"", 0, "α β\n"),
+        Case("var x = 'αβ'; echo \"${x%?}\" \"${x#?}\"", 0, "αβ αβ\n"),
         Case("var x = $(echo captured); echo $x", 0, "captured\n"),
         Case("if '/usr/bin/test' 'one word' = 'one word' { echo quoted }", 0, "quoted\n"),
         Case("echo https://github.com/isomorphisms/lua.git -Wl,--unique=.rodata", 0, "https://github.com/isomorphisms/lua.git -Wl,--unique=.rodata\n"),
