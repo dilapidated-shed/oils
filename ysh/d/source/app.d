@@ -3,20 +3,25 @@ module app;
 import std.file : FileException, exists, read;
 import std.exception : ErrnoException;
 import std.stdio : File, stderr, stdin, stdout, writeln;
-import std.string : indexOf, join;
-import std.path : baseName;
+import std.string : fromStringz, indexOf, join;
+import std.path : baseName, buildPath;
+import core.stdc.errno : ENOENT;
 import core.stdc.locale : setlocale, LC_CTYPE, LC_COLLATE;
+import core.sys.posix.pwd : getpwuid;
+import core.sys.posix.unistd : getuid;
 
 import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
-import yshd.program : ShellExit, executeProgram, parseProgram;
+import yshd.program : Errexit, InteractiveInputLine, ShellExit, executeInteractiveCommand, executeProgram, executeStartupProgram,
+    parseProgram, renderInteractivePrompt;
 import yshd.func_proc : ProcReturn;
+import yshd.glob : globPaths;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
 import yshd.help : HelpBuiltin, printHelpFlag;
-import yshd.help_resources : ResourceError, defaultResourceLoader;
+import yshd.help_resources : ResourceError, ResourceLoader, defaultResourceLoader, resourcePathRepr;
 import yshd.help_data : canonicalTopicMetadata;
-import yshd.value : InterpreterFailure, UsageError, YshError, repr;
+import yshd.value : InterpreterFailure, UnsetVariableError, UsageError, YshError, repr;
 
 private string versionDescription() {
     // core/pyutil.py:GetVersion ignores everything after the first line.
@@ -38,12 +43,12 @@ private int printVersion() {
     }
 }
 
-private void drainHelpOutput(File output) {
+private void drainBufferedOutput(File output) {
     import core.stdc.stdio : clearerr;
     try { output.flush(); }
     catch (ErrnoException error) {
-        // Python's final buffered stdout drain ignores this failure. Drain
-        // it here so druntime's mandatory final fflush cannot change status.
+        // The reference keeps the tool's status when only the final stdout
+        // drain fails. Prevent druntime's final fflush from changing it.
         clearerr(output.getFP());
     }
 }
@@ -57,8 +62,23 @@ private int printHelp(string executablePath) {
         stderr.writeln("ysh-d: I/O error (main): ", error.msg);
         return 2;
     }
-    drainHelpOutput(stdout);
+    drainBufferedOutput(stdout);
     return 0;
+}
+
+private int printEmbeddedFiles(ResourceLoader loader, const(string)[] paths, File output, File errors) {
+    int status;
+    foreach (path; paths) {
+        string contents;
+        try { contents = loader.get(path); }
+        catch (ResourceError error) {
+            errors.writeln("cat-em: ", resourcePathRepr(path), " not found");
+            status = 1;
+            continue;
+        }
+        output.write(contents, "\n");
+    }
+    return status;
 }
 
 private Memory shellMemory(string executablePath, string argumentZero, string[] arguments,
@@ -77,19 +97,185 @@ private Memory shellMemory(string executablePath, string argumentZero, string[] 
     return mem;
 }
 
-private int runBatchSource(string source, Memory mem) {
+// A false result is terminal during startup. Only the main batch runs EXIT
+// handlers, including handlers installed by a successful startup file.
+private bool runStartupFiles(Memory mem, string[] paths, out int status) {
+    foreach (path; paths) {
+        string source;
+        try { source = cast(string)read(path); }
+        catch (FileException error) {
+            mem.diagnostic("ysh-d: Couldn't open file for --eval: " ~ error.msg);
+            status = 1;
+            return false;
+        }
+
+        auto argumentZero = mem.argumentZero;
+        auto directoryDepth = mem.sourceDirectories.length;
+        mem.argumentZero = path;
+        mem.pushSourceDirectory(path);
+        scope (exit) {
+            mem.argumentZero = argumentZero;
+            mem.sourceDirectories.length = directoryDepth;
+        }
+        try { status = executeStartupProgram(source, mem); }
+        catch (ProcReturn control) { status = mem.lastStatus = control.status; }
+        catch (Errexit control) { status = mem.lastStatus = control.status; }
+        catch (ShellExit control) { status = control.status; return false; }
+        catch (ParseError error) {
+            mem.diagnostic("ysh-d: " ~ path ~ ": " ~ error.msg);
+            status = 1;
+            return false;
+        }
+        catch (LexError error) {
+            mem.diagnostic("ysh-d: " ~ path ~ ": " ~ error.msg);
+            status = 1;
+            return false;
+        }
+        catch (UnsetVariableError error) {
+            mem.diagnostic("ysh-d: " ~ error.msg);
+            status = error.status;
+            return false;
+        }
+        catch (YshError error) {
+            mem.diagnostic("ysh-d: " ~ error.msg);
+            status = mem.lastStatus = error.status;
+        }
+        if (status && mem.errexit) return false;
+    }
+    return true;
+}
+
+private struct StartupRc {
+    bool interactive;
+    bool norc;
+    string file;
+    string directory;
+}
+
+private string startupHome(Memory mem) {
+    bool defined;
+    auto home = mem.getEnv("HOME", null, &defined);
+    if (defined) return home;
+    auto account = getpwuid(getuid());
+    if (account !is null && account.pw_dir !is null) return account.pw_dir.fromStringz().idup;
+    mem.diagnostic(mem.helpBuiltin.shellLanguage ~ ": Failed to get home dir from $HOME or getpwuid()");
+    throw new ShellExit(1);
+}
+
+private void executeRcFile(Memory mem, string path) {
+    string source;
+    try { source = cast(string)read(path); }
+    catch (FileException error) {
+        if (error.errno == ENOENT) return;
+        mem.diagnostic("ysh-d: I/O error (main): " ~ error.msg);
+        throw new ShellExit(2);
+    }
+
+    // RC files share the command-line argument frame and only scope _this_dir.
+    auto directoryDepth = mem.sourceDirectories.length;
+    mem.pushSourceDirectory(path);
+    scope (exit) mem.sourceDirectories.length = directoryDepth;
+    try { executeStartupProgram(source, mem); }
+    catch (ProcReturn control) { mem.lastStatus = control.status; }
+    catch (Errexit control) { mem.lastStatus = control.status; control.report(mem); }
+    catch (ParseError error) { mem.diagnostic("ysh-d: " ~ path ~ ": " ~ error.msg); }
+    catch (LexError error) { mem.diagnostic("ysh-d: " ~ path ~ ": " ~ error.msg); }
+    catch (YshError error) {
+        mem.diagnostic("ysh-d: " ~ path ~ ": " ~ error.msg);
+        mem.lastStatus = error.status;
+    }
+}
+
+private void runStartupRc(Memory mem, StartupRc rc, string home) {
+    auto language = mem.helpBuiltin.shellLanguage;
+    if (!rc.interactive || rc.norc) {
+        auto reason = rc.interactive ? "with --norc" : "in non-interactive shell";
+        if (rc.file !is null) mem.diagnostic(language ~ " warning: --rcfile ignored " ~ reason);
+        if (rc.directory !is null) mem.diagnostic(language ~ " warning: --rcdir ignored " ~ reason);
+        return;
+    }
+
+    auto defaultFile = buildPath(home, ".config", "oils", language ~ "rc");
+    auto file = rc.file is null ? defaultFile : rc.file;
+    auto directory = rc.directory is null ? defaultFile ~ ".d" : rc.directory;
+    // Freeze the libc glob before executing the first rc file. Keep paths
+    // relative when supplied that way, as the rc file can change cwd.
+    auto fragments = globPaths(buildPath(directory, "*"), mem, false);
+    executeRcFile(mem, file);
+    foreach (fragment; fragments) executeRcFile(mem, fragment);
+}
+
+private int runInteractiveStdin(Memory mem) {
+    import yshd.io_stream : StreamReadError, readRawLine;
+
+    return executeInteractiveCommand(null, mem, (bool continuing) {
+        mem.outputFile.flush();
+        auto prompt = continuing ? "> " : renderInteractivePrompt(mem.interactivePrompt(), mem);
+        mem.errorFile.write(prompt);
+        mem.errorFile.flush();
+        string line;
+        bool eof;
+        try { line = readRawLine(mem.inputFile, eof, true, () { mem.traps.runPending(mem); }); }
+        catch (StreamReadError error) {
+            mem.diagnostic("ysh-d: I/O error (interactive input): " ~ error.msg);
+            throw new ShellExit(2);
+        }
+        // A partial line without LF is only returned after the descriptor
+        // reaches EOF. The parser still gets to evaluate that last line.
+        if (line.length && line[$ - 1] != '\n') eof = true;
+        auto expansion = mem.history.expand(line);
+        if (expansion.error !is null) {
+            mem.outputFile.writeln("history: ", expansion.error);
+            return InteractiveInputLine(null, eof, true);
+        }
+        if (expansion.changed) mem.outputFile.writeln("! ", expansion.line);
+        mem.history.record(expansion.line);
+        if (eof) mem.outputFile.writeln("^D");
+        return InteractiveInputLine(expansion.line, eof);
+    });
+}
+
+private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loadMain,
+        string mainPath = null, StartupRc rc = StartupRc.init) {
     mem.traps.initializeMain();
     scope (exit) mem.traps.restore();
+    // Capture HOME before --eval can change it. Resolve relative paths after
+    // evaluating startup files so a change of cwd there affects discovery.
+    string home;
+    if (rc.interactive) home = startupHome(mem);
     int status;
-    try { executeProgram(source, mem); status = mem.lastStatus; }
+    if (!runStartupFiles(mem, evalPaths, status)) return status;
+    if (rc.interactive) {
+        mem.options.enableInteractive();
+        mem.initializeInteractivePrompt();
+        mem.initializeInteractiveHistory(buildPath(home, ".local", "share", "oils",
+            mem.helpBuiltin.shellLanguage ~ "_history"));
+    }
+    if (mainPath is null) runStartupRc(mem, rc, home);
+
+    auto source = loadMain is null ? null : loadMain();
+    if (mainPath !is null) {
+        runStartupRc(mem, rc, home);
+        mem.pushSourceDirectory(mainPath);
+    }
+    if (!rc.interactive && mem.options.get("noexec")) {
+        parseProgram(source, ReturnMode.shell, mem.options);
+        return 0;
+    }
+    if (rc.interactive) mem.history.load(mem.historyPath());
+    try {
+        if (loadMain is null) status = runInteractiveStdin(mem);
+        else if (rc.interactive) status = executeInteractiveCommand(source, mem);
+        else { executeProgram(source, mem); status = mem.lastStatus; }
+    }
     catch (ShellExit control) { status = control.status; }
-    catch (ProcReturn control) { status = control.status; }
-    catch (LexError error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 2; }
+    catch (ProcReturn control) { status = mem.lastStatus = control.status; }
+    catch (LexError error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = mem.lastStatus = 2; }
     catch (InterpreterFailure error) {
         mem.diagnostic("ysh-d: internal interpreter failure: " ~ error.msg);
         return 1;
     }
-    catch (YshError error) { mem.diagnostic("ysh-d: " ~ error.msg); status = error.status; }
+    catch (YshError error) { mem.diagnostic("ysh-d: " ~ error.msg); status = mem.lastStatus = error.status; }
     catch (FileException error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 1; }
     // bin/oils_for_unix.py:main treats raw, unhandled I/O failures as2.
     // Ordinary builtin I/O failures have already returned their own status.
@@ -97,7 +283,22 @@ private int runBatchSource(string source, Memory mem) {
         mem.diagnostic("ysh-d: I/O error (main): " ~ error.msg);
         return 2;
     }
-    return mem.traps.finish(mem, status);
+    status = mem.traps.finish(mem, status);
+    if (rc.interactive) mem.history.save(mem.historyPath());
+    return status;
+}
+
+private int runBatchSource(string source, Memory mem) {
+    return runBatch(mem, [], () => source);
+}
+
+private string readBatchStdin() {
+    string source;
+    while (true) {
+        auto line = stdin.readln();
+        if (!line.length) return source;
+        source ~= line;
+    }
 }
 
 int main(string[] args) {
@@ -107,13 +308,15 @@ int main(string[] args) {
     auto applet = baseName(args[0]);
     if ((applet == "osh" || applet == "osh-d") && setlocale(LC_COLLATE, "") is null)
         stderr.writeln("ysh-d: setlocale(LC_COLLATE) failed");
-    bool parseOnly;
     try {
         size_t sourceIndex = 1;
         bool literalPath;
         bool commandString;
         bool versionRequested;
         bool helpRequested;
+        bool catEmRequested;
+        string[] evalPaths;
+        StartupRc rc;
         // The reference selects its initial option group before applying CLI
         // flags. The shared OSH mode is also needed by inherited upgrade tests.
         auto executableName = baseName(args[0]);
@@ -125,6 +328,27 @@ int main(string[] args) {
                 ++sourceIndex;
             } else if (option == "--version") {
                 versionRequested = true;
+                ++sourceIndex;
+            } else if (option == "--eval") {
+                ++sourceIndex;
+                if (sourceIndex == args.length) throw new UsageError("--eval requires a file path");
+                evalPaths ~= args[sourceIndex++];
+            } else if (option == "--rcfile" || option == "--rcdir") {
+                ++sourceIndex;
+                if (sourceIndex == args.length) throw new UsageError(option == "--rcfile" ?
+                    "--rcfile requires a file path" : "--rcdir requires a directory path");
+                auto path = args[sourceIndex++];
+                if (option == "--rcfile") rc.file = path;
+                else rc.directory = path;
+            } else if (option == "--norc") {
+                rc.norc = true;
+                ++sourceIndex;
+            } else if (option == "--tool") {
+                ++sourceIndex;
+                if (sourceIndex == args.length) throw new UsageError("--tool requires a tool name");
+                if (args[sourceIndex] != "cat-em")
+                    throw new UsageError("untranslated shell tool: " ~ args[sourceIndex]);
+                catEmRequested = true;
                 ++sourceIndex;
             } else if (option == "-n") {
                 options.setOld("noexec", true);
@@ -148,6 +372,8 @@ int main(string[] args) {
                     auto flag = option[flagIndex];
                     if (flag == 'c' && enabled) {
                         commandString = true;
+                    } else if (flag == 'i') {
+                        rc.interactive = true;
                     } else if (flag == 'o' || flag == 'O') {
                         if (flagIndex + 1 != option.length || sourceIndex + 1 == args.length)
                             throw new UsageError("shell option flag requires an option name");
@@ -159,7 +385,6 @@ int main(string[] args) {
                     }
                 }
                 ++sourceIndex;
-                if (commandString) break;
             } else {
                 break;
             }
@@ -172,52 +397,46 @@ int main(string[] args) {
         }
         if (helpRequested) return printHelp(args[0]);
         if (versionRequested) return printVersion();
-        parseOnly = options.get("noexec");
-
+        if (catEmRequested) {
+            if (commandString || (!literalPath && sourceIndex < args.length && args[sourceIndex] == "-"))
+                ++sourceIndex;
+            try {
+                auto status = printEmbeddedFiles(defaultResourceLoader(args[0]), args[sourceIndex .. $], stdout, stderr);
+                drainBufferedOutput(stdout);
+                return status;
+            } catch (ErrnoException error) {
+                stderr.writeln("ysh-d: I/O error (main): ", error.msg);
+                return 2;
+            }
+        }
+        if (rc.interactive && !commandString) {
+            auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
+            auto mem = shellMemory(args[0], argumentZero, args[sourceIndex .. $], options);
+            return runBatch(mem, evalPaths, null, null, rc);
+        }
         if (!commandString && (sourceIndex == args.length || (!literalPath && args[sourceIndex] == "-"))) {
             // The Oils spec harness invokes shells without argv and sends each
             // test case on stdin. Batch stdin is therefore a first-class YSH
             // entry path rather than an error case.
-            string source;
-            while (true) {
-                auto line = stdin.readln();
-                if (line.length == 0) {
-                    break;
-                }
-                source ~= line;
-            }
-
-            if (parseOnly) {
-                parseProgram(source, ReturnMode.shell, options);
-                return 0;
-            }
             auto mem = shellMemory(args[0], args[0], args[sourceIndex < args.length ? sourceIndex + 1 : sourceIndex .. $], options);
-            return runBatchSource(source, mem);
+            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc);
         }
 
         if (commandString) {
             // Only the next argv member is source. Later words initialize
             // $0 and ARGV; they must never be joined into executable text.
             auto source = args[sourceIndex];
-            if (parseOnly) {
-                parseProgram(source, ReturnMode.shell, options);
-                return 0;
-            }
             auto argumentZero = args.length > sourceIndex + 1 ? args[sourceIndex + 1] : args[0];
             auto arguments = args.length > sourceIndex + 2 ? args[sourceIndex + 2 .. $] : [];
             auto mem = shellMemory(args[0], argumentZero, arguments, options);
-            return runBatchSource(source, mem);
+            return runBatch(mem, evalPaths, () => source, null, rc);
         }
 
-        if (parseOnly || literalPath || exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
-            auto source = cast(string)read(args[sourceIndex]);
-            if (parseOnly) {
-                parseProgram(source, ReturnMode.shell, options);
-                return 0;
-            }
-            auto mem = shellMemory(args[0], args[sourceIndex], args[sourceIndex + 1 .. $], options);
-            mem.pushSourceDirectory(args[sourceIndex]);
-            return runBatchSource(source, mem);
+        if (evalPaths.length || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
+                exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
+            auto path = args[sourceIndex];
+            auto mem = shellMemory(args[0], path, args[sourceIndex + 1 .. $], options);
+            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc);
         }
 
         auto source = args[sourceIndex .. $].join(" ");
@@ -241,13 +460,16 @@ int main(string[] args) {
         return 1;
     } catch (YshError error) {
         stderr.writeln("ysh-d: ", error.msg);
-        return parseOnly ? 2 : error.status;
+        return error.status;
     } catch (ResourceError error) {
         stderr.writeln("ysh-d: I/O error (main): ", error.msg);
         return 2;
     } catch (FileException error) {
         stderr.writeln("ysh-d: ", error.msg);
         return 1;
+    } catch (ErrnoException error) {
+        stderr.writeln("ysh-d: I/O error (main): ", error.msg);
+        return 2;
     }
 }
 
@@ -255,9 +477,29 @@ unittest {
     import core.stdc.stdio : ferror;
     auto output = File("/dev/full", "w");
     output.write("buffered help bytes");
-    drainHelpOutput(output);
+    drainBufferedOutput(output);
     assert(ferror(output.getFP()) == 0);
     output.flush(); // A later mandatory runtime drain must also succeed.
+}
+
+unittest {
+    import yshd.help_resources : EmbeddedResourceLoader;
+
+    auto loader = new EmbeddedResourceLoader();
+    auto output = File.tmpfile();
+    auto errors = File.tmpfile();
+    enum first = "stdlib/ysh/math.ysh";
+    enum second = "stdlib/osh/two.sh";
+    assert(printEmbeddedFiles(loader, [first, "missing'μ", second, "missing-later"], output, errors) == 1);
+    output.rewind();
+    auto expected = loader.get(first) ~ "\n" ~ loader.get(second) ~ "\n";
+    auto buffer = new char[expected.length + 1];
+    assert(output.rawRead(buffer) == expected);
+    errors.rewind();
+    assert(errors.readln() == "cat-em: \"missing'\\xce\\xbc\" not found\n");
+    assert(errors.readln() == "cat-em: 'missing-later' not found\n");
+    assert(errors.readln().length == 0);
+    assert(main(["ysh-d", "--tool", "cat-em", "-c", "exit 91"]) == 0);
 }
 
 unittest {

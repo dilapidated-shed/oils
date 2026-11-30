@@ -165,15 +165,18 @@ class YshObject {
     }
 }
 
-string[] shellArrayValues(Value value) {
+string[] shellArrayKeys(Value value) {
     auto keys = value.shellContainer.keys();
     if (value.kind == ValueKind.bashArrayValue) {
         import std.algorithm : sort;
-        import std.conv : to;
-        sort!((left, right) => to!long(left) < to!long(right))(keys);
+        sort!((left, right) => BigInt(left) < BigInt(right))(keys);
     }
+    return keys;
+}
+
+string[] shellArrayValues(Value value) {
     string[] values;
-    foreach (key; keys) values ~= value.shellContainer.find(key).stringValue;
+    foreach (key; shellArrayKeys(value)) values ~= value.shellContainer.find(key).stringValue;
     return values;
 }
 
@@ -243,6 +246,15 @@ class ClosedDescriptorError : YshError {
 
 class FatalRuntimeError : YshError {
     this(string message) { super(message, 1); }
+}
+
+class UnsetVariableError : FatalRuntimeError {
+    this(string message) { super(message); }
+}
+
+/// A word failed to expand, so its command owns the resulting status.
+class WordExpansionFailure : FatalRuntimeError {
+    this(string message) { super(message); }
 }
 
 class StructuredError : YshError {

@@ -4,12 +4,13 @@ import std.format : format;
 import std.process : environment;
 import std.stdio : File, stderr, stdin, stdout;
 
-import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError, YshPlace, StructuredError;
+import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError, UnsetVariableError, YshPlace, StructuredError;
 import std.bigint : BigInt;
 import yshd.options : ShellOptions;
 import yshd.dirs : DirectoryStack;
 import yshd.traps : TrapState;
 import yshd.jobs : JobTable;
+import yshd.history : CommandHistory;
 import yshd.trace : TraceState;
 import yshd.command_lookup : SearchPath;
 import yshd.help : HelpBuiltin;
@@ -17,6 +18,7 @@ import yshd.help_resources : EmbeddedResourceLoader;
 import yshd.help_data : canonicalTopicMetadata;
 
 enum ReturnMode { shell, functionValue, procValue }
+enum NameRefFlag { unchanged, set, clear }
 
 public import yshd.value : RegexMatch;
 
@@ -25,11 +27,19 @@ public import yshd.value : RegexMatch;
 class Cell {
     bool readOnly;
     bool exported;
+    bool nameRef;
+    // A flag-only shell declaration has no value, distinct from YSH null.
+    bool shellUndefined;
     Value value;
 
     this(Value value, bool readOnly = false) {
         this.value = value;
         this.readOnly = readOnly;
+    }
+
+    private void store(Value newValue) {
+        value = newValue;
+        shellUndefined = false;
     }
 }
 
@@ -73,6 +83,7 @@ class BuiltinRegistry {
 /// remain in Memory's active frame stack and are never captured by this link.
 class Frame {
     FrameCells cells;
+    string shellFunctionName;
 
     @property Frame enclosed() {
         auto cell = cells.find("__E__");
@@ -97,7 +108,7 @@ class FramePlace : YshPlace {
     override void assign(Value value) {
         auto cell = frame.cells.find(name);
         if (cell is null) frame.cells.set(name, new Cell(value));
-        else (*cell).value = value;
+        else (*cell).store(value);
     }
 }
 
@@ -218,9 +229,12 @@ class Memory {
     HelpBuiltin helpBuiltin;
     SearchPath searchPath;
     private YshDict environmentDefaults;
+    private CommandHistory commandHistory_;
     TrapState traps;
     JobTable jobs;
     bool canReplaceProcess;
+    // CLI -n applies to the main input after startup files have executed.
+    bool evaluatingStartup;
     Frame globalFrame;
     Frame currentFrame;
     private Frame[] frameStack;
@@ -236,13 +250,13 @@ class Memory {
     private struct SourceRoot { string source; size_t firstLine; }
     private SourceRoot[] sourceRoots;
 
-    void registerSource(string source) {
+    void registerSource(string source, size_t firstLine = 1) {
         auto address = cast(size_t)source.ptr;
         foreach (root; sourceRoots) {
             auto base = cast(size_t)root.source.ptr;
             if (address >= base && address + source.length <= base + root.source.length) return;
         }
-        sourceRoots ~= SourceRoot(source, 1);
+        sourceRoots ~= SourceRoot(source, firstLine);
     }
 
     void registerDerivedSource(string source, string original, size_t offset) {
@@ -338,7 +352,7 @@ class Memory {
         case '$': return to!string(rootPid);
         case '!':
             if (lastBackgroundPid >= 0) return to!string(lastBackgroundPid);
-            if (nounset) throw new FatalRuntimeError("Undefined special parameter $!");
+            if (nounset) throw new UnsetVariableError("Undefined special parameter $!");
             return "";
         case '@': case '*':
             if (name != '*' || !quoted) {
@@ -369,7 +383,7 @@ class Memory {
     string shellArgument(BigInt index) {
         if (index == 0) return argumentZero;
         if (shellArgumentDefined(index)) return shellArgumentFrame.argument(index);
-        if (nounset) throw new FatalRuntimeError("Undefined positional argument");
+        if (nounset) throw new UnsetVariableError("Undefined positional argument");
         return "";
     }
     string shellArgument(size_t index) { return shellArgument(BigInt(index)); }
@@ -635,6 +649,52 @@ class Memory {
         return found.stringValue;
     }
 
+    private string interactiveConfig(string name, bool* defined = null) {
+        Value* value;
+        if (options.get("env_obj")) {
+            auto env = get("ENV");
+            if (env.kind == ValueKind.dict) value = env.dictValue.find(name);
+            if (value is null) value = environmentDefaults.find(name);
+        } else if (auto cell = getCell(name)) value = &cell.value;
+        const present = value !is null && value.kind == ValueKind.stringValue;
+        if (defined !is null) *defined = present;
+        return present ? value.stringValue : null;
+    }
+
+    string interactivePrompt() { return interactiveConfig("PS1"); }
+
+    private void setInteractiveDefault(string name, string text) {
+        if (options.get("env_obj")) environmentDefaults.set(name, Value.str(text));
+        else setGlobal(name, Value.str(text));
+    }
+
+    void initializeInteractivePrompt() {
+        enum defaultPrompt = r"\s-\v\$ ";
+        bool defined;
+        auto prompt = interactiveConfig("PS1", &defined);
+        if (!defined) {
+            setInteractiveDefault("PS1", defaultPrompt);
+        } else if (helpBuiltin.shellLanguage == "ysh") {
+            get("ENV").dictValue.set("PS1", Value.str("ysh " ~ prompt));
+        }
+    }
+
+    private string historyVariable() { return helpBuiltin.shellLanguage == "osh" ? "HISTFILE" : "YSH_HISTFILE"; }
+
+    void initializeInteractiveHistory(string defaultPath) {
+        auto name = historyVariable();
+        bool defined;
+        interactiveConfig(name, &defined);
+        if (!defined) setInteractiveDefault(name, defaultPath);
+    }
+
+    string historyPath() { return interactiveConfig(historyVariable()); }
+
+    @property CommandHistory history() {
+        if (commandHistory_ is null) commandHistory_ = new CommandHistory();
+        return commandHistory_;
+    }
+
     /// core/sh_init.py:EnvConfig.Get('PATH'). A present non-Str disables
     /// lookup; only an absent ENV property falls back to __defaults__.PATH.
     string configuredPath(bool* defined = null) {
@@ -685,6 +745,7 @@ class Memory {
     }
 
     Value get(string name) {
+        if (name == "FUNCNAME") return shellFunctionNames();
         if (name == "PIPESTATUS") {
             auto values = new YshDict();
             import std.conv : to;
@@ -713,11 +774,32 @@ class Memory {
         return lookupLocalOrGlobal(name, ignored, options.get("dynamic_scope"));
     }
 
+    Cell getShellCell(string name) {
+        Frame frame;
+        auto cell = lookupLocalOrGlobal(name, frame, options.get("dynamic_scope"));
+        cell = resolveNameOrRef(name, frame, cell);
+        return cell !is null && !cell.shellUndefined ? cell : null;
+    }
+
+    Cell rawCell(string name) {
+        return getCell(name);
+    }
+
+    Value getShellValue(string name) {
+        auto cell = getShellCell(name);
+        if (cell is null) {
+            auto message = format("Undefined variable '%s'", name);
+            if (nounset) throw new UnsetVariableError(message);
+            throw new FatalRuntimeError(message);
+        }
+        return cell.value;
+    }
+
     Cell findDynamicCell(string name) {
-        Frame found;
-        foreach_reverse (frame; frameStack)
-            if (auto cell = lookupFrame(frame, name, false, found)) return cell;
-        return null;
+        Frame frame;
+        auto cell = lookupDynamicCell(name, frame);
+        cell = resolveNameOrRef(name, frame, cell);
+        return cell !is null && !cell.shellUndefined ? cell : null;
     }
 
     Cell findGlobalCell(string name) {
@@ -725,27 +807,48 @@ class Memory {
         return lookupFrame(globalFrame, name, false, found);
     }
 
+    /// Prefix expansion lists active bindings, including shadowed names.
+    /// Startup imports into shell frames participate through their cells.
+    string[] shellVariableNamesStartingWith(string prefix) {
+        import std.algorithm : sort;
+        import std.string : startsWith;
+        string[] names;
+        foreach (frame; frameStack) foreach (name, cell; frame.cells) {
+            if (name.startsWith(prefix)) names ~= name;
+        }
+        sort(names);
+        return names;
+    }
+
     /// Shell-word lookup differs from a YSH expression's required binding.
     string wordVariable(string name) {
         import yshd.value : stringify;
         if (name == "LINENO") { import std.conv : to; return to!string(currentLine); }
         if (name == "BASHPID") { import std.conv : to; import core.sys.posix.unistd : getpid; return to!string(getpid()); }
+        if (name == "FUNCNAME") {
+            foreach_reverse (frame; frameStack)
+                if (frame.shellFunctionName.length) return frame.shellFunctionName;
+            return "main";
+        }
         if (name == "_this_dir") {
-            if (!sourceDirectories.length && !nounset) return "";
+            if (!sourceDirectories.length) {
+                if (nounset) throw new UnsetVariableError("$_this_dir is not defined");
+                return "";
+            }
             return stringify(get(name));
         }
-        auto cell = getCell(name);
+        auto cell = getShellCell(name);
         if (cell !is null) {
             if (cell.value.kind == ValueKind.bashArrayValue || cell.value.kind == ValueKind.bashAssocValue) {
                 if (auto first = cell.value.shellContainer.find("0")) return first.stringValue;
-                if (nounset) throw new FatalRuntimeError("Undefined shell array element 0");
+                if (nounset) throw new UnsetVariableError("Undefined shell array element 0");
                 return "";
             }
             return stringify(cell.value);
         }
         auto environmentValue = get("ENV").dictValue.find(name);
         if (environmentValue !is null) return stringify(*environmentValue);
-        if (nounset) throw new FatalRuntimeError(format("Undefined variable '%s'", name));
+        if (nounset) throw new UnsetVariableError(format("Undefined variable '%s'", name));
         return "";
     }
 
@@ -771,16 +874,11 @@ class Memory {
 
     bool unsetShellVariable(string name) {
         Frame found;
-        Cell cell;
-        if (options.get("dynamic_scope")) {
-            foreach_reverse (frame; frameStack) {
-                cell = lookupFrame(frame, name, false, found);
-                if (cell !is null) break;
-            }
-        } else cell = lookupFrame(currentFrame, name, false, found);
+        string targetName;
+        auto cell = getShellAssignmentCell(name, found, targetName);
         if (cell is null) return false;
         requireWritable(name, cell);
-        found.cells.remove(name);
+        found.cells.remove(targetName);
         return true;
     }
 
@@ -798,7 +896,7 @@ class Memory {
         auto cell = lookupFrame(currentFrame, name, true, foundFrame);
         if (cell !is null) {
             requireWritable(name, cell);
-            cell.value = value;
+            cell.store(value);
             cell.readOnly = readOnly;
             return;
         }
@@ -815,7 +913,7 @@ class Memory {
         auto cell = lookupFrame(currentFrame, name, false, foundFrame);
         if (cell !is null) {
             requireWritable(name, cell);
-            cell.value = value;
+            cell.store(value);
             return;
         }
 
@@ -823,19 +921,82 @@ class Memory {
     }
 
     void setShellVar(string name, Value value) {
-        auto cell = getShellAssignmentCell(name);
-        if (cell !is null) { requireWritable(name, cell); cell.value = value; }
-        else (options.get("dynamic_scope") ? globalFrame : currentFrame).cells.set(name, new Cell(value));
+        Frame targetFrame;
+        string targetName;
+        auto cell = getShellAssignmentCell(name, targetFrame, targetName);
+        if (cell is null) {
+            targetFrame.cells.set(targetName, new Cell(value));
+            return;
+        }
+        assignShellCell(name, cell, value, cell.nameRef);
+    }
+
+    private static void assignShellCell(string name, Cell cell, Value value, bool nameRef) {
+        requireWritable(name, cell);
+        if (nameRef && value.kind != ValueKind.stringValue)
+            throw new FatalRuntimeError("nameref must be a string");
+        cell.store(value);
+    }
+
+    Cell getShellDeclarationCell(string name, NameRefFlag flag) {
+        auto frame = currentFrame;
+        return resolveShellDeclaration(name, frame, flag);
+    }
+
+    private Cell resolveShellDeclaration(ref string name, ref Frame frame, NameRefFlag flag) {
+        auto cell = frame.cells.get(name);
+        if (flag != NameRefFlag.unchanged) return cell;
+        return resolveNameOrRef(name, frame, cell);
+    }
+
+    void declareShellLocal(string name, scope Value* value, NameRefFlag flag,
+            bool readOnly, bool exported) {
+        auto frame = currentFrame;
+        auto target = name;
+        auto cell = resolveShellDeclaration(target, frame, flag);
+        bool newCell = cell is null;
+        if (newCell) {
+            cell = new Cell(Value.init);
+            cell.shellUndefined = true;
+        }
+        bool nameRef = flag == NameRefFlag.set ||
+            (flag == NameRefFlag.unchanged && cell.nameRef);
+        if (value !is null) assignShellCell(name, cell, *value, nameRef);
+        else if (nameRef && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue)
+            throw new FatalRuntimeError("nameref must be a string");
+        cell.nameRef = nameRef;
+        cell.readOnly |= readOnly;
+        cell.exported |= exported;
+        if (newCell) frame.cells.set(target, cell);
     }
 
     Cell getShellAssignmentCell(string name) {
-        Frame found;
-        if (options.get("dynamic_scope")) {
-            foreach_reverse (frame; frameStack)
-                if (auto cell = lookupFrame(frame, name, false, found)) return cell;
+        Frame targetFrame;
+        string targetName;
+        return getShellAssignmentCell(name, targetFrame, targetName);
+    }
+
+    private Cell getShellAssignmentCell(string name, out Frame targetFrame,
+            out string targetName) {
+        auto dynamic = options.get("dynamic_scope");
+        auto cell = dynamic ? lookupDynamicCell(name, targetFrame)
+            : lookupFrame(currentFrame, name, false, targetFrame);
+        targetName = name;
+        if (cell is null) {
+            targetFrame = dynamic ? globalFrame : currentFrame;
             return null;
         }
-        return lookupFrame(currentFrame, name, false, found);
+        return resolveNameOrRef(targetName, targetFrame, cell);
+    }
+
+    Value shellFunctionNames() {
+        auto values = new YshDict();
+        import std.conv : to;
+        size_t index;
+        foreach_reverse (frame; frameStack) if (frame.shellFunctionName.length)
+            values.set(to!string(index++), Value.str(frame.shellFunctionName));
+        values.set(to!string(index), Value.str("main"));
+        return Value.shellArray(values);
     }
 
     void setGlobal(string name, Value value) {
@@ -843,7 +1004,7 @@ class Memory {
         auto cell = lookupFrame(globalFrame, name, false, foundFrame);
         if (cell !is null) {
             requireWritable(name, cell);
-            cell.value = value;
+            cell.store(value);
             return;
         }
 
@@ -924,11 +1085,78 @@ class Memory {
         return builtin is null ? null : *builtin;
     }
 
+    private static bool validShellName(string name) {
+        if (!name.length || !((name[0] >= 'a' && name[0] <= 'z') ||
+                (name[0] >= 'A' && name[0] <= 'Z') || name[0] == '_')) return false;
+        foreach (ch; name[1 .. $]) if (!((ch >= 'a' && ch <= 'z') ||
+                (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) return false;
+        return true;
+    }
+
+    private Cell lookupDynamicCell(string name, ref Frame foundFrame) {
+        foreach_reverse (frame; frameStack)
+            if (auto cell = lookupFrame(frame, name, false, foundFrame)) return cell;
+        foundFrame = globalFrame;
+        return null;
+    }
+
+    private Cell resolveNameOrRef(ref string name, ref Frame foundFrame, Cell cell) {
+        string[] trail;
+        bool[Cell] visited;
+        while (cell !is null && cell.nameRef) {
+            if (cell.shellUndefined) {
+                if (options.get("strict_nameref"))
+                    throw new FatalRuntimeError(format("nameref '%s' is undefined", name));
+                return cell;
+            }
+            if (cell.value.kind != ValueKind.stringValue)
+                throw new FatalRuntimeError("nameref must be a string");
+            auto target = cell.value.stringValue;
+            if (!validShellName(target)) {
+                if (options.get("strict_nameref"))
+                    throw new FatalRuntimeError(format("nameref '%s' contains invalid variable name '%s'", name, target));
+                cell.nameRef = false;
+                return cell;
+            }
+            if (cell in visited) {
+                import std.array : join;
+                throw new FatalRuntimeError("Circular nameref " ~ trail.join(" -> ") ~ " -> " ~ name);
+            }
+            visited[cell] = true;
+            trail ~= name;
+            name = target;
+            // Each target uses dynamic scope, including a target created by a write.
+            cell = lookupDynamicCell(name, foundFrame);
+        }
+        return cell;
+    }
+
     private static void requireWritable(string name, Cell cell) {
         if (cell.readOnly) {
             throw new FatalRuntimeError(format("Can't assign to readonly value '%s'", name));
         }
     }
+}
+
+unittest {
+    auto mem = new Memory();
+    mem.declareShellLocal("alias_name", null, NameRefFlag.set, false, false);
+    auto holder = mem.rawCell("alias_name");
+    bool rejected;
+    try {
+        mem.setShellVar("alias_name", Value.shellArray(new YshDict()));
+    } catch (FatalRuntimeError error) {
+        rejected = true;
+    }
+    assert(rejected && holder.nameRef && holder.shellUndefined);
+    mem.setShellVar("alias_name", Value.str("target"));
+    mem.setShellVar("alias_name", Value.str("created"));
+    assert(mem.getGlobal("target").stringValue == "created");
+
+    mem.declareShellLocal("bare", null, NameRefFlag.set, false, false);
+    mem.declareShellLocal("bare", null, NameRefFlag.clear, false, false);
+    mem.setGlobal("bare", Value.str("initialized by setglobal"));
+    assert(mem.wordVariable("bare") == "initialized by setglobal");
 }
 
 unittest {
@@ -958,4 +1186,21 @@ unittest {
     assert(mem.get("x").integerValue == 10);
     mem.popFrame();
     assert(mem.get("x").integerValue == 2);
+}
+
+unittest {
+    auto mem = new Memory();
+    mem.get("ENV").dictValue.set("testPrefix_ENV", Value.str("inherited"));
+    mem.setGlobal("testPrefix_Z", Value.str("global"));
+    mem.setGlobal("testPrefix_A", Value.str("global"));
+    assert(mem.shellVariableNamesStartingWith("testPrefix_") == ["testPrefix_A", "testPrefix_Z"]);
+
+    mem.initializeShellEnvironment();
+    mem.pushEnclosed(mem.globalFrame);
+    mem.declareLocal("testPrefix_Z", Value.str("local"));
+    assert(mem.shellVariableNamesStartingWith("testPrefix_") ==
+        ["testPrefix_A", "testPrefix_ENV", "testPrefix_Z", "testPrefix_Z"]);
+    mem.popFrame();
+    assert(mem.unsetShellVariable("testPrefix_ENV"));
+    assert(mem.shellVariableNamesStartingWith("testPrefix_") == ["testPrefix_A", "testPrefix_Z"]);
 }

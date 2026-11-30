@@ -314,9 +314,35 @@ private class DataEncoder {
         this.diagnostic = diagnostic;
     }
 
+    private string quote(string value) {
+        return encoding == WriteEncoding.j8 ? encodeJ8String(value) : encodeJsonString(value);
+    }
+
+    private string lineIndent(size_t level) {
+        import std.array : replicate;
+        return indent > 0 ? "\n" ~ " ".replicate(level * indent) : "";
+    }
+
+    private string encodeShellArray(Value value, size_t level) {
+        import yshd.value : kindName, shellArrayKeys;
+        auto separator = indent > 0 ? ": " : ":";
+        auto fieldIndent = lineIndent(level + 1);
+        string result = "{" ~ fieldIndent ~ `"type"` ~ separator ~ quote(kindName(value)) ~
+            "," ~ fieldIndent ~ `"data"` ~ separator ~ "{";
+        auto entries = value.shellContainer;
+        if (entries.length) {
+            auto entryIndent = lineIndent(level + 2);
+            foreach (index, key; shellArrayKeys(value)) {
+                if (index) result ~= ",";
+                result ~= entryIndent ~ quote(key) ~ separator ~ quote(entries.get(key).stringValue);
+            }
+            result ~= fieldIndent;
+        }
+        return result ~ "}" ~ lineIndent(level) ~ "}";
+    }
+
     string encode(Value value, size_t level = 0) {
         import std.math : isFinite, isNaN;
-        import std.array : replicate;
         final switch (value.kind) {
         case ValueKind.nullValue:
         case ValueKind.boolean:
@@ -331,9 +357,7 @@ private class DataEncoder {
             return stringify(value);
 
         case ValueKind.stringValue:
-            return encoding == WriteEncoding.j8
-                ? encodeJ8String(value.stringValue)
-                : encodeJsonString(value.stringValue);
+            return quote(value.stringValue);
 
         case ValueKind.list:
             Object identity = value.listValue;
@@ -349,10 +373,10 @@ private class DataEncoder {
                 if (index != 0) {
                     result ~= ",";
                 }
-                if (indent > 0) result ~= "\n" ~ " ".replicate((level + 1) * indent);
+                result ~= lineIndent(level + 1);
                 result ~= encode(item, level + 1);
             }
-            if (indent > 0) result ~= "\n" ~ " ".replicate(level * indent);
+            result ~= lineIndent(level);
             return result ~ "]";
 
         case ValueKind.dict:
@@ -371,13 +395,17 @@ private class DataEncoder {
                     result ~= ",";
                 }
                 first = false;
-                if (indent > 0) result ~= "\n" ~ " ".replicate((level + 1) * indent);
-                result ~= encoding == WriteEncoding.j8 ? encodeJ8String(key) : encodeJsonString(key);
+                result ~= lineIndent(level + 1);
+                result ~= quote(key);
                 result ~= indent > 0 ? ": " : ":";
                 result ~= encode(item, level + 1);
             }
-            if (indent > 0) result ~= "\n" ~ " ".replicate(level * indent);
+            result ~= lineIndent(level);
             return result ~ "}";
+
+        case ValueKind.bashArrayValue:
+        case ValueKind.bashAssocValue:
+            return encodeShellArray(value, level);
 
         case ValueKind.sliceValue:
         case ValueKind.rangeValue:
@@ -391,8 +419,6 @@ private class DataEncoder {
         case ValueKind.builtinFunctionValue:
         case ValueKind.builtinProcValue:
         case ValueKind.boundFunctionValue:
-        case ValueKind.bashArrayValue:
-        case ValueKind.bashAssocValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
             if (diagnostic) {
@@ -648,4 +674,26 @@ unittest {
         rejectedNonList = true;
     }
     assert(rejectedNonList);
+}
+
+unittest {
+    auto indexed = new YshDict();
+    indexed.set("10", Value.str("ten"));
+    indexed.set("2", Value.str("two"));
+    auto array = Value.shellArray(indexed);
+    assert(encodeDataValue(array, WriteEncoding.j8, -1, false, true) ==
+        `{"type":"BashArray","data":{"2":"two","10":"ten"}}`);
+
+    auto assoc = new YshDict();
+    assoc.set("z", Value.str("\xff"));
+    assoc.set("a\n", Value.str("μ"));
+    auto table = Value.shellArray(assoc, true);
+    assert(encodeDataValue(table, WriteEncoding.j8) ==
+        `{"type":"BashAssoc","data":{"z":b'\yff',"a\n":"μ"}}`);
+    assert(encodeDataValue(table, WriteEncoding.json) ==
+        `{"type":"BashAssoc","data":{"z":"�","a\n":"μ"}}`);
+
+    auto empty = Value.shellArray(new YshDict(), true);
+    assert(encodeDataValue(Value.list([empty]), WriteEncoding.j8, 2) ==
+        "[\n  {\n    \"type\": \"BashAssoc\",\n    \"data\": {}\n  }\n]");
 }

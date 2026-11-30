@@ -463,14 +463,20 @@ private class DoubleQuotedExpr : Expr {
 private class CommandSubstitutionExpr : Expr {
     private string command_;
     private SpliceSyntax spliceSyntax_;
+    private bool split_;
 
-    this(string command, SpliceSyntax spliceSyntax) {
+    this(string command, SpliceSyntax spliceSyntax, bool split = false) {
         command_ = command;
         spliceSyntax_ = spliceSyntax;
+        split_ = split;
     }
     override Value eval(Memory mem) {
-        import yshd.program : evaluateCommandSubstitution;
-        return Value.str(evaluateCommandSubstitution(command_, mem, &spliceSyntax_));
+        import yshd.program : evaluateCommandSubstitution, evaluateSplitCommandSubstitution;
+        if (!split_) return Value.str(evaluateCommandSubstitution(command_, mem, &spliceSyntax_));
+        Value[] values;
+        foreach (word; evaluateSplitCommandSubstitution(command_, mem, &spliceSyntax_))
+            values ~= Value.str(word);
+        return Value.list(values);
     }
 }
 
@@ -2869,6 +2875,8 @@ private class Parser {
             return new ScalarStringExpr(scalarChild);
         case TokenKind.at:
             advance();
+            if (current_.kind == TokenKind.leftParen && current_.offset == token.offset + 1)
+                return new CommandSubstitutionExpr(parseCommandFragment(), spliceSyntax_, true);
             require(TokenKind.leftBracket, "[");
             auto arrayChild = parseTest();
             require(TokenKind.rightBracket, "]");

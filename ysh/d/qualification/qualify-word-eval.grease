@@ -9,6 +9,7 @@ proc compare (fixture, range, name, count) {
     --tmp-env "$output/tmp/$name" \
     --path-env "$root/spec/bin:$[ENV.PATH]" \
     --env-pair LC_ALL=C.UTF-8 --env-pair "REPO_ROOT=$root" \
+    --env-pair "LIB_YSH=$root/stdlib/ysh" \
     --tsv-output "$output/$name.tsv" \
     "$root/$fixture" "$output/native-osh" "$root/bin/osh"
   var actual = $(grep -Ec '	(native-osh|osh)	pass$' "$output/$name.tsv")
@@ -23,3 +24,61 @@ compare ysh/d/qualification/parse-at.test.sh 0-8 parse-at-words 18
 compare ysh/d/qualification/parse-at-lines.test.sh 0-9 parse-at-lines 20
 compare ysh/d/qualification/parse-at-expressions.test.sh 0-7 parse-at-expressions 16
 compare ysh/d/qualification/parse-at-effects.test.sh 0-12 parse-at-effects 26
+compare spec/ysh-command-sub.test.sh 0-6 split-command-original 14
+compare ysh/d/qualification/split-command-sub.test.sh 0-5 split-command-lines 12
+compare spec/redirect-command.test.sh 1-1 command-sub-redirect-original 2
+compare spec/redirect-command.test.sh 3-4 command-sub-redirect-scope 4
+compare ysh/d/qualification/command-sub-redirect.test.sh 0-4 command-sub-redirect 10
+compare spec/extglob-match.test.sh 0-1 extglob-match-basic 4
+compare spec/extglob-match.test.sh 3-20 extglob-match-operators 36
+compare spec/extglob-match.test.sh 22 extglob-match-negation 2
+compare spec/extglob-match.test.sh 24-26 extglob-match-regex-unicode 6
+compare spec/extglob-files.test.sh 0-11 extglob-files-basic 24
+compare spec/extglob-files.test.sh 17-22 extglob-files-options 12
+compare ysh/d/qualification/extended-glob.test.sh 0-9 extglob-word-contexts 20
+compare spec/extglob-match.test.sh 28 extglob-parameter-removal 2
+compare spec/var-op-strip.test.sh 0-28 parameter-strip-original 58
+compare spec/var-op-test.test.sh 0-2 parameter-default-original 6
+compare spec/var-op-test.test.sh 6-12 parameter-assign-original 14
+compare spec/var-op-test.test.sh 16 parameter-nounset-original 2
+compare spec/var-op-test.test.sh 24-27 parameter-error-scope-original 8
+compare spec/var-op-test.test.sh 30-31 parameter-quoted-escapes-original 4
+compare ysh/d/qualification/parameter-default.test.sh 0-8 parameter-default-words 18
+compare ysh/d/qualification/parameter-extglob-strip.test.sh 0-5 parameter-extglob-strip 12
+compare ysh/d/qualification/extglob-assignment.test.sh 0-8 extglob-assignment 18
+compare spec/var-op-test.test.sh 13-14 parameter-array-alternatives-original 4
+compare spec/var-op-test.test.sh 17-23 parameter-array-tests-original 14
+compare spec/var-op-test.test.sh 28-29 parameter-array-presence-original 4
+compare spec/var-op-test.test.sh 32-33 parameter-array-assignment-original 4
+compare spec/var-op-test.test.sh 36 parameter-positional-tests-original 2
+compare ysh/d/qualification/parameter-array-test.test.sh 0-10 parameter-array-tests 22
+compare ysh/d/qualification/parameter-array-strip.test.sh 0-7 parameter-array-strip 16
+compare spec/var-op-patsub.test.sh 0-18 parameter-replacement-original 38
+compare spec/var-op-patsub.test.sh 20-22 parameter-replacement-literals-original 6
+compare spec/var-op-patsub.test.sh 24-27 parameter-replacement-edges-original 8
+compare ysh/d/qualification/parameter-replacement.test.sh 0-7 parameter-replacement 16
+compare spec/var-ref.test.sh 0-30 parameter-indirect-original 62
+compare spec/var-op-test.test.sh 15 parameter-indirect-alternatives-original 2
+compare spec/var-op-test.test.sh 34-35 parameter-indirect-tests-original 4
+compare spec/var-op-bash.test.sh 10-11 parameter-name-prefix-original 4
+compare ysh/d/qualification/parameter-indirect.test.sh 0-12 parameter-indirect 26
+compare spec/var-op-bash.test.sh 8 parameter-quote-original 2
+compare spec/var-op-bash.test.sh 12-14 parameter-attributes-original 6
+compare spec/var-op-bash.test.sh 16-19 parameter-array-conversions-original 8
+compare spec/var-op-bash.test.sh 21-23 parameter-conversion-boundaries-original 6
+compare spec/assign.test.sh 42-43 parameter-array-declarations-original 4
+compare spec/prompt.test.sh 1-18 parameter-prompt-original 36
+compare spec/prompt.test.sh 22 parameter-prompt-clock-original 2
+compare spec/prompt.test.sh 24-26 parameter-prompt-format-original 6
+compare spec/prompt.test.sh 31 parameter-prompt-array-original 2
+compare ysh/d/qualification/parameter-conversion.test.sh 0-11 parameter-conversion 24
+compare ysh/d/qualification/parameter-nameref.test.sh 0-7 parameter-nameref 16
+compare spec/nameref.test.sh 0-5 nameref-original-arrays 12
+compare spec/nameref.test.sh 7-24 nameref-original-state 36
+compare spec/nameref.test.sh 28 nameref-original-mutation 2
+compare ysh/d/qualification/nameref-state.test.sh 0-8 nameref-state 18
+compare spec/ysh-printing.test.sh 0-17 value-printing-original 36
+compare spec/ysh-builtin-meta.test.sh 5 asdl-original 2
+compare spec/ysh-builtin-meta.test.sh 8-9 cell-printing-original 4
+compare spec/ysh-builtin-meta.test.sh 12-13 typed-printing-original 4
+compare ysh/d/qualification/shell-array-display.test.sh 0-4 shell-array-display 10

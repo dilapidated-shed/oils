@@ -97,6 +97,14 @@ class ShellOptions {
         set(index, enabled);
     }
 
+    // CLI initialization owns the read-only interactive option.
+    void enableInteractive() {
+        values_[number("interactive")] = true;
+        set("emacs", true);
+        set("redefine_const", true);
+        set("redefine_source", true);
+    }
+
     static string shortName(char flag) {
         foreach (spec; optionSpecs)
             if (spec.shortFlag.length == 1 && spec.shortFlag[0] == flag) return spec.name;

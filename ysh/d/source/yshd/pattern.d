@@ -4,8 +4,15 @@ import std.array : join;
 import std.string : indexOf, toStringz;
 import yshd.libc_patterns : fnmatch;
 version (linux) import yshd.libc_patterns : FNM_CASEFOLD;
-import yshd.value : YshError;
+import libcPatterns = yshd.libc_patterns;
+import yshd.value : FatalRuntimeError, WordExpansionFailure, YshError;
 import yshd.state : Memory;
+
+enum bool extendedGlobSupported = __traits(compiles, libcPatterns.FNM_EXTMATCH);
+
+class ExtendedGlobFailure : WordExpansionFailure {
+    this(string pattern) { super("failglob: Extended glob " ~ pattern ~ " matched no files"); }
+}
 
 /// Quoting belongs to each fragment, not to the whole concatenated word.
 /// Keep it until a consumer chooses literal text or a shell pattern.
@@ -15,25 +22,49 @@ struct WordFragment {
     bool splitEligible;
     bool arrayPart;
     string[] elements;
+    char extendedOperator = '\0';
+    ShellWord[] extendedArms;
 }
 
 struct ShellWord {
     WordFragment[] fragments;
     bool hasArray;
+    bool hasExtendedGlob;
 
     void append(string text, bool quoted, bool splitEligible = false) {
         fragments ~= WordFragment(text, quoted, splitEligible);
     }
 
-    void appendArray(string[] elements) {
-        fragments ~= WordFragment("", true, false, true, elements);
+    void appendArray(string[] elements, bool quoted = true) {
+        fragments ~= WordFragment("", quoted, !quoted, true, elements);
         hasArray = true;
     }
 
-    string text() const {
+    void appendWord(ShellWord word) {
+        fragments ~= word.fragments;
+        hasArray = hasArray || word.hasArray;
+        hasExtendedGlob = hasExtendedGlob || word.hasExtendedGlob;
+    }
+
+    void appendExtendedGlob(char operation, ShellWord[] arms) {
+        WordFragment fragment;
+        fragment.extendedOperator = operation == ',' ? '@' : operation;
+        fragment.extendedArms = arms;
+        fragments ~= fragment;
+        hasExtendedGlob = true;
+        foreach (arm; arms) hasArray = hasArray || arm.hasArray;
+    }
+
+    string text(bool allowExtendedGlob = false, string arraySeparator = " ") const {
+        if (hasExtendedGlob) {
+            if (!allowExtendedGlob) throw new FatalRuntimeError("Extended glob not allowed in this word");
+            string result;
+            appendPattern(result, false);
+            return result;
+        }
         string result;
         foreach (fragment; fragments)
-            result ~= fragment.arrayPart ? fragment.elements.join(" ") : fragment.text;
+            result ~= fragment.arrayPart ? fragment.elements.join(arraySeparator) : fragment.text;
         return result;
     }
 
@@ -46,10 +77,21 @@ struct ShellWord {
             }
             foreach (index, element; fragment.elements) {
                 if (index) frames ~= ShellWord.init;
-                frames[$ - 1].append(element, true);
+                frames[$ - 1].append(element, fragment.quoted, fragment.splitEligible);
             }
         }
         return frames;
+    }
+
+    // Assignment builtins use the same argument frames as ordinary commands,
+    // with splitting and filename expansion disabled.
+    string[] assignmentBuiltinArguments() {
+        if (hasExtendedGlob) throw new FatalRuntimeError("Extended glob not allowed in this word");
+        string[] result;
+        foreach (frame; hasArray ? argumentFrames() : [this]) {
+            if (frame.fragments.length) result ~= frame.text();
+        }
+        return result;
     }
 
     private bool hasGlob(bool literalOnly = false) const {
@@ -67,19 +109,42 @@ struct ShellWord {
 
     string fnmatchPattern() const {
         string result;
-        foreach (fragment; fragments) {
-            foreach (char ch; fragment.text) {
-                // QUOTE_FNMATCH escapes only quoted fragments. Unquoted
-                // expansion bytes retain libc fnmatch's pattern meaning.
-                if (fragment.quoted && "\\*?[]-:!()|".indexOf(ch) >= 0)
-                    result ~= '\\';
-                result ~= ch;
-            }
-        }
+        appendPattern(result, true);
         return result;
     }
 
+    // For directory traversal, replace only the outermost groups with `*`.
+    // The full pattern keeps each nested group and each arm's quote boundaries.
+    private void appendPattern(ref string result, bool escapeQuoted, bool coarse = false) const {
+        foreach (fragment; fragments) {
+            if (fragment.extendedOperator) {
+                if (coarse) {
+                    result ~= '*';
+                    continue;
+                }
+                result ~= fragment.extendedOperator;
+                result ~= '(';
+                foreach (index, arm; fragment.extendedArms) {
+                    if (index) result ~= '|';
+                    arm.appendPattern(result, escapeQuoted);
+                }
+                result ~= ')';
+                continue;
+            }
+            auto text = fragment.arrayPart ? fragment.elements.join(" ") : fragment.text;
+            if (!escapeQuoted || !fragment.quoted) {
+                result ~= text;
+                continue;
+            }
+            foreach (char ch; text) {
+                if ("\\*?[]-:!()|".indexOf(ch) >= 0) result ~= '\\';
+                result ~= ch;
+            }
+        }
+    }
+
     string erePattern() const {
+        if (hasExtendedGlob) throw new FatalRuntimeError("Extended glob not allowed in this word");
         string result;
         foreach (fragment; fragments) foreach (char ch; fragment.text) {
             if (fragment.quoted && ".^$*+?{}[]\\|()".indexOf(ch) >= 0) result ~= '\\';
@@ -121,10 +186,29 @@ ShellWord[] splitShellWord(ShellWord word, string ifs) {
 
 string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = false) {
     import yshd.glob : globPaths;
-    import yshd.value : FatalRuntimeError;
     bool simple = mem.options.get("simple_word_eval");
     bool noGlob = mem.options.get("noglob");
     string[] result;
+
+    if (word.hasExtendedGlob) {
+        if (simple) throw new FatalRuntimeError("Extended glob not allowed in this word");
+        if (word.hasArray) throw new FatalRuntimeError("Extended globs and arrays can't appear in the same word");
+        string pattern;
+        word.appendPattern(pattern, !noGlob);
+        if (noGlob) return [pattern];
+        if (pattern.canFindNul()) throw new YshError("shell patterns cannot contain NUL bytes");
+
+        string coarse;
+        word.appendPattern(coarse, true, true);
+        // Extended glob arguments are one pattern, irrespective of IFS.
+        foreach (path; globPaths(coarse, mem)) {
+            if (matchesFnmatchPattern(pattern, path, false)) result ~= path;
+        }
+        if (result.length) return result;
+        if (mem.options.get("failglob")) throw new ExtendedGlobFailure(pattern);
+        if (mem.options.get("nullglob")) return [];
+        return [unescapeGlob(pattern)];
+    }
 
     void expandPattern(string pattern, string literal) {
         if (!noGlob) {
@@ -160,7 +244,7 @@ string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = fals
     return result;
 }
 
-private string unescapeGlob(string pattern) {
+package string unescapeGlob(string pattern) {
     import yshd.value : InterpreterFailure;
     string result;
     for (size_t index; index < pattern.length; ++index) {
@@ -177,7 +261,10 @@ private string unescapeGlob(string pattern) {
 }
 
 bool matchesShellPattern(ShellWord word, string subject, bool ignoreCase) {
-    auto pattern = word.fnmatchPattern();
+    return matchesFnmatchPattern(word.fnmatchPattern(), subject, ignoreCase);
+}
+
+package bool matchesFnmatchPattern(string pattern, string subject, bool ignoreCase) {
     // Match libc's byte-string boundary explicitly rather than truncating.
     if (pattern.canFindNul() || subject.canFindNul())
         throw new YshError("shell patterns cannot contain NUL bytes");
@@ -186,7 +273,10 @@ bool matchesShellPattern(ShellWord word, string subject, bool ignoreCase) {
     version (linux) {} else {
         if (ignoreCase) throw new YshError("nocasematch is not translated on this target");
     }
-    return fnmatch(pattern.toStringz(), subject.toStringz(), ignoreCase ? caseFold : 0) == 0;
+    int flags = ignoreCase ? caseFold : 0;
+    // The Oils libc wrapper enables extended matching for dynamic patterns too.
+    static if (extendedGlobSupported) flags |= libcPatterns.FNM_EXTMATCH;
+    return fnmatch(pattern.toStringz(), subject.toStringz(), flags) == 0;
 }
 
 private bool canFindNul(string value) {
@@ -209,4 +299,27 @@ unittest {
     slash.append("a\\*", false);
     assert(!matchesShellPattern(slash, "a\\tail", false));
     assert(matchesShellPattern(slash, "a*", false));
+}
+
+unittest {
+    static if (extendedGlobSupported) {
+        ShellWord first, second, nested;
+        first.append("a*", true);
+        second.append("b", false);
+        nested.appendExtendedGlob('+', [second]);
+        ShellWord pattern;
+        pattern.appendExtendedGlob(',', [first, nested, ShellWord.init]);
+        pattern.append(".txt", false);
+        assert(matchesShellPattern(pattern, "a*.txt", false));
+        assert(matchesShellPattern(pattern, "bbb.txt", false));
+        assert(matchesShellPattern(pattern, ".txt", false));
+        assert(!matchesShellPattern(pattern, "apple.txt", false));
+
+        ShellWord dynamicPattern, quotedPattern;
+        dynamicPattern.append("@(a|b)", false, true);
+        quotedPattern.append("@(a|b)", true);
+        assert(matchesShellPattern(dynamicPattern, "a", false));
+        assert(!matchesShellPattern(quotedPattern, "a", false));
+        assert(matchesShellPattern(quotedPattern, "@(a|b)", false));
+    }
 }
