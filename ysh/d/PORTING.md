@@ -4,6 +4,26 @@ The target is the complete YSH implementation in D.
 
 The native D implementation is incomplete. The checkpoints and ledger below track progress toward the whole reachable language and runtime.
 
+## Inspected source-hosted checkpoint, 2026-11-30
+
+Source `49ab2115764cac32023c2f4e060fb25bf1894078` passed its
+[ysh-d push workflow](https://github.com/dilapidated-shed/oils/actions/runs/46513220421).
+The downloaded artifact and its source-bound receipt verify native 949 plain
+passes/170 failures across 1,119 inherited cases and reference 1,046 passes/73
+failures. Shared read has native 62 passes/2 failures and reference 62 passes,
+one `ok-4` and one failure. Unit execution passed 63 CLI-inclusive modules and
+62 library modules. These counts measure the selected existing assertions.
+
+The [checkpoint receipt](qualification/accepted-cases-49ab211.receipt.tsv)
+records the exact binary and result hashes. The proposed accepted-case manifest
+adds individual pass protection to the unchanged October 27 regression floor.
+Its observed failure rows record inventory; they are not new allowances.
+This evidence qualifies the named source/host run, not any later documentation
+or testing change, whole-language compatibility, managed delivery or devices.
+
+The sections below retain their dated historical evidence. In particular, the
+November 19 “next measured gap” for compgen describes that checkpoint.
+
 ## Canonical native help resources and usage, 2026-11-19
 
 This continues SUN IL0-CFREE-01 from retained branch head

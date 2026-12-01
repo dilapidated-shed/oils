@@ -1,0 +1,21 @@
+schema	grease-d-accepted-case-checkpoint-v1
+status	CHECKPOINT_PROPOSAL
+source_revision	49ab2115764cac32023c2f4e060fb25bf1894078
+evidence_kind	HOSTED_EXACT_SOURCE_EXISTING_ASSERTIONS
+workflow_run_url	https://github.com/dilapidated-shed/oils/actions/runs/46513220421
+native_sha256	63b99a6a5e25127bd0df326100cd286b4b41c55d7b69ad73ed6546fadd74714c
+inherited_results_sha256	8d12ae4ffdac3fd0ff817a04b89ef6ad05e8b05ecfa616a97affc3e5aa7f75ee
+shared_read_results_sha256	639d7c89a39d3184f04593f98952d72017f1b3a11752ed66f4b3f0ffff3efda5
+manifest_sha256	9edaace22ca55b869580a6b27c2435919b77584882504a3684e2ece210d91eca
+manifest_rows	2366
+fixtures	82
+require_pass_rows	2119
+retained_allowance_rows	1
+observed_failure_rows	246
+inherited_candidate_pass	949
+inherited_reference_pass	1046
+shared_read_candidate_pass	62
+shared_read_reference_pass	62
+shared_read_reference_alternative	ok-4
+scope	Protect observed satisfaction of existing assertions; not independent semantic truth or whole-language compatibility
+historical_baseline	October 27 baseline remains unchanged and separately enforced
