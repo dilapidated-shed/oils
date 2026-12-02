@@ -375,8 +375,9 @@ class Run:
         os.replace(temporary, self.directory / "receipt.tsv")
 
 
-def run_fixture(session, fixture, mode, expected_keys, stem=None):
-    fixture_file = fixture_path(fixture)
+def run_fixture(session, fixture, mode, expected_keys, stem=None, *, qualification=False):
+    fixture_file = QUALIFICATION / fixture if qualification else fixture_path(fixture)
+    fixture = str(fixture_file.relative_to(ROOT))
     session.record_input(fixture_file)
     # Use the historical basename contract for log names.
     stem = stem or fixture_file.stem.removesuffix(".test")
@@ -489,6 +490,9 @@ FOCUSED_SUITES = {
     "word-eval": (66, ("native-osh", "osh")),
     "startup-eval": (11, ("ysh-d", "ysh")),
 }
+YSH_REGRESSIONS = {
+    "noclobber": 5,
+}
 FOCUSED_COMPARISON = re.compile(
     r"compare ((?:spec|ysh/d/qualification)/[a-z0-9][a-z0-9_-]*\.test\.sh)"
     r" (0|[1-9][0-9]*)(?:-(0|[1-9][0-9]*))?"
@@ -558,6 +562,18 @@ def run_focused(session, suite, python2):
     print(f"Focused {suite}: {len(expected)} tables, "
           f"{sum(len(keys) for keys in expected.values())} strict passes; see {log}",
           flush=True)
+
+
+def run_ysh_regression(session, name):
+    expected = {(case, shell) for case in range(YSH_REGRESSIONS[name])
+                for shell in labels("ysh")}
+    observed, _ = run_fixture(session, name + ".test.sh", "ysh", expected,
+                              qualification=True)
+    failures = [(case, shell, verdict) for (case, shell), verdict in observed.items()
+                if verdict != "pass"]
+    if failures:
+        raise RuntimeError(f"{name} regressions: {failures!r}; see {session.directory}")
+    print(f"{name}: {len(observed)} strict YSH passes")
 
 
 def record_bytes(session, name, contents):
@@ -734,7 +750,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, help="fresh evidence directory")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--fixture", help="run one unchanged inherited fixture")
-    scope.add_argument("--focused", choices=tuple(FOCUSED_SUITES))
+    scope.add_argument("--focused", choices=(*FOCUSED_SUITES, *YSH_REGRESSIONS))
     scope.add_argument("--observe", choices=("completion", "smoke"))
     args = parser.parse_args()
     observed = args.observe and "observe-" + args.observe
@@ -746,7 +762,10 @@ def main():
         session.complete()
         return 0
     if args.focused:
-        run_focused(session, args.focused, session.python2)
+        if args.focused in YSH_REGRESSIONS:
+            run_ysh_regression(session, args.focused)
+        else:
+            run_focused(session, args.focused, session.python2)
         session.complete()
         return 0
     return run_inherited(session, args.fixture)

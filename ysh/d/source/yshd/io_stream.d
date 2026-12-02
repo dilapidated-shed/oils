@@ -2,9 +2,42 @@ module yshd.io_stream;
 
 import std.stdio : File;
 import std.conv : to;
+import std.exception : ErrnoException;
+import std.string : toStringz;
 import core.stdc.errno : errno, EINTR;
 import core.stdc.string : strerror;
 import core.sys.posix.unistd : read;
+
+/// Open a plain output redirect with noclobber enabled.
+File openNoclobberOutput(string path) {
+    import std.conv : octal;
+    import core.stdc.errno : EEXIST;
+    import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY;
+    import core.sys.posix.sys.stat : stat, fstat, stat_t, S_ISREG;
+    import core.sys.posix.sys.types : mode_t;
+    import core.sys.posix.unistd : close;
+
+    auto name = path.toStringz();
+    stat_t target;
+    bool exists = stat(name, &target) == 0;
+    if (exists && S_ISREG(target.st_mode))
+        throw new ErrnoException("noclobber: " ~ path, EEXIST);
+
+    // Create a missing path atomically. Open a special file without O_TRUNC
+    // and verify the opened descriptor in case the path changed since stat.
+    auto flags = O_WRONLY | (exists ? 0 : O_CREAT | O_EXCL);
+    auto fd = open(name, flags, cast(mode_t)octal!666);
+    if (fd < 0) throw new ErrnoException("noclobber: " ~ path);
+    scope (failure) close(fd);
+    if (exists) {
+        if (fstat(fd, &target) < 0) throw new ErrnoException("noclobber: " ~ path);
+        if (S_ISREG(target.st_mode))
+            throw new ErrnoException("noclobber: " ~ path, EEXIST);
+    }
+    File output;
+    output.fdopen(fd, "w");
+    return output;
+}
 
 class StreamReadError : Exception {
     this(int error) { super(to!string(strerror(error))); }

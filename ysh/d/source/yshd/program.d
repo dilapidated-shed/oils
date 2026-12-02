@@ -20,6 +20,7 @@ import yshd.expr : AssignmentScope, ParseError, evaluate, validateExpression,
 import yshd.func_proc : FunctionParameter, FunctionReturn, ProcReturn, YshFunction, YshProc, ProcSignature;
 import yshd.io_ysh : WriteEncoding, encodeDataValue, renderEcho,
     renderWrite, spliceArray, DataEncodeError, dataOptions;
+import yshd.io_stream : openNoclobberOutput;
 import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview,
     missingHereDocument, ParameterWordMode;
@@ -86,6 +87,12 @@ private struct WhileCommand {
 private bool completeCommandWord(string source, Token token) {
     auto end = token.offset + token.text.length;
     return end == source.length || " \t\r\n;|&()<>".indexOf(source[end]) >= 0;
+}
+
+private bool isRedirectOperator(TokenKind kind) {
+    return kind == TokenKind.greater || kind == TokenKind.clobber ||
+        kind == TokenKind.shiftRight || kind == TokenKind.less ||
+        kind == TokenKind.shiftLeft || kind == TokenKind.tripleLess;
 }
 
 private size_t timeKeywordEnd(string source, Token token) {
@@ -1455,8 +1462,7 @@ class ProgramParser {
     private bool pipelineStatementStart(TokenKind kind) const {
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace || kind == TokenKind.ifKeyword ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
-            kind == TokenKind.greater || kind == TokenKind.less || kind == TokenKind.shiftRight ||
-            kind == TokenKind.shiftLeft || kind == TokenKind.tripleLess ||
+            isRedirectOperator(kind) ||
             kind == TokenKind.trueKeyword || kind == TokenKind.falseKeyword ||
             kind == TokenKind.colon ||
             kind == TokenKind.stringValue || kind == TokenKind.doubleQuoted ||
@@ -1604,8 +1610,7 @@ class ProgramParser {
     private bool redirectableStatementStart(TokenKind kind) const {
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
-            kind == TokenKind.greater || kind == TokenKind.less || kind == TokenKind.shiftRight ||
-            kind == TokenKind.shiftLeft || kind == TokenKind.tripleLess ||
+            isRedirectOperator(kind) ||
             kind == TokenKind.trueKeyword || kind == TokenKind.falseKeyword ||
             kind == TokenKind.colon ||
             kind == TokenKind.stringValue || kind == TokenKind.doubleQuoted ||
@@ -1654,9 +1659,7 @@ class ProgramParser {
             if (token.kind == TokenKind.eof) break;
             if (!depth && (token.kind == TokenKind.pipe || token.kind == TokenKind.andIf ||
                     token.kind == TokenKind.orIf || token.kind == TokenKind.amp ||
-                    token.kind == TokenKind.greater || token.kind == TokenKind.less ||
-                    token.kind == TokenKind.shiftRight || token.kind == TokenKind.shiftLeft ||
-                    token.kind == TokenKind.tripleLess)) return null;
+                    isRedirectOperator(token.kind))) return null;
             if (!depth && isEndStatement(token.kind)) {
                 auto remaining = source_[current_.offset + token.offset .. $].strip();
                 if (remaining.length && remaining != ";") return null;
@@ -1752,8 +1755,7 @@ class ProgramParser {
         foreach (index, token; tokens) {
             if (token.offset < copiedThrough) continue;
             auto kind = token.kind;
-            if (kind != TokenKind.greater && kind != TokenKind.shiftRight &&
-                    kind != TokenKind.less && kind != TokenKind.tripleLess && kind != TokenKind.shiftLeft) continue;
+            if (!isRedirectOperator(kind)) continue;
             auto begin = token.offset;
             int descriptor = kind == TokenKind.less || kind == TokenKind.tripleLess || kind == TokenKind.shiftLeft ? 0 : 1;
             if (index > 0 && tokens[index - 1].kind == TokenKind.integer &&
@@ -1785,7 +1787,7 @@ class ProgramParser {
             auto operandParser = new ProgramParser(source_[statementStart + operandStart .. $], true, returnMode_,
                 false, parserOptions_, null, false, multiline_, &spliceSyntax_, true, ParameterWordMode.none,
                 false, documentPreview_);
-            bool duplicate = operandParser.current_.kind == TokenKind.amp;
+            bool duplicate = kind != TokenKind.clobber && operandParser.current_.kind == TokenKind.amp;
             if (duplicate) operandParser.advance();
             auto rawStart = operandStart + operandParser.current_.offset;
             auto parts = operandParser.readCommandWord(null);
@@ -1941,8 +1943,10 @@ class ProgramParser {
                     selected.rewind();
                 } else {
                     try {
-                        selected = File(redirect.operand, redirect.kind == TokenKind.less
-                            ? "r" : redirect.kind == TokenKind.shiftRight ? "a" : "w");
+                        if (redirect.kind == TokenKind.greater && mem.options.get("noclobber"))
+                            selected = openNoclobberOutput(redirect.operand);
+                        else selected = File(redirect.operand, redirect.kind == TokenKind.less
+                                ? "r" : redirect.kind == TokenKind.shiftRight ? "a" : "w");
                     } catch (ErrnoException error) {
                         mem.errorFile.writeln("ysh-d: ", error.msg);
                         mem.lastStatus = 1;
@@ -2143,9 +2147,7 @@ class ProgramParser {
         auto bodyStart = current_.offset;
         auto body = collectBlock();
         auto bodyEnd = lastBlockEnd_;
-        if (current_.kind == TokenKind.less || current_.kind == TokenKind.greater ||
-                current_.kind == TokenKind.shiftRight || current_.kind == TokenKind.shiftLeft ||
-                current_.kind == TokenKind.tripleLess) {
+        if (isRedirectOperator(current_.kind)) {
             auto suffixStart = current_.offset;
             auto scanner = new CommandScanner(source_[suffixStart .. $], returnMode_, parserOptions_, multiline_, false, 0,
                 &spliceSyntax_, trackSyntaxCursor_ ? &scannedSyntax_ : null, suffixStart, documentPreview_);

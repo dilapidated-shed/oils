@@ -300,6 +300,12 @@ jobs:
       - name: Qualify unchanged shift cases through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-shift.grease
 
+      - name: Qualify noclobber through default YSH entrypoints
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused noclobber
+          --output-dir ysh/d/.build/qualification/noclobber
+
       - name: Qualify paired reporter I/O boundaries through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-reporter-io.grease
 
