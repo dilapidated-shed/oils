@@ -232,6 +232,7 @@ class Memory {
     private CommandHistory commandHistory_;
     TrapState traps;
     JobTable jobs;
+    int foregroundPipelineDepth;
     bool canReplaceProcess;
     // CLI -n applies to the main input after startup files have executed.
     bool evaluatingStartup;

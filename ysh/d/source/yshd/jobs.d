@@ -8,6 +8,7 @@ import core.sys.posix.sys.wait;
 import core.sys.posix.signal : kill, SIGCONT, SIGINT;
 import core.sys.posix.unistd : getpgrp, tcsetpgrp, isatty;
 
+import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory;
 import yshd.traps : TrapState;
 import yshd.value : YshError, UsageError;
@@ -57,6 +58,7 @@ class Job {
 
 class JobTable {
     bool controlEnabled;
+    JobTerminal terminal;
     // The CLI owns all of its child launches. Embedded callers may have
     // unrelated children and keep foreground waits restricted to their PID.
     bool ownsAllChildren;
@@ -69,6 +71,16 @@ class JobTable {
         if (visible) job.id = nextId++;
         jobs ~= job;
         return job;
+    }
+
+    /// Release a job record after its owner has collected its children.
+    void discard(Job job) {
+        foreach (index, current; jobs) {
+            if (current is job) {
+                jobs = jobs[0 .. index] ~ jobs[index + 1 .. $];
+                return;
+            }
+        }
     }
 
     private Job record(int pid, int rawStatus) {
@@ -174,15 +186,69 @@ class JobTable {
         return status;
     }
 
-    private Job find(string word) {
+    private void settleControlledForeground(Job job, bool interrupted) {
+        if (job.done()) return;
+        // A signal sent directly to the shell PID does not reach the
+        // terminal's foreground group. Forward it before leaving the shell.
+        if (interrupted) kill(-job.group, SIGINT);
+        foreach (index, pid; job.pids) {
+            while (job.states[index] != ChildState.done) {
+                if (job.states[index] == ChildState.stopped) {
+                    if (!interrupted) break;
+                    // Deliver the queued interrupt even if a stop arrived
+                    // just before the shell processed its own SIGINT.
+                    kill(pid, SIGCONT);
+                    job.states[index] = ChildState.running;
+                }
+                WaitEvent event;
+                if (waitOne(pid, event, null) < 0) break;
+            }
+        }
+    }
+
+    /// The launcher (or fg) has already given the terminal to the job.
+    int waitControlledForeground(Job job, Memory mem) {
+        assert(terminal !is null && job.group > 0);
+        scope (exit) {
+            terminal.reclaim();
+            if (job.done()) discard(job);
+        }
+        int status;
+        try {
+            status = waitFor(job, mem, false);
+        } catch (ShellExit control) {
+            settleControlledForeground(job, control.status == 130);
+            throw control;
+        }
+        if (!job.done()) {
+            if (!job.visible) {
+                job.visible = true;
+                job.id = nextId++;
+            }
+            foreach (index, state; job.states) {
+                if (state == ChildState.stopped) {
+                    mem.errorFile.writef("\n[%%%d] PID %d Stopped with signal %d\n",
+                        job.id, job.pids[index], status - 128);
+                    break;
+                }
+            }
+        }
+        return status;
+    }
+
+    private bool selectable(Job job, bool resumableOnly) {
+        return job.visible && !job.consumed && (!resumableOnly || !job.done());
+    }
+
+    private Job find(string word, bool resumableOnly = false) {
         if (!word.length || word[0] == '%') {
             if (!word.length || word == "%" || word == "%%" || word == "%+") {
-                foreach_reverse (job; jobs) if (!job.consumed && job.visible) return job;
+                foreach_reverse (job; jobs) if (selectable(job, resumableOnly)) return job;
                 return null;
             }
             if (word == "%-") {
                 bool skipped;
-                foreach_reverse (job; jobs) if (!job.consumed && job.visible) {
+                foreach_reverse (job; jobs) if (selectable(job, resumableOnly)) {
                     if (skipped) return job;
                     skipped = true;
                 }
@@ -191,12 +257,12 @@ class JobTable {
             int id;
             try { id = to!int(word[1 .. $]); }
             catch (Exception error) { return null; }
-            foreach (job; jobs) if (!job.consumed && job.visible && job.id == id) return job;
+            foreach (job; jobs) if (selectable(job, resumableOnly) && job.id == id) return job;
         } else {
             int pid;
             try { pid = to!int(word); }
             catch (Exception error) { throw new UsageError("expected PID or jobspec, got '" ~ word ~ "'"); }
-            foreach_reverse (job; jobs) if (job.visible && !job.consumed && job.pidForWait() == pid) return job;
+            foreach_reverse (job; jobs) if (selectable(job, resumableOnly) && job.pidForWait() == pid) return job;
         }
         return null;
     }
@@ -296,13 +362,25 @@ class JobTable {
     }
 
     int foreground(string[] words, Memory mem) {
-        auto job = find(words.length ? words[0] : "");
+        auto job = find(words.length ? words[0] : "", true);
         if (job is null || !job.group) { mem.errorFile.writeln("fg: No job to put in the foreground"); return 1; }
+        if (terminal !is null) {
+            terminal.giveTo(job.group);
+            scope (failure) terminal.reclaim();
+            if (kill(-job.group, SIGCONT) < 0) {
+                terminal.reclaim();
+                mem.errorFile.writeln("fg: ", to!string(strerror(errno)));
+                return 1;
+            }
+            mem.errorFile.writef("[%%%d] PID %d Continued\n", job.id, job.group);
+            foreach (ref state; job.states) if (state == ChildState.stopped) state = ChildState.running;
+            return waitControlledForeground(job, mem);
+        }
         auto tty = mem.inputFile.fileno();
-        auto terminal = isatty(tty) != 0;
-        if (terminal && tcsetpgrp(tty, job.group) < 0)
+        auto hasTerminal = isatty(tty) != 0;
+        if (hasTerminal && tcsetpgrp(tty, job.group) < 0)
             throw new YshError("cannot give terminal to job: " ~ to!string(strerror(errno)), 2);
-        scope (exit) { if (terminal) tcsetpgrp(tty, getpgrp()); }
+        scope (exit) { if (hasTerminal) tcsetpgrp(tty, getpgrp()); }
         if (kill(-job.group, SIGCONT) < 0) { mem.errorFile.writeln("fg: ", to!string(strerror(errno))); return 1; }
         foreach (ref state; job.states) if (state == ChildState.stopped) state = ChildState.running;
         return waitFor(job, mem, false);

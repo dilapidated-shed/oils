@@ -492,6 +492,7 @@ FOCUSED_SUITES = {
 }
 YSH_REGRESSIONS = {
     "foreground-reaping": 1,
+    "foreground-terminal": 1,
     "noclobber": 5,
     "wait-all": 5,
 }
