@@ -312,6 +312,12 @@ jobs:
           --focused wait-all
           --output-dir ysh/d/.build/qualification/wait-all
 
+      - name: Qualify foreground and background child reaping through YSH
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused foreground-reaping
+          --output-dir ysh/d/.build/qualification/foreground-reaping
+
       - name: Qualify paired reporter I/O boundaries through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-reporter-io.grease
 
