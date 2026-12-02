@@ -492,6 +492,7 @@ FOCUSED_SUITES = {
 }
 YSH_REGRESSIONS = {
     "noclobber": 5,
+    "wait-all": 5,
 }
 FOCUSED_COMPARISON = re.compile(
     r"compare ((?:spec|ysh/d/qualification)/[a-z0-9][a-z0-9_-]*\.test\.sh)"
