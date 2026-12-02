@@ -37,6 +37,7 @@ oil-python-sources() {
 
   # mycpp: exclude Python 3 sources
   # devtools/services: also exclude Python 3
+  # ysh/d/qualification: host drivers run under Python 3
   # 2025-11: added _build to remove _build/{boxed,deps-source/wedge}
   find $repo_root \
     -name _tmp -a -prune -o \
@@ -52,6 +53,7 @@ oil-python-sources() {
     -name testdata -a -prune -o \
     -name Python-2.7.13 -a -prune -o \
     -name spec -a -prune -o \
+    -path "$repo_root/ysh/d/qualification" -a -prune -o \
     -name win32 -a -prune -o \
     -name services -a -prune -o \
     -name '*.py' -a -printf "$fmt"
