@@ -16,6 +16,7 @@ import yshd.program : Errexit, InteractiveInputLine, ShellExit, executeInteracti
     parseProgram, renderInteractivePrompt;
 import yshd.func_proc : ProcReturn;
 import yshd.glob : globPaths;
+import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
 import yshd.help : HelpBuiltin, printHelpFlag;
@@ -269,6 +270,10 @@ private int runInteractiveStdin(Memory mem) {
 private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loadMain,
         string mainPath = null, StartupRc rc = StartupRc.init) {
     mem.jobs.ownsAllChildren = true;
+    JobTerminal terminal;
+    // EXIT traps and their signal restoration run before returning the tty to
+    // the parent process group.
+    scope (exit) if (terminal !is null) terminal.restoreForExit();
     mem.traps.initializeMain();
     scope (exit) mem.traps.restore();
     // Capture HOME before --eval can change it. Resolve relative paths after
@@ -296,7 +301,15 @@ private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loa
     }
     if (rc.interactive) mem.history.load(mem.historyPath());
     try {
-        if (loadMain is null) status = runInteractiveStdin(mem);
+        if (loadMain is null) {
+            // Forced-interactive command strings and redirected input have no
+            // terminal job-control scope.
+            if (mem.inputFile.isOpen && mem.errorFile.isOpen)
+                terminal = JobTerminal.acquire(mem.inputFile.fileno(), mem.errorFile.fileno());
+            mem.jobs.terminal = terminal;
+            mem.jobs.controlEnabled = terminal !is null;
+            status = runInteractiveStdin(mem);
+        }
         else if (rc.interactive) status = executeInteractiveCommand(source, mem);
         else { executeProgram(source, mem); status = mem.lastStatus; }
     }
