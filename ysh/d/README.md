@@ -24,6 +24,9 @@ still execute the Grease wrappers in D. The host checks the tables against the
 wrapper's fixture and range declarations and the expected number of comparisons.
 For a full local replay, use a checkout named `oils` and an output directory
 beneath `/home`. Some inherited fixtures assert those path components.
+The [shared-shell coverage inventory](qualification/shared-shell-coverage.md)
+maps process, descriptor, signal, scope and option contracts to their tested
+entrypoints and evidence.
 
 A completed directory contains `receipt.tsv` with its scope, source revision,
 candidate, reference and input identities, and the digests of validated tables
