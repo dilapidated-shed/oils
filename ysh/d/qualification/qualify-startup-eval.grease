@@ -2,15 +2,17 @@
 set -eu -o pipefail
 var root = $(realpath "$(dirname "$0")/../../..")
 cd "$root"
-var output = "$root/ysh/d/.build/startup-eval"
+var output = get(ENV, 'D_QUALIFICATION_OUTPUT', "$root/ysh/d/.build/startup-eval")
+var python2 = get(ENV, 'D_QUALIFICATION_PYTHON2', 'python2.7')
+var candidate = get(ENV, 'D_QUALIFICATION_YSH', "$root/ysh/d/.build/ysh-d")
 
 proc compare (fixture, range, name, count) {
-  env "PYTHONPATH=$root:$root/vendor" python2.7 "$root/test/sh_spec.py" --details --range "$range" --timeout=3 \
+  env "PYTHONPATH=$root:$root/vendor" "$python2" "$root/test/sh_spec.py" --details --range "$range" --timeout=3 \
     --tmp-env "$output/tmp/$name" \
     --path-env "$root/spec/bin:$[ENV.PATH]" \
     --env-pair LC_ALL=C.UTF-8 --env-pair "REPO_ROOT=$root" \
     --tsv-output "$output/$name.tsv" \
-    "$root/$fixture" "$root/ysh/d/.build/ysh-d" "$root/bin/ysh"
+    "$root/$fixture" "$candidate" "$root/bin/ysh"
   var actual = $(grep -Ec '	(ysh-d|ysh)	pass$' "$output/$name.tsv")
   test "$actual" -eq "$count"
 }

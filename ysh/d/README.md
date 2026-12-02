@@ -13,6 +13,42 @@ measure. The [checkpoint receipt](qualification/accepted-cases-49ab211.receipt.t
 binds the source, executable and result-table hashes. Its proposed regression
 floor preserves observed passes alongside the unchanged October 27 baseline.
 
+## Host qualification
+
+`qualification/run-inherited-spec.py` accepts the full inherited suite,
+`--fixture <path>`, or `--focused compgen|word-eval|startup-eval`.
+`qualification/run-shared-read.py` checks the separate shared OSH read fixture.
+Both accept `--python2` and a fresh `--output-dir`. If omitted, the driver
+creates a unique directory under `.build/qualification`. The focused suites
+still execute the Grease wrappers in D. The host checks the tables against the
+wrapper's fixture and range declarations and the expected number of comparisons.
+For a full local replay, use a checkout named `oils` and an output directory
+beneath `/home`. Some inherited fixtures assert those path components.
+
+A completed directory contains `receipt.tsv` with its scope, source revision,
+candidate, reference and input identities, and the digests of validated tables
+and logs. Check the receipt scope and the recorded digests before using a run
+as evidence. Outputs without a completion receipt are diagnostics. A full
+inherited run also prepares the executable aliases used by other Grease checks.
+
+When intentionally editing, renaming, or reordering a checkpointed fixture,
+add `qualification/checkpoint-case-migration.tsv`. Its columns are
+`previous_fixture`, `previous_case`, `fixture`, `case`, `mode`, and
+`fixture_sha256`. Include one reviewed mapping for each original case of every
+affected fixture and a row with empty predecessor fields for each new case.
+Use the destination fixture's exact byte hash. The gate carries both
+historical floors across the mapping and initially records new cases as
+observations. Existing protected cases require a mapped successor.
+
+Review newly passing cases using a completed host receipt and its raw
+results. Adopt them through a new source-bound checkpoint and receipt,
+with the predecessor identities retained and the gate pointed at the new
+checkpoint as part of the review. Keep fixture allowances and the October
+floor in that review. An observed failure stays visible until the results
+establish the change.
+
+## Earlier checkpoints
+
 The following overview records November 19 and earlier checkpoints.
 
 The translation remains incomplete. The November 19 `help` continuation passes
