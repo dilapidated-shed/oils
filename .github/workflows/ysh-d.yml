@@ -306,6 +306,12 @@ jobs:
           --focused noclobber
           --output-dir ysh/d/.build/qualification/noclobber
 
+      - name: Qualify all background stage exits through default YSH entrypoints
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused wait-all
+          --output-dir ysh/d/.build/qualification/wait-all
+
       - name: Qualify paired reporter I/O boundaries through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-reporter-io.grease
 

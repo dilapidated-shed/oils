@@ -70,17 +70,26 @@ class JobTable {
         if (job.done()) job.consumed = true;
     }
 
-    private int waitOne(int pid, out Job changed, Memory mem, bool nonblocking = false) {
-        changed = null;
+    private struct WaitEvent {
+        Job job;
+        int exitedPid;
+        int exitStatus;
+    }
+
+    private int waitOne(int pid, out WaitEvent event, Memory mem, bool nonblocking = false) {
         while (true) {
             int raw;
             auto result = waitpid(pid, &raw, WUNTRACED | (nonblocking ? WNOHANG : 0));
             if (result > 0) {
                 import yshd.process : reportChildSignal;
                 reportChildSignal(raw, mem);
-                if (WIFEXITED(raw) || WIFSIGNALED(raw))
-                    mem.trace.processEnd(result, WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw), mem);
-                changed = record(result, raw); return 0;
+                if (WIFEXITED(raw) || WIFSIGNALED(raw)) {
+                    event.exitedPid = result;
+                    event.exitStatus = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+                    mem.trace.processEnd(result, event.exitStatus, mem);
+                }
+                event.job = record(result, raw);
+                return 0;
             }
             if (result == 0) return -1;
             if (errno == ECHILD) return -1;
@@ -97,8 +106,8 @@ class JobTable {
         while (!job.done() && job.running()) {
             int pid;
             foreach (i, state; job.states) if (state == ChildState.running) { pid = job.pids[i]; break; }
-            Job changed;
-            auto interrupted = waitOne(pid, changed, mem);
+            WaitEvent event;
+            auto interrupted = waitOne(pid, event, mem);
             if (interrupted > 0) {
                 if (interruptible) return interrupted;
                 mem.traps.runPending(mem);
@@ -173,21 +182,30 @@ class JobTable {
         bool haveRunning;
         foreach (job; jobs) if (!job.consumed && job.running()) haveRunning = true;
         if (!haveRunning) return next ? 127 : 0;
+        const checkEachExit = all && !next;
         int result;
         while (true) {
-            Job changed;
-            auto interrupted = waitOne(-1, changed, mem);
+            WaitEvent event;
+            auto interrupted = waitOne(-1, event, mem);
             if (interrupted > 0) return interrupted;
             if (interrupted < 0) return next ? 127 : result;
-            if (changed !is null && changed.done()) {
-                auto code = changed.status();
-                consume(changed);
-                if (verbose) mem.errorFile.writeln("(wait) PID ", changed.pidForWait(), " exited with status ", code);
-                if (next) return code;
-                if (all && code != 0) {
+            auto changed = event.job;
+            // wait --all remembers failures from every child reaped by this
+            // invocation. Other forms of wait still return the job's status.
+            if (checkEachExit && changed !is null && event.exitedPid) {
+                if (verbose)
+                    mem.errorFile.writeln("(wait) PID ", event.exitedPid, " exited with status ", event.exitStatus);
+                if (event.exitStatus != 0) {
                     result = 1;
                     if (verbose) mem.errorFile.writeln("wait --all: will fail with status 1");
                 }
+            }
+            if (changed !is null && changed.done()) {
+                auto code = changed.status();
+                consume(changed);
+                if (verbose && !checkEachExit)
+                    mem.errorFile.writeln("(wait) PID ", changed.pidForWait(), " exited with status ", code);
+                if (next) return code;
             }
             haveRunning = false;
             foreach (job; jobs) if (!job.consumed && job.running()) haveRunning = true;
