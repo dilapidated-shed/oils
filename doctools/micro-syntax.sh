@@ -179,6 +179,8 @@ readonly -a SHELL_TESTS=(
 
   'echo one # comment'
 
+  'read --all <<< text (place(&line))'
+
   'cat <<EOF
 hello $world
 EOF'

@@ -607,6 +607,9 @@ bool Matcher<sh_mode_e>::Match(Lexer<sh_mode_e>* lexer, Token* tok) {
         ["]                    { TOK_MODE(Id::Str, sh_mode_e::DQ); }
         "$'"                   { TOK_MODE(Id::Str, sh_mode_e::DollarSQ); }
 
+        // Consume a here-string as one token so its tail cannot start a here doc.
+        "<<<"                  { TOK(Id::Other); }
+
         // <<- is another syntax
         here_op    = "<<" [-]? [ \t]*;
         h_delim    = [_a-zA-Z][_a-zA-Z0-9]*;
