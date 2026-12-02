@@ -560,6 +560,174 @@ def run_focused(session, suite, python2):
           flush=True)
 
 
+def record_bytes(session, name, contents):
+    file = session.directory / name
+    file.write_bytes(contents)
+    session.record_output(file)
+
+
+def observe_process(session, name, executable, args, cwd, expected, status=0, stdin=b"", stderr=b""):
+    env = {**os.environ, "LC_ALL": "C", "ENV": "", "BASH_ENV": ""}
+    record_bytes(session, name + ".expected.stdout", expected)
+    record_bytes(session, name + ".expected.stderr", stderr)
+    record_bytes(session, name + ".expected.status", f"{status}\n".encode("ascii"))
+    try:
+        process = subprocess.run([executable, *args], cwd=cwd, input=stdin, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    except subprocess.TimeoutExpired as error:
+        record_bytes(session, name + ".stdout", error.stdout or b"")
+        record_bytes(session, name + ".stderr", error.stderr or b"")
+        record_bytes(session, name + ".status", b"timeout\n")
+        raise RuntimeError(f"{name}: process timed out") from error
+    record_bytes(session, name + ".stdout", process.stdout)
+    record_bytes(session, name + ".stderr", process.stderr)
+    record_bytes(session, name + ".status", f"{process.returncode}\n".encode("ascii"))
+    if process.returncode != status:
+        raise RuntimeError(f"{name}: status {process.returncode}, expected {status}")
+    if process.stderr != stderr:
+        raise RuntimeError(f"{name}: stderr bytes differ")
+    if process.stdout != expected:
+        raise RuntimeError(f"{name}: stdout bytes differ")
+
+
+def completion_directory(scratch):
+    files = (b"z space", b"a\tcolumn", b"middle\nrow", b"-leading", b"zz-trailing\n", b"raw-\xff")
+    directories = (b"z dir", b"a\tdir", b"middle\ndir", b"dir-\xff")
+    names = files + directories
+    directory = os.fsencode(scratch / "entries")
+    os.mkdir(directory)
+    # The order produced by readdir is a property of the fixture filesystem.
+    # Try several creation orders and require a distinguishable sorting control.
+    for offset in range(len(names)):
+        for name in names[offset:] + names[:offset]:
+            path = os.path.join(directory, name)
+            if name in directories:
+                os.mkdir(path)
+            else:
+                with open(path, "xb"):
+                    pass
+        entries = os.listdir(directory)
+        dirs = [entry for entry in entries if entry in directories]
+        if entries != sorted(entries) and dirs != sorted(dirs):
+            return directory, entries, dirs
+        for name in names:
+            path = os.path.join(directory, name)
+            if name in directories:
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+    raise RuntimeError("Completion filesystem supplied only lexicographic enumeration; "
+                       "use a qualification directory with observable traversal order")
+
+
+def observe_completion(session):
+    scratch = session.directory / "tmp"
+    scratch.mkdir()
+    path, entries, dirs = completion_directory(scratch)
+    witness = scratch / "witness"
+    record_bytes(session, "enumeration-method.txt", b"Python host os.listdir(bytes path)\n")
+    for mode, executable in (("native-osh", session.directory / "native-osh"),
+                             ("osh", ROOT / "bin/osh")):
+        for case, script, output, status, changes_witness in (
+            ("word-order", "compgen -W 'second first first' ''", b"second\nfirst\nfirst\n", 0, False),
+            ("word-no-match", "compgen -W 'first second' third", b"", 1, False),
+            ("pathname-order", "compgen -P '[' -S ']' -f entries/",
+             b"".join(b"[entries/" + entry + b"]\n" for entry in entries), 0, False),
+            ("directory-order", "compgen -P '[' -S ']' -d entries/",
+             b"".join(b"[entries/" + entry + b"]\n" for entry in dirs), 0, False),
+            ("path-no-match", "compgen -f entries/absent", b"", 1, False),
+            ("substitution", """compgen -W '$(printf x >> witness; printf "a b")'""",
+             b"a\nb\n", 0, True),
+            ("substitution-no-match", """compgen -W '$(printf x >> witness; printf "a b")' z""",
+             b"", 1, True),
+        ):
+            name = mode + "-" + case
+            witness.write_bytes(b"seed")
+            record_bytes(session, name + ".witness.before", witness.read_bytes())
+            observed_witness = None
+            before_inventory = sorted(os.listdir(os.fsencode(scratch)))
+            before_entries = os.listdir(path)
+            record_bytes(session, name + ".inventory.before.nul", b"\0".join(before_inventory) + b"\0")
+            record_bytes(session, name + ".enumeration.before.nul", b"\0".join(before_entries) + b"\0")
+            if before_entries != entries:
+                raise RuntimeError(f"{name}: fixture enumeration changed before the subprocess")
+            try:
+                observe_process(session, name, executable, ["-c", script], scratch, output, status)
+            finally:
+                after_inventory = sorted(os.listdir(os.fsencode(scratch)))
+                after_entries = os.listdir(path)
+                record_bytes(session, name + ".inventory.after.nul", b"\0".join(after_inventory) + b"\0")
+                record_bytes(session, name + ".enumeration.after.nul", b"\0".join(after_entries) + b"\0")
+                if witness.is_file() and not witness.is_symlink():
+                    observed_witness = witness.read_bytes()
+                    record_bytes(session, name + ".witness", observed_witness)
+            if before_inventory != after_inventory or before_entries != after_entries:
+                raise RuntimeError(f"{name}: scratch inventory or directory order changed")
+            expected_witness = b"seedx" if changes_witness else b"seed"
+            if observed_witness != expected_witness:
+                raise RuntimeError(f"{name}: substitution witness bytes differ")
+    print("Exact completion observations passed for native OSH and Oils")
+
+
+def observe_smoke(session):
+    scratch = session.directory / "tmp"
+    scratch.mkdir()
+    (scratch / "sourced.ysh").write_bytes(b"echo sourced\n")
+    (scratch / "read.txt").write_bytes(b"alpha\nbeta\n")
+    for name, args, output, status, stdin in (
+        ("expression", ["1 + 2 * 3"], b"7\n", 0, b""),
+        ("assignment", ["-c", "var x = 1; setvar x = 42"], b"", 0, b""),
+        ("words", ["-c", """var items = ['a b', 'c d']; var answer = 42; write @items;
+write $answer $[6 * 7] @[['x', 'y']]; echo s=$answer; echo "value=$answer"; echo pre$answer-post;
+for i, item in red green blue { echo "$i:$item" }; echo hello world; echo -n joined;
+write one two; write --sep '_' --end ' END' -- alpha beta; write -n x; write y"""],
+         b"a b\nc d\n42\n42\nx\ny\ns=42\nvalue=42\npre42-post\n0:red\n1:green\n2:blue\n"
+         b"hello world\njoinedone\ntwo\nalpha_beta ENDxy\n", 0, b""),
+        ("encodings", ["-c", r"write --json u'\u{3bc}' x; write --j8 b'\yfe\yff' y"],
+         '"μ"\n"x"\nb\'\\yfe\\yff\'\n"y"\n'.encode("utf-8"), 0, b""),
+        ("echo", ["-c", r"echo -en 'abc\ndef\n'; echo -e xy 'ab\cde' zzz"], b"abc\ndef\nxy ab", 0, b""),
+        ("printf", ["-c", r"shopt -s ysh:upgrade; printf '<%s>\n' alpha beta"], b"<alpha>\n<beta>\n", 0, b""),
+        ("environment", ["-c", r"""setglobal ENV.YSH_D_PROBE = 'from-d'; sh -c 'printf "%s\n" "$YSH_D_PROBE"'"""],
+         b"from-d\n", 0, b""),
+        ("pipeline", ["-c", r"printf 'one\ntwo\n' | grep two"], b"two\n", 0, b""),
+        ("pipeline-read", ["-c", r"write alpha beta | grep beta; printf 'left\nright\n' | read --all; echo captured=$[_reply]"],
+         b"beta\ncaptured=left\nright\n\n", 0, b""),
+        ("temporary-environment", ["-c", r"""AA=temporary sh -c 'printf "%s\n" "$AA"';
+proc show_env { sh -c 'printf "%s\n" "$BB"' }; BB=inside-proc show_env"""],
+         b"temporary\ninside-proc\n", 0, b""),
+        ("eval", ["-c", "eval 'echo evaluated'; :"], b"evaluated\n", 0, b""),
+        ("source", ["-c", "source sourced.ysh"], b"sourced\n", 0, b""),
+        ("exit", ["-c", "exit 23"], b"", 23, b""),
+        ("stdin", [], b"stdin-mode\n", 0, b"echo stdin-mode\n"),
+        ("here-string", ["-c", "read --all <<< 'here value'; echo \"$[_reply]\""], b"here value\n\n", 0, b""),
+        ("child-status", ["+e", "-c", "sh -c 'exit 7'; echo status=$?"], b"status=7\n", 0, b""),
+        ("substitutions", ["-c", "echo value=$(printf captured); write -- @(seq 3)"], b"value=captured\n1\n2\n3\n", 0, b""),
+        ("containers", ["-c", """var a = [1, 2, 3]; var d = {key: 42}; echo len=$[len(a)] abs=$[abs(-3)] max=$[max(3, 9, 4)];
+echo "key $[d["key"]]"; var strings = @[a]; write -- @strings"""],
+         b"len=3 abs=3 max=9\nkey 42\n1\n2\n3\n", 0, b""),
+        ("alias", ["-c", """shopt -s ysh:all
+alias ll='echo alias-ok'
+ll
+unalias ll
+if alias ll { echo wrong } else { echo status=$? }"""], b"alias-ok\nstatus=1\n", 0, b""),
+        ("redirection", ["-c", """echo first > redirected; echo second >> redirected; cat < redirected;
+if (true) { echo block } > redirected; cat redirected"""], b"first\nsecond\nblock\n", 0, b""),
+        ("shell-status", ["+e", "-c", "x=assigned; echo x=$x; true; echo true=$?; false; echo false=$?; assert [1 + 1 === 2]"],
+         b"x=assigned\ntrue=0\nfalse=1\n", 0, b""),
+        ("collection-methods", ["-c", """var items = list(1..<4); call items->append(4); call items->insert(-1, 9);
+echo list=$[items => join(',')]; var d = {a: 2}; call d->inc('a', 3); call d->append('seen', 7);
+echo keys=$[d => keys() => join('/')]; echo starts=$['abc' => startsWith('a')] trim=$['xxabcxx' => trim('xx')] upper=$['ab' => upper()]"""],
+         b"list=1,2,3,9,4\nkeys=a/seen\nstarts=true trim=abc upper=AB\n", 0, b""),
+        ("typed-output", ["-c", "var d = {a: 1, b: [2, 3]}; json write (d, space=0); pp test_ (d)"],
+         b'{"a":1,"b":[2,3]}\n(Dict)   {"a":1,"b":[2,3]}\n', 0, b""),
+        ("read", ["-c", r"""read --all < read.txt; echo all=$[_reply]; read --line < read.txt; echo line=$[_reply]"""],
+         b"all=alpha\nbeta\n\nline=alpha\n", 0, b""),
+    ):
+        stderr = b"alias: ll: not found\n" if name == "alias" else b""
+        observe_process(session, name, session.binary, args, scratch, output, status, stdin, stderr)
+    print("Exact stdout, stderr and status for 24 native smoke commands")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--python2", default="python2.7")
@@ -567,9 +735,16 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--fixture", help="run one unchanged inherited fixture")
     scope.add_argument("--focused", choices=tuple(FOCUSED_SUITES))
+    scope.add_argument("--observe", choices=("completion", "smoke"))
     args = parser.parse_args()
-    name = args.focused or ("fixture-" + Path(args.fixture).stem if args.fixture else "full")
+    observed = args.observe and "observe-" + args.observe
+    name = observed or args.focused or ("fixture-" + Path(args.fixture).stem if args.fixture else "full")
     session = Run(name, args.output_dir, args.python2)
+    if args.observe:
+        observe = observe_completion if args.observe == "completion" else observe_smoke
+        observe(session)
+        session.complete()
+        return 0
     if args.focused:
         run_focused(session, args.focused, session.python2)
         session.complete()
@@ -580,6 +755,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError, csv.Error, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, csv.Error, subprocess.SubprocessError) as error:
         print("inherited-spec: " + str(error), file=sys.stderr)
         sys.exit(2)

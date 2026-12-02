@@ -31,6 +31,14 @@ and logs. Check the receipt scope and the recorded digests before using a run
 as evidence. Outputs without a completion receipt are diagnostics. A full
 inherited run also prepares the executable aliases used by other Grease checks.
 
+The same driver accepts `--observe completion` and `--observe smoke`. It
+retains the expected and observed stdout, stderr, and exit status for each
+process. Completion runs native OSH and the Oils reference against one
+directory. The host records raw traversal order and scratch inventory as
+NUL-delimited names and checks the substitution witness itself. The
+filesystem must supply a nonlexicographic traversal order so the check can
+detect sorting. The existing completion fixtures still run separately.
+
 When intentionally editing, renaming, or reordering a checkpointed fixture,
 add `qualification/checkpoint-case-migration.tsv`. Its columns are
 `previous_fixture`, `previous_case`, `fixture`, `case`, `mode`, and
