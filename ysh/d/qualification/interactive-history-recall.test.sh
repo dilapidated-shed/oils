@@ -17,7 +17,7 @@ DOWN = b"\x1b[B"
 END = b"\x05"
 ENTER = b"\r"
 NEWLINE = b"\r\n"
-deadline = time.monotonic() + 2
+PHASE_TIMEOUT = 2
 
 @contextmanager
 def terminal(shell, arguments, history):
@@ -34,6 +34,7 @@ def terminal(shell, arguments, history):
     status = None
     def expect(marker):
         nonlocal pending
+        deadline = time.monotonic() + PHASE_TIMEOUT
         while marker not in pending:
             remaining = deadline - time.monotonic()
             assert remaining > 0 and select.select([master], [], [], remaining)[0], (marker, pending)
@@ -55,8 +56,8 @@ def terminal(shell, arguments, history):
     def cancel(prompt):
         send(b"\x03")
         # The Python reference can receive SIGINT before it waits in select.
-        # Repeat once if the first signal produced no terminal output.
-        if not pending and not select.select([master], [], [], 0.1)[0]:
+        # The native editor must recover from the first signal.
+        if shell.name != "ysh-d" and not pending and not select.select([master], [], [], 0.1)[0]:
             send(b"\x03")
         return expect(NEWLINE + prompt)
 
@@ -65,6 +66,7 @@ def terminal(shell, arguments, history):
         send(b"\x04")
         if visible_eof:
             expect(b"^D" + NEWLINE)
+        deadline = time.monotonic() + PHASE_TIMEOUT
         while time.monotonic() < deadline:
             pid, result = os.waitpid(child, os.WNOHANG)
             if pid:
@@ -141,9 +143,26 @@ with terminal(ysh, ["--norc", "-i"], Path("redirect.history")) as (expect, send,
     expect(prompt)
     send(b"exec > redirected" + ENTER)
     expect(NEWLINE + prompt)
+
+    # Redirected stdout forces plain terminal input on both implementations.
+    send(b"if (true) {" + ENTER)
+    expect(NEWLINE + b"> ")
+    send(b"write -- skipped" + ENTER)
+    expect(NEWLINE + b"> ")
+    send(b"unsubmitted")
+    expect(b"unsubmitted")
+    send(b"\x03")
+    expect(b"^C")
+    send(ENTER)
+    expect(NEWLINE + b"> ")
+    send(b"}" + ENTER)
+    expect(NEWLINE + prompt)
+    send(b"write -- status:$?" + ENTER)
+    expect(NEWLINE + prompt)
+
     send(b"write -- after-redirect" + ENTER)
     expect(NEWLINE + prompt)
     finish(visible_eof=False)
-assert Path("redirected").read_bytes() == b"after-redirect\n^D\n"
+assert Path("redirected").read_bytes() == b"status:130\nafter-redirect\n^D\n"
 ''' $[ENV.SH]
 ## stdout-json: ""

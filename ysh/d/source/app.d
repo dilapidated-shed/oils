@@ -218,6 +218,7 @@ private int runInteractiveStdin(Memory mem) {
         auto prompt = continuing ? "> " : renderInteractivePrompt(mem.interactivePrompt(), mem);
         string line;
         bool eof;
+        bool interrupted;
         try {
             auto inputFile = mem.inputFile;
             auto outputFile = mem.outputFile;
@@ -230,7 +231,11 @@ private int runInteractiveStdin(Memory mem) {
             if (!terminal || editor is null) {
                 mem.errorFile.write(prompt);
                 mem.errorFile.flush();
-                line = readRawLine(inputFile, eof, true, () { mem.traps.runPending(mem); });
+                void collectSignals() {
+                    if (mem.traps.runPending(mem, true)) interrupted = true;
+                }
+                line = readRawLine(inputFile, eof, true, &collectSignals);
+                collectSignals();
             } else {
                 auto input = editor.readLine(inputFile, outputFile, prompt, mem.history.editorEntries());
                 if (input.interrupted) {
@@ -252,12 +257,12 @@ private int runInteractiveStdin(Memory mem) {
         auto expansion = mem.history.expand(line, mem.options);
         if (expansion.error !is null) {
             mem.outputFile.writeln("history: ", expansion.error);
-            return InteractiveInputLine(null, eof, true);
+            return InteractiveInputLine(null, eof, true, interrupted);
         }
         if (expansion.changed) mem.outputFile.writeln("! ", expansion.line);
         mem.history.record(expansion.line);
         if (eof) mem.outputFile.writeln("^D");
-        return InteractiveInputLine(expansion.line, eof);
+        return InteractiveInputLine(expansion.line, eof, false, interrupted);
     });
 }
 

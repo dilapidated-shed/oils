@@ -220,17 +220,21 @@ class TrapState {
         }
     }
 
-    void runPending(Memory mem, bool readingTerminal = false) {
-        if (runningSignals) return;
+    /// Terminal input handles an untrapped interrupt at its own command boundary.
+    bool runPending(Memory mem, bool readingTerminal = false) {
+        if (runningSignals) return false;
         runningSignals = true;
         scope (exit) runningSignals = false;
+        bool interrupted;
         foreach (number; takePending()) {
             string name;
             foreach (item; signalNames()) if (number == item.number) { name = item.name; break; }
             auto action = name in actions;
             if (action is null) {
-                // The editor has already discarded the interrupted input.
-                if (number == SIGINT && !readingTerminal) throw new ShellExit(130);
+                if (number == SIGINT) {
+                    if (!readingTerminal) throw new ShellExit(130);
+                    interrupted = true;
+                }
                 continue;
             }
             if (action.ignored) continue;
@@ -242,6 +246,7 @@ class TrapState {
             scope (exit) { mem.lastStatus = status; mem.pipelineStatus = pipeline; mem.currentLine = line; }
             executeProgram(source, mem, false, multiline);
         }
+        return interrupted;
     }
 
     void runDebug(Memory mem) {
