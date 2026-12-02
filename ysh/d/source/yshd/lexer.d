@@ -66,6 +66,7 @@ enum TokenKind {
     tilde,
     shiftLeft,
     shiftRight,
+    clobber,
     tripleLess,
     ellipsis,
     dotDotLess,
@@ -783,6 +784,10 @@ class Lexer {
         if (startsWith(">>")) {
             position_ += 2;
             return Token(TokenKind.shiftRight, ">>", start);
+        }
+        if (shellWordMode() && startsWith(">|")) {
+            position_ += 2;
+            return Token(TokenKind.clobber, ">|", start);
         }
         if (startsWith("<=")) {
             position_ += 2;
