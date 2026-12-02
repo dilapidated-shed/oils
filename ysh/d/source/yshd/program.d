@@ -7301,6 +7301,7 @@ struct InteractiveInputLine {
     string text;
     bool eof;
     bool rejected;
+    bool interrupted;
 }
 
 int executeInteractiveCommand(string source, Memory mem,
@@ -7310,10 +7311,12 @@ int executeInteractiveCommand(string source, Memory mem,
     size_t offset;
     size_t firstLine = 1;
     bool eof;
+    bool interrupted;
     while (true) {
         if (offset == source.length) {
             if (readLine is null) break;
             auto input = readLine(false);
+            interrupted |= input.interrupted;
             if (input.rejected) continue;
             source = input.text;
             eof = input.eof;
@@ -7324,6 +7327,7 @@ int executeInteractiveCommand(string source, Memory mem,
         auto parsed = previewInteractiveLine(pending, mem, readLine !is null && !eof);
         if (parsed.needsInput) {
             auto input = readLine(true);
+            interrupted |= input.interrupted;
             if (input.rejected) {
                 foreach (ch; pending) if (ch == '\n') ++firstLine;
                 source = null;
@@ -7348,6 +7352,13 @@ int executeInteractiveCommand(string source, Memory mem,
         // Execute the validated line and its here-documents without exposing
         // any following input to the executor's lexical lookahead.
         if (!parsed.hasCommand || mem.options.get("noexec")) continue;
+        if (interrupted) {
+            // Without line editing, the reference reads through the complete
+            // command, then consumes SIGINT before executing its first leaf.
+            interrupted = false;
+            status = mem.lastStatus = 130;
+            continue;
+        }
         try {
             executeProgram(line, mem);
             status = mem.lastStatus;
