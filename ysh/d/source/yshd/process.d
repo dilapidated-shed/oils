@@ -12,47 +12,17 @@ import yshd.func_proc : ProcReturn;
 import yshd.value : InterpreterFailure, YshError;
 import yshd.program : ShellExit, Errexit;
 import yshd.trace : TraceScope, TraceProcessKind;
+import yshd.jobs : JobTable, ForegroundChild;
 
 version (Posix) {
     import core.stdc.errno : errno, EINTR, EACCES, ENOENT, ENOTDIR, ENOEXEC;
     import core.stdc.string : strerror;
-    import core.sys.posix.sys.types : pid_t;
-    import core.sys.posix.sys.wait : waitpid, WIFEXITED, WEXITSTATUS,
-        WIFSIGNALED, WTERMSIG;
+    import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG;
     import core.sys.posix.unistd : fork, _exit, execve, dup2, close, read, write, setpgid,
         sysconf, _SC_OPEN_MAX, getpid;
     import core.sys.posix.poll : poll, pollfd, POLLIN;
     import core.sys.posix.fcntl : fcntl, F_DUPFD;
     import core.sys.posix.signal : signal, SIGPIPE, SIG_DFL, kill, SIGINT, SIGTERM;
-}
-
-private int waitSourceChild(int child, Memory mem = null) {
-    version (Posix) {
-        int status;
-        pid_t result;
-        while (true) {
-            result = waitpid(child, &status, 0);
-            if (result >= 0 || errno != EINTR) break;
-            if (mem !is null) {
-                try { mem.traps.runPending(mem); }
-                catch (ShellExit control) {
-                    if (control.status == 130) kill(child, SIGINT);
-                    waitSourceChild(child);
-                    throw control;
-                }
-            }
-        }
-        if (result < 0) throw new YshError("waitpid failed for pipeline child");
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            auto resultStatus = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-            if (mem !is null) mem.trace.processEnd(child, resultStatus, mem);
-            if (WIFSIGNALED(status)) reportChildSignal(status, mem);
-            return resultStatus;
-        }
-        throw new YshError("pipeline child has no terminal status");
-    } else {
-        throw new YshError("source pipelines require POSIX process support");
-    }
 }
 
 void reportChildSignal(int rawStatus, Memory mem) {
@@ -70,6 +40,9 @@ void reportChildSignal(int rawStatus, Memory mem) {
 /// Root $$ remains the original shell PID, independently of the OS child PID.
 private void prepareSubProgram(Memory mem) {
     mem.trace.newProcess(getpid());
+    auto ownsAllChildren = mem.jobs.ownsAllChildren;
+    mem.jobs = new JobTable();
+    mem.jobs.ownsAllChildren = ownsAllChildren;
     mem.traps.clearForSubProgram(mem.options.get("errtrace"));
     mem.returnMode = ReturnMode.shell;
     mem.canReplaceProcess = true;
@@ -105,7 +78,10 @@ int runSourceJob(string[] stages, Memory mem,
     mem.errorFile.flush();
     scope (exit) {
         foreach (ref link; links) link.close();
-        if (!started) foreach (child; children) { kill(child, SIGTERM); waitSourceChild(child); }
+        if (!started) foreach (child; children) {
+            kill(child, SIGTERM);
+            mem.jobs.waitForeground(mem.jobs.registerForeground(child));
+        }
     }
     foreach (index, stage; stages) {
         auto child = fork();
@@ -133,14 +109,16 @@ int runSourceJob(string[] stages, Memory mem,
             // Both sides set the group, closing the parent/exec race.
             setpgid(child, group);
         }
-        mem.trace.processStart(child, stages.length > 1 ? TraceProcessKind.pipelinePart :
-            background ? TraceProcessKind.fork : TraceProcessKind.forkWait, [], mem);
         children ~= child;
         descriptions ~= "Simple";
     }
     foreach (ref link; links) link.close();
     auto job = mem.jobs.add(children, group, background, descriptions);
     started = true;
+    // PS4 expansion can wait on its own command substitution.
+    foreach (child; children)
+        mem.trace.processStart(child, stages.length > 1 ? TraceProcessKind.pipelinePart :
+            background ? TraceProcessKind.fork : TraceProcessKind.forkWait, [], mem);
     if (background) {
         mem.lastBackgroundPid = job.pidForWait();
         return 0;
@@ -160,7 +138,7 @@ int runSourcePipeline(string[] stages, Memory mem,
     scope (exit) --mem.errTrapSuppression;
     version (Posix) {
         auto links = new Pipe[stages.length - 1];
-        int[] children;
+        ForegroundChild[] children;
         int[] statuses = new int[stages.length];
         auto originalInput = mem.inputFile;
         scope (exit) mem.inputFile = originalInput;
@@ -169,7 +147,7 @@ int runSourcePipeline(string[] stages, Memory mem,
         scope (exit) {
             foreach (ref link; links) link.close();
             // Also reap producers when the final command exits or throws.
-            foreach (child; children) if (child > 0) waitSourceChild(child);
+            foreach (child; children) if (!child.done) mem.jobs.waitForeground(child);
         }
         foreach (ref link; links) link = pipe();
         foreach (index; 0 .. stages.length - 1) {
@@ -209,8 +187,8 @@ int runSourcePipeline(string[] stages, Memory mem,
                 mem.errorFile.flush();
                 _exit(status);
             }
+            children ~= mem.jobs.registerForeground(child);
             mem.trace.processStart(child, TraceProcessKind.pipelinePart, [], mem);
-            children ~= child;
         }
         foreach (index, ref link; links) {
             link.writeEnd.close();
@@ -227,12 +205,10 @@ int runSourcePipeline(string[] stages, Memory mem,
         }
         mem.inputFile = originalInput;
         links[$ - 1].readEnd.close();
-        foreach (index, ref child; children) {
-            statuses[index] = waitSourceChild(child, mem);
+        foreach (index, child; children) {
+            statuses[index] = mem.jobs.waitForeground(child, mem);
             if (statuses[index] == 141 && mem.options.get("sigpipe_status_ok")) statuses[index] = 0;
-            child = 0;
         }
-        children = [];
         mem.pipelineStatus = statuses.dup;
         if (mem.pipefail) {
             foreach_reverse (status; statuses) if (status != 0) return status;
@@ -297,13 +273,13 @@ SourceCapture captureSource(string source, Memory mem,
             mem.errorFile.flush();
             _exit(status);
         }
-        mem.trace.processStart(child, TraceProcessKind.commandSub, [], mem);
+        auto tracked = mem.jobs.registerForeground(child);
         foreach (ref link; links) link.writeEnd.close();
-        bool reaped;
         scope (exit) {
             foreach (ref link; links) link.close();
-            if (!reaped) waitSourceChild(child);
+            if (!tracked.done) mem.jobs.waitForeground(tracked);
         }
+        mem.trace.processStart(child, TraceProcessKind.commandSub, [], mem);
         pollfd[] descriptors;
         foreach (ref link; links) descriptors ~= pollfd(link.readEnd.fileno(), POLLIN, 0);
         auto remaining = descriptors.length;
@@ -331,8 +307,7 @@ SourceCapture captureSource(string source, Memory mem,
                 else result.stderrText ~= buffer[0 .. cast(size_t)count];
             }
         }
-        result.status = waitSourceChild(child, mem);
-        reaped = true;
+        result.status = mem.jobs.waitForeground(tracked, mem);
         return result;
     } else {
         throw new YshError("command substitution requires POSIX process support");
@@ -474,8 +449,10 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
     auto child = launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1),
         mem.descriptorFile(2), environment, replacing, useDefaultPath, mem.extraDescriptors,
         false, "", false, path);
+    auto tracked = mem.jobs.registerForeground(child);
+    scope (exit) if (!tracked.done) mem.jobs.waitForeground(tracked);
     mem.trace.processStart(child, TraceProcessKind.external, argv, mem);
-    return waitSourceChild(child, mem);
+    return mem.jobs.waitForeground(tracked, mem);
 }
 
 /// builtin/process_osh.py:Exec bypasses command/proc/builtin lookup and replaces
@@ -513,28 +490,21 @@ int runPipeline(string[][] commands, Memory mem) {
         links ~= pipe();
     }
 
-    int[] children;
+    ForegroundChild[] children;
     children.reserve(commands.length);
-    try {
-        foreach (index, command; commands) {
-            auto input = index == 0 ? mem.inputFile : links[index - 1].readEnd;
-            auto output = index + 1 == commands.length
-                ? mem.outputFile
-                : links[index].writeEnd;
-            auto environment = mem.childEnvironment();
-            auto path = index + 1 == commands.length ? mem.searchPath.cachedLookup(command[0]) :
-                mem.searchPath.lookupForSubprogram(command[0]);
-            children ~= launchExternal(command, input, output, mem.errorFile,
-                environment, false, false, mem.extraDescriptors, false, "", false, path);
-        }
-    } catch (Exception error) {
-        foreach (ref link; links) {
-            link.close();
-        }
-        foreach (child; children) {
-            waitSourceChild(child);
-        }
-        throw error;
+    scope (exit) {
+        foreach (ref link; links) link.close();
+        foreach (child; children) if (!child.done) mem.jobs.waitForeground(child);
+    }
+    foreach (index, command; commands) {
+        auto input = index == 0 ? mem.inputFile : links[index - 1].readEnd;
+        auto output = index + 1 == commands.length ? mem.outputFile : links[index].writeEnd;
+        auto environment = mem.childEnvironment();
+        auto path = index + 1 == commands.length ? mem.searchPath.cachedLookup(command[0]) :
+            mem.searchPath.lookupForSubprogram(command[0]);
+        auto child = launchExternal(command, input, output, mem.errorFile,
+            environment, false, false, mem.extraDescriptors, false, "", false, path);
+        children ~= mem.jobs.registerForeground(child);
     }
 
     // Only the children should retain the pipe descriptors. Closing the
@@ -546,7 +516,7 @@ int runPipeline(string[][] commands, Memory mem) {
     int status;
     int[] statuses;
     foreach (index, child; children) {
-        auto childStatus = waitSourceChild(child, mem);
+        auto childStatus = mem.jobs.waitForeground(child, mem);
         if (childStatus == 141 && mem.options.get("sigpipe_status_ok")) childStatus = 0;
         statuses ~= childStatus;
         if ((mem.pipefail && childStatus != 0) ||

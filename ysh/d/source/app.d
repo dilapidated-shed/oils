@@ -268,6 +268,7 @@ private int runInteractiveStdin(Memory mem) {
 
 private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loadMain,
         string mainPath = null, StartupRc rc = StartupRc.init) {
+    mem.jobs.ownsAllChildren = true;
     mem.traps.initializeMain();
     scope (exit) mem.traps.restore();
     // Capture HOME before --eval can change it. Resolve relative paths after

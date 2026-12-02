@@ -5,14 +5,25 @@ import std.string : startsWith;
 import core.stdc.errno : errno, EINTR, ECHILD;
 import core.stdc.string : strerror;
 import core.sys.posix.sys.wait;
-import core.sys.posix.signal : kill, SIGCONT;
+import core.sys.posix.signal : kill, SIGCONT, SIGINT;
 import core.sys.posix.unistd : getpgrp, tcsetpgrp, isatty;
 
 import yshd.state : Memory;
 import yshd.traps : TrapState;
 import yshd.value : YshError, UsageError;
+import yshd.program : ShellExit;
 
 enum ChildState { running, stopped, done }
+
+/// Status belongs to the launch that registered the PID, even after the
+/// child has been reaped on behalf of another foreground or background wait.
+class ForegroundChild {
+    immutable int pid;
+    package bool done;
+    package int status;
+
+    this(int pid) { this.pid = pid; }
+}
 
 /// One background process or pipeline. PidForWait is the last pipeline PID;
 /// the process group leader is separate, as in core/process.py.
@@ -46,7 +57,11 @@ class Job {
 
 class JobTable {
     bool controlEnabled;
+    // The CLI owns all of its child launches. Embedded callers may have
+    // unrelated children and keep foreground waits restricted to their PID.
+    bool ownsAllChildren;
     private Job[] jobs;
+    private ForegroundChild[int] foregroundChildren;
     private int nextId = 1;
 
     Job add(int[] pids, int group, bool visible, string[] descriptions) {
@@ -70,28 +85,46 @@ class JobTable {
         if (job.done()) job.consumed = true;
     }
 
+    ForegroundChild registerForeground(int pid) {
+        auto child = new ForegroundChild(pid);
+        assert(pid !in foregroundChildren);
+        foregroundChildren[pid] = child;
+        return child;
+    }
+
     private struct WaitEvent {
         Job job;
         int exitedPid;
         int exitStatus;
     }
 
-    private int waitOne(int pid, out WaitEvent event, Memory mem, bool nonblocking = false) {
+    private int waitOne(int pid, out WaitEvent event, Memory mem, bool wantStops = true) {
         while (true) {
             int raw;
-            auto result = waitpid(pid, &raw, WUNTRACED | (nonblocking ? WNOHANG : 0));
+            auto result = waitpid(pid, &raw, wantStops ? WUNTRACED : 0);
             if (result > 0) {
                 import yshd.process : reportChildSignal;
-                reportChildSignal(raw, mem);
                 if (WIFEXITED(raw) || WIFSIGNALED(raw)) {
                     event.exitedPid = result;
                     event.exitStatus = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
-                    mem.trace.processEnd(result, event.exitStatus, mem);
+                    if (auto child = result in foregroundChildren) {
+                        (*child).done = true;
+                        (*child).status = event.exitStatus;
+                        foregroundChildren.remove(result);
+                        if (mem !is null) mem.trace.processEnd(result, event.exitStatus, mem);
+                        reportChildSignal(raw, mem);
+                        return 0;
+                    }
                 }
                 event.job = record(result, raw);
+                if (ownsAllChildren && event.job is null && !(result in foregroundChildren))
+                    throw new YshError("reaped an unregistered shell child " ~ to!string(result), 127);
+                if (mem !is null) {
+                    reportChildSignal(raw, mem);
+                    if (event.exitedPid) mem.trace.processEnd(result, event.exitStatus, mem);
+                }
                 return 0;
             }
-            if (result == 0) return -1;
             if (errno == ECHILD) return -1;
             if (errno == EINTR) {
                 auto number = TrapState.interruptSignal();
@@ -102,12 +135,32 @@ class JobTable {
         }
     }
 
+    int waitForeground(ForegroundChild child, Memory mem = null) {
+        auto pid = mem !is null && ownsAllChildren ? -1 : child.pid;
+        while (!child.done) {
+            WaitEvent event;
+            auto result = waitOne(pid, event, mem, false);
+            if (result < 0)
+                throw new YshError("child status is unavailable for PID " ~ to!string(child.pid), 127);
+            if (result > 0 && mem !is null) {
+                try {
+                    mem.traps.runPending(mem);
+                } catch (ShellExit control) {
+                    if (!child.done && control.status == 130) kill(child.pid, SIGINT);
+                    waitForeground(child);
+                    throw control;
+                }
+            }
+        }
+        return child.status;
+    }
+
     int waitFor(Job job, Memory mem, bool interruptible = true) {
         while (!job.done() && job.running()) {
             int pid;
             foreach (i, state; job.states) if (state == ChildState.running) { pid = job.pids[i]; break; }
             WaitEvent event;
-            auto interrupted = waitOne(pid, event, mem);
+            auto interrupted = waitOne(ownsAllChildren ? -1 : pid, event, mem);
             if (interrupted > 0) {
                 if (interruptible) return interrupted;
                 mem.traps.runPending(mem);
@@ -143,7 +196,7 @@ class JobTable {
             int pid;
             try { pid = to!int(word); }
             catch (Exception error) { throw new UsageError("expected PID or jobspec, got '" ~ word ~ "'"); }
-            foreach (job; jobs) if (!job.consumed && job.pidForWait() == pid) return job;
+            foreach_reverse (job; jobs) if (job.visible && !job.consumed && job.pidForWait() == pid) return job;
         }
         return null;
     }
@@ -180,7 +233,7 @@ class JobTable {
             return status;
         }
         bool haveRunning;
-        foreach (job; jobs) if (!job.consumed && job.running()) haveRunning = true;
+        foreach (job; jobs) if (job.visible && !job.consumed && job.running()) haveRunning = true;
         if (!haveRunning) return next ? 127 : 0;
         const checkEachExit = all && !next;
         int result;
@@ -192,7 +245,7 @@ class JobTable {
             auto changed = event.job;
             // wait --all remembers failures from every child reaped by this
             // invocation. Other forms of wait still return the job's status.
-            if (checkEachExit && changed !is null && event.exitedPid) {
+            if (checkEachExit && changed !is null && changed.visible && event.exitedPid) {
                 if (verbose)
                     mem.errorFile.writeln("(wait) PID ", event.exitedPid, " exited with status ", event.exitStatus);
                 if (event.exitStatus != 0) {
@@ -200,7 +253,7 @@ class JobTable {
                     if (verbose) mem.errorFile.writeln("wait --all: will fail with status 1");
                 }
             }
-            if (changed !is null && changed.done()) {
+            if (changed !is null && changed.visible && changed.done()) {
                 auto code = changed.status();
                 consume(changed);
                 if (verbose && !checkEachExit)
@@ -208,7 +261,7 @@ class JobTable {
                 if (next) return code;
             }
             haveRunning = false;
-            foreach (job; jobs) if (!job.consumed && job.running()) haveRunning = true;
+            foreach (job; jobs) if (job.visible && !job.consumed && job.running()) haveRunning = true;
             if (!haveRunning) return result;
         }
     }
