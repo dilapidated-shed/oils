@@ -487,7 +487,7 @@ def run_inherited(session, only_fixture):
 
 FOCUSED_SUITES = {
     "compgen": (11, ("native-osh", "osh")),
-    "word-eval": (66, ("native-osh", "osh")),
+    "word-eval": (68, ("native-osh", "osh")),
     "startup-eval": (13, ("ysh-d", "ysh")),
 }
 YSH_REGRESSIONS = {
@@ -496,6 +496,7 @@ YSH_REGRESSIONS = {
     "foreground-reaping": 1,
     "foreground-terminal": 1,
     "noclobber": 5,
+    "tilde-expansion": 5,
     "wait-all": 5,
 }
 FOCUSED_COMPARISON = re.compile(
