@@ -171,6 +171,9 @@ class YshFunction {
         }
         if (restPositionalName.length == 0 &&
                 arguments.length > parameters.length) {
+            if (!parameters.length)
+                throw new YshError(format("Func '%s' takes no positional args, but got %s",
+                    name, arguments.length));
             throw new YshError(format(
                 "Func '%s' takes %s positional args, got %s",
                 name, parameters.length, arguments.length));

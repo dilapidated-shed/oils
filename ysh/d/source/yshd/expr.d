@@ -1903,6 +1903,18 @@ private class YshNativeFunction {
             while (output.length && output[$ - 1] == '\n') output = output[0 .. $ - 1];
             return Value.str(output);
         }
+        if (name == "io.promptVal") {
+            if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
+                    arguments[1].kind != ValueKind.stringValue || (named !is null && named.length))
+                throw new YshTypeError("io.promptVal() expects one Str");
+            auto code = arguments[1].stringValue;
+            if (code.length != 1) {
+                import yshd.pretty : encodeYshString;
+                throw new YshTypeError("promptVal() expected a single char, got " ~ encodeYshString(code));
+            }
+            import yshd.prompt_eval : promptValue;
+            return Value.str(promptValue(code[0], mem));
+        }
         if (name == "io.glob" || name == "io.libcGlob") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
                     arguments[1].kind != ValueKind.stringValue || (named !is null && named.length))
@@ -1945,6 +1957,7 @@ Value[string] builtinNamespaces() {
     ioMethods.set("captureAll", Value.builtin(new YshNativeFunction("io.captureAll")));
     ioMethods.set("glob", Value.builtin(new YshNativeFunction("io.glob")));
     ioMethods.set("libcGlob", Value.builtin(new YshNativeFunction("io.libcGlob")));
+    ioMethods.set("promptVal", Value.builtin(new YshNativeFunction("io.promptVal")));
     auto ioProperties = new YshDict();
     ioProperties.set("stdin", Value.stdinSource());
     result["io"] = Value.object(new YshObject(new YshObject(null, ioMethods), ioProperties));

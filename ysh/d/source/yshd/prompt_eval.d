@@ -12,7 +12,7 @@ import std.string : fromStringz, indexOf, lastIndexOf, replace, startsWith, toSt
 import yshd.help_data : sourceVersionBytes;
 import yshd.program : Errexit, ShellExit;
 import yshd.state : Memory;
-import yshd.value : ValueKind, WordExpansionFailure, YshError;
+import yshd.value : WordExpansionFailure, YshError;
 
 private string promptError(string message) {
     return "<Error: " ~ message ~ "> ";
@@ -34,19 +34,9 @@ private string promptTime(string format) {
 
 private string promptDirectory(Memory mem) {
     auto directory = mem.workingDirectory;
-    if (mem.options.get("env_obj")) {
-        if (auto home = mem.get("ENV").dictValue.find("HOME"))
-            if (home.kind == ValueKind.stringValue)
-                return shortenHome(directory, home.stringValue);
-    } else if (auto home = mem.getCell("HOME")) {
-        if (home.value.kind == ValueKind.stringValue)
-            return shortenHome(directory, home.value.stringValue);
-    }
-    return directory;
-}
-
-private string shortenHome(string directory, string home) {
-    if (directory == home || (directory.startsWith(home) && directory[home.length] == '/'))
+    bool defined;
+    auto home = mem.promptHome(&defined);
+    if (defined && (directory == home || (directory.startsWith(home) && directory[home.length] == '/')))
         return "~" ~ directory[home.length .. $];
     return directory;
 }
@@ -61,7 +51,7 @@ private string promptSubstitution(char code, string argument, Memory mem, string
     case '$': return geteuid() == 0 ? "#" : "$";
     case 'u':
         auto user = geteuid();
-        if (auto entry = getpwuid(user)) return quotePromptData(entry.pw_name.fromStringz().idup);
+        if (auto entry = getpwuid(user)) return entry.pw_name.fromStringz().idup;
         return "<ERROR: Couldn't determine user name for uid " ~ to!string(user) ~ ">";
     case 'h':
     case 'H':
@@ -69,14 +59,14 @@ private string promptSubstitution(char code, string argument, Memory mem, string
         if (gethostname(name.ptr, name.length) != 0) return "";
         auto hostname = name.ptr.fromStringz();
         auto dot = hostname.indexOf('.');
-        return quotePromptData((code == 'h' && dot >= 0 ? hostname[0 .. dot] : hostname).idup);
+        return (code == 'h' && dot >= 0 ? hostname[0 .. dot] : hostname).idup;
     case 's': return language;
     case 'v': return versionText[0 .. versionText.lastIndexOf('.')];
     case 'V': return versionText;
     case 'A': return promptTime("%H:%M");
     case 'D': return promptTime(argument.length ? argument : "%X");
-    case 'w': return quotePromptData(promptDirectory(mem));
-    case 'W': return quotePromptData(mem.workingDirectory[mem.workingDirectory.lastIndexOf('/') + 1 .. $]);
+    case 'w': return promptDirectory(mem);
+    case 'W': return mem.workingDirectory[mem.workingDirectory.lastIndexOf('/') + 1 .. $];
     case 'a': return "\a";
     case 'e': return "\x1b";
     case 'r': return "\r";
@@ -84,6 +74,12 @@ private string promptSubstitution(char code, string argument, Memory mem, string
     case '\\': return "\\";
     default: return promptError("\\" ~ code ~ " is invalid or unimplemented in $PS1");
     }
+}
+
+/// The typed IO method exposes the raw prompt substitution.
+string promptValue(char code, Memory mem) {
+    if (code == 'D') return promptError(r"\D{} not in promptVal()");
+    return promptSubstitution(code, "", mem, mem.helpBuiltin.shellLanguage);
 }
 
 // This byte lexer follows frontend/lexer_def.py's PS1_DEF. The replacement
@@ -130,7 +126,9 @@ private string replacePromptEscapes(string source, Memory mem, string language) 
                 i = start + end;
             }
         } else if ("adehHjlnrstT@AuvVwW!#$\\".indexOf(code) >= 0) {
-            result ~= promptSubstitution(code, "", mem, language).replace("$", "\\$");
+            auto value = promptSubstitution(code, "", mem, language);
+            if ("uhHwW".indexOf(code) >= 0) value = quotePromptData(value);
+            result ~= value.replace("$", "\\$");
             ++i;
         } else {
             result ~= ch;
@@ -210,6 +208,11 @@ unittest {
     assert(evaluatePrompt(r"\w $word \[\033\]x\045\555\000suffix", mem, &interpolate) ==
         "~/$word literal \x1bx%m");
     assert(evaluatePrompt(r"\]bad\[", mem, &interpolate) == "<Error: Unbalanced \\[ and \\]> ");
+    assert(promptValue('D', mem) == r"<Error: \D{} not in promptVal()> ");
+    assert(promptValue('/', mem) == r"<Error: \/ is invalid or unimplemented in $PS1> ");
+    mem.workingDirectory = r"/home/test/`$word\name";
+    assert(promptValue('w', mem) == r"~/`$word\name");
+    assert(promptValue('W', mem) == r"`$word\name");
 
     mem.lastStatus = 7;
     mem.pipelineStatus = [2, 5];
