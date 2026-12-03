@@ -318,6 +318,12 @@ jobs:
           --focused environment-object
           --output-dir ysh/d/.build/qualification/environment-object
 
+      - name: Qualify native tilde expansion through YSH
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused tilde-expansion
+          --output-dir ysh/d/.build/qualification/tilde-expansion
+
       - name: Qualify foreground and background child reaping through YSH
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py

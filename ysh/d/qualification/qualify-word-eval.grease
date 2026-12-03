@@ -83,3 +83,5 @@ compare spec/ysh-builtin-meta.test.sh 5 asdl-original 2
 compare spec/ysh-builtin-meta.test.sh 8-9 cell-printing-original 4
 compare spec/ysh-builtin-meta.test.sh 12-13 typed-printing-original 4
 compare ysh/d/qualification/shell-array-display.test.sh 0-4 shell-array-display 10
+compare spec/tilde.test.sh 0-10 tilde-original-words 22
+compare spec/tilde.test.sh 12-13 tilde-original-strict-prefix 4

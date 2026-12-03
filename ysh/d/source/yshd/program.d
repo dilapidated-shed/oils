@@ -32,6 +32,7 @@ import yshd.var_check : VariableChecker, DefinitionKind;
 import yshd.eval_scope : EvalOptions, withEvalBindings;
 import yshd.dirs : setDirectory, popDirectory, physicalDirectory, runDirectoryBuiltin;
 import yshd.pattern : ShellWord, extendedGlobSupported, matchesShellPattern;
+import yshd.tilde : evaluateTilde, tildeUserByte;
 import yshd.braces : BraceWord, BraceWordPart, detectBraceWord;
 import yshd.eggex : Eggex, parseEggex, EreError;
 import yshd.value : Value, ValueKind, YshDict, UsageError, FatalRuntimeError, UnsetVariableError,
@@ -145,6 +146,7 @@ class YshCommand {
 private enum ConditionKind { word, unary, binary, negate, conjunction, disjunction }
 private enum QuoteContext { doubleQuoted, hereDocument, plugin }
 private enum WordUse { argument, command, assignmentBuiltin }
+private enum TildeMode { leading, assignment, literal }
 
 /// Retained shell conditions are command ASTs. Their words stay unevaluated
 /// until the selected logical operand runs, including substitutions.
@@ -2636,7 +2638,7 @@ class ProgramParser {
                     require(TokenKind.equal, "=");
                     if (isAssociative) {
                         auto keyParser = new ProgramParser(keySource, syntaxOnly_, returnMode_, true, parserOptions_, null, false, false, &spliceSyntax_);
-                        key = keyParser.readScalarWord(mem).text(syntaxOnly_);
+                        key = keyParser.readAssociativeKey(mem);
                     } else {
                         auto arithmetic = parseShellArithmetic(keySource, parserOptions_);
                         if (!syntaxOnly_) {
@@ -2649,7 +2651,9 @@ class ProgramParser {
                     string value;
                     if (valueOffset < source_.length && !isCommandWhitespace(source_[valueOffset]) &&
                             current_.kind != TokenKind.rightParen && !isEndStatement(current_.kind))
-                        value = readScalarWord(mem).text(syntaxOnly_);
+                        value = readScalarWord(mem, false, false, false, null, false, null,
+                            isAssociative ? TildeMode.assignment : TildeMode.leading)
+                            .text(syntaxOnly_);
                     elements.set(key, Value.str(value));
                 } else {
                     if (isAssociative) throw new ParseError("Associative literal requires [key]=value entries");
@@ -2666,7 +2670,8 @@ class ProgramParser {
             string value;
             if (sourceEnd !is null) *sourceEnd = offset;
             if (offset < source_.length && !isCommandWhitespace(source_[offset]) && !isEndStatement(current_.kind))
-                value = readScalarWord(mem, false, false, false, null, false, sourceEnd).text(syntaxOnly_);
+                value = readScalarWord(mem, false, false, false, null, false, sourceEnd, TildeMode.assignment)
+                    .text(syntaxOnly_);
             if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after shell assignment");
             if (!syntaxOnly_) {
                 if (indexed || isAssociative || (cell !is null && cell.value.kind == ValueKind.bashArrayValue)) {
@@ -2680,7 +2685,7 @@ class ProgramParser {
                     if (indexed) {
                         if (isAssociative) {
                             auto keyParser = new ProgramParser(indexSource, false, returnMode_, true, parserOptions_, null, false, false, &spliceSyntax_);
-                            key = keyParser.readScalarWord(mem).text();
+                            key = keyParser.readAssociativeKey(mem);
                         } else key = evaluateShellIndex(indexSource, Value.shellArray(elements), mem);
                         if (!isAssociative && key.length && key[0] == '-')
                             throw new FatalRuntimeError("Invalid negative shell array index");
@@ -4086,7 +4091,8 @@ class ProgramParser {
                 foreach (pattern; arm.patterns) {
                     auto parser = new ProgramParser(pattern, false, returnMode_, true,
                         parserOptions_, null, false, multiline_, &spliceSyntax_);
-                    auto word = parser.readScalarWord(mem, true);
+                    auto word = parser.readScalarWord(mem, true, false, false, null, false, null,
+                        TildeMode.literal);
                     if (matchesShellPattern(word, subject.stringValue, mem.options.get("nocasematch"))) {
                         selected = true;
                         break;
@@ -4166,7 +4172,9 @@ class ProgramParser {
             throw new ParseError(error.msg);
         }
         if (!syntaxOnly_) {
-            auto subject = (new ProgramParser(subjectSource)).readScalarWord(mem).text();
+            auto parser = new ProgramParser(subjectSource);
+            auto subject = parser.readScalarWord(mem, false, false, false, null, false, null,
+                TildeMode.literal).text();
             executeCase(Value.str(subject), arms, mem);
         }
     }
@@ -5318,19 +5326,22 @@ class ProgramParser {
             if (!spliceToken && !builtinSplice && spliceSyntax_.reserveLiteral)
                 throw new ParseError("Literal @ starting a word must be quoted (parse_at_all)");
         }
-        bool assignment;
+        size_t assignmentEquals = size_t.max;
         bool assignmentBuiltin = use == WordUse.assignmentBuiltin;
         if ((assignmentPosition || assignmentBuiltin) && current_.kind == TokenKind.name) {
             auto end = current_.offset;
             while (end < source_.length && asciiIdentifierContinue(source_[end])) ++end;
-            assignment = end < source_.length && source_[end] == '=';
+            if (assignmentBuiltin && source_[end .. $].startsWith("+=")) ++end;
+            if (end < source_.length && source_[end] == '=') assignmentEquals = end;
         }
+        auto assignment = assignmentEquals != size_t.max;
         string[] expanded;
         if (!syntaxOnly_ && (!assignment || assignmentBuiltin) && braceExpansion &&
-                readBraceWord(mem, expanded, use, assignment))
+                readBraceWord(mem, expanded, use, assignmentEquals))
             return expanded;
         auto word = readScalarWord(mem, false, false, assignmentPosition || assignmentBuiltin,
-            null, !assignment || assignmentBuiltin, sourceEnd);
+            null, !assignment || assignmentBuiltin, sourceEnd,
+            assignment ? TildeMode.assignment : TildeMode.leading, assignmentEquals);
         if (syntaxOnly_) return [word.text(true)];
         return commandWordArguments(word, mem, use, assignment);
     }
@@ -5371,7 +5382,9 @@ class ProgramParser {
         return false;
     }
 
-    private bool readBraceWord(Memory mem, out string[] result, WordUse use, bool assignment) {
+    private bool readBraceWord(Memory mem, out string[] result, WordUse use, size_t assignmentEquals) {
+        auto assignment = assignmentEquals != size_t.max;
+        if (assignment) assignmentEquals -= current_.offset;
         size_t end;
         auto brace = readBraceWordSyntax(end);
         if (!brace.present) return false;
@@ -5379,7 +5392,16 @@ class ProgramParser {
         foreach (alternative; brace.expand()) {
             if (!alternative.length) continue;
             ShellWord word;
-            foreach (part; alternative) {
+            bool tildeAllowed = !assignment;
+            for (size_t index; index < alternative.length;) {
+                auto part = alternative[index];
+                if (tildeAllowed && part.token.kind == TokenKind.tilde) {
+                    auto next = appendBraceTilde(alternative, index, word, mem, assignment);
+                    if (next != index) { index = next; tildeAllowed = false; continue; }
+                }
+                ++index;
+                tildeAllowed = assignment && (part.token.kind == TokenKind.colon ||
+                    part.token.offset == assignmentEquals);
                 switch (part.token.kind) {
                 case TokenKind.dollar:
                     auto substitution = new ProgramParser(part.source, false, returnMode_, true,
@@ -5412,6 +5434,44 @@ class ProgramParser {
         return true;
     }
 
+    private static bool tildeDelimiter(char ch, bool assignment) {
+        return ch == '/' || (assignment && ch == ':');
+    }
+
+    private static size_t appendBraceTilde(BraceWordPart[] parts, size_t index,
+            ref ShellWord word, Memory mem, bool assignment) {
+        auto first = index + 1;
+        auto end = first;
+        string user;
+        while (end < parts.length && !tildeDelimiter(parts[end].source[0], assignment)) {
+            // Multiple D tokens may represent one literal username. A gap
+            // between pieces from different brace arms ends that literal.
+            if (end > first && parts[end - 1].token.offset + parts[end - 1].source.length !=
+                    parts[end].token.offset) return index;
+            foreach (char ch; parts[end].source) if (!tildeUserByte(ch)) return index;
+            user ~= parts[end++].source;
+        }
+        word.append(evaluateTilde(user, mem), true);
+        return end;
+    }
+
+    private size_t appendTilde(ref ShellWord word, Memory mem, bool assignment) {
+        if (lexer_.inExtendedGlobArm || source_[current_.offset] != '~') return 0;
+        auto first = current_.offset + 1;
+        while (source_[first .. $].startsWith("\\\n")) first += 2;
+        auto end = first;
+        while (end < source_.length && tildeUserByte(source_[end])) ++end;
+        auto after = end;
+        while (source_[after .. $].startsWith("\\\n")) after += 2;
+        if (after < source_.length && !tildeDelimiter(source_[after], assignment) &&
+                (lexer_.atParameterWordTopLevel || " \t\r\n;|&()<>".indexOf(source_[after]) < 0)) return 0;
+        if (lexer_.offset > end) return 0;
+        word.append(evaluateTilde(source_[first .. end], mem), true);
+        lexer_.skipScalarExpansion(end);
+        advance();
+        return end;
+    }
+
     private size_t readExtendedGlob(ref ShellWord word, Memory mem) {
         if (!extendedGlobSupported)
             throw new ParseError("Extended glob requires libc FNM_EXTMATCH support");
@@ -5438,9 +5498,15 @@ class ProgramParser {
         return end;
     }
 
+    private string readAssociativeKey(Memory mem) {
+        return readScalarWord(mem, false, false, false, null, false, null, TildeMode.literal)
+            .text(syntaxOnly_);
+    }
+
     private ShellWord readScalarWord(Memory mem, bool pattern = false, bool regex = false,
             bool literalBraces = false, BraceWordPart[]* sourceParts = null,
-            bool preserveArrays = false, size_t* sourceEnd = null) {
+            bool preserveArrays = false, size_t* sourceEnd = null, TildeMode tildeMode = TildeMode.leading,
+            size_t assignmentEquals = size_t.max) {
         if (spliceSyntax_.enabled && lexer_.atParameterWordTopLevel && current_.kind == TokenKind.at &&
                 lexer_.canOpenLeadingAtExtendedGlob) throw new ParseError("Unexpected token after @()");
         auto end = current_.offset;
@@ -5449,6 +5515,8 @@ class ProgramParser {
         size_t parts;
         bool tripleQuoted;
         bool hasBrace, hasQuote, allowQuotedJoin;
+        bool tildeAllowed = tildeMode != TildeMode.literal && assignmentEquals == size_t.max;
+        const assignmentTildes = tildeMode == TildeMode.assignment;
         ptrdiff_t braceBalance;
         while (true) {
             // The lexer removes a backslash-newline, including in a word.
@@ -5478,7 +5546,12 @@ class ProgramParser {
                 if (raw[0 .. 3] == "'''" || raw[0 .. 3] == "\"\"\"" ||
                         (raw.length >= 7 && raw[1 .. 4] == "'''")) tripleQuoted = true;
             }
-            if (current_.kind == TokenKind.extendedGlobOpen) {
+            size_t tildeEnd = !syntaxOnly_ && tildeAllowed ? appendTilde(result, mem, assignmentTildes) : 0;
+            tildeAllowed = assignmentTildes && (part.kind == TokenKind.colon || part.offset == assignmentEquals);
+            if (tildeEnd) {
+                end = tildeEnd;
+                consumed = true;
+            } else if (current_.kind == TokenKind.extendedGlobOpen) {
                 end = readExtendedGlob(result, mem);
                 consumed = true;
             } else if (current_.kind == TokenKind.charValue) {
@@ -6271,7 +6344,7 @@ class ProgramParser {
         else {
             auto parser = new ProgramParser(keySource, false, returnMode_, true,
                 parserOptions_, null, false, false, &spliceSyntax_);
-            key = parser.readScalarWord(mem).text();
+            key = parser.readAssociativeKey(mem);
         }
         auto found = value.shellContainer.find(key);
         auto operand = ParameterOperand(found !is null, found is null ? "" : found.stringValue);
@@ -6473,7 +6546,7 @@ class ProgramParser {
             key = evaluateShellIndex(key, value, mem);
         } else {
             size_t end;
-            key = readParameterWord(key, ParameterWordMode.argument, mem, false, end).text();
+            key = readParameterWord(key, ParameterWordMode.argument, mem, false, end, TildeMode.literal).text();
         }
         string element;
         if (auto found = value.shellContainer.find(key)) element = found.stringValue;
@@ -6482,12 +6555,12 @@ class ProgramParser {
     }
 
     private ShellWord readParameterWord(string source, ParameterWordMode mode, Memory mem,
-            bool syntaxOnly, out size_t end) {
+            bool syntaxOnly, out size_t end, TildeMode tildeMode = TildeMode.leading) {
         auto parser = new ProgramParser(source, syntaxOnly, returnMode_, true,
             parserOptions_, null, false, false, &spliceSyntax_, true, mode);
         ShellWord word;
         if (parser.current_.kind != TokenKind.eof && parser.current_.kind != TokenKind.parameterSlash)
-            word = parser.readScalarWord(mem, false, false, false, null, true);
+            word = parser.readScalarWord(mem, false, false, false, null, true, null, tildeMode);
         if (parser.current_.kind != TokenKind.eof && parser.current_.kind != TokenKind.parameterSlash)
             throw new ParseError("Unexpected token in parameter word");
         end = parser.current_.offset;

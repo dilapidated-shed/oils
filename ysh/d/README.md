@@ -183,6 +183,8 @@ pipelines with Ctrl-Z.
 reading and editing. A command prefix adds a layer over the previous `ENV`,
 and child processes inherit string values from those layers. Shell settings
 such as the prompt and `PATH` use the base environment and defaults.
+An unquoted leading `~` uses the configured `HOME`, with a fallback to the
+current account's home. The `~user` spelling looks up the named account.
 
 ## Source map
 
