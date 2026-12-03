@@ -257,7 +257,7 @@ version (unittest) {
         }
         auto output = File.tmpfile(), errors = File.tmpfile();
         auto mem = new Memory(File.tmpfile(), output, errors);
-        mem.get("ENV").dictValue.set("PATH", Value.str(path));
+        mem.baseEnvironment.set("PATH", Value.str(path));
         executeProgram(`
             'time' '%s\n' quoted
             time'' '%s\n' concatenated

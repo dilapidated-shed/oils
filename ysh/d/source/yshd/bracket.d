@@ -49,7 +49,7 @@ private bool defined(string operand, Memory mem) {
     while (end < operand.length && namePart(operand[end])) ++end;
     auto name = operand[0 .. end];
     auto cell = mem.getCell(name);
-    if (end == operand.length) return cell !is null || mem.get("ENV").dictValue.contains(name) || name == "PIPESTATUS";
+    if (end == operand.length) return cell !is null || mem.environmentBinding(name) !is null || name == "PIPESTATUS";
     if (operand[end] != '[' || operand[$ - 1] != ']' || end + 2 == operand.length)
         return invalid("expected name or name[index]");
     auto key = operand[end + 1 .. $ - 1];

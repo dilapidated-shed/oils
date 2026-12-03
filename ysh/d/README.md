@@ -179,6 +179,11 @@ still runs the last stage so builtins can update shell state. Shell-aware
 completion and terminal job control remain partial, including suspension of
 pipelines with Ctrl-Z.
 
+`ENV` is a YSH object. `propView(ENV)` exposes its current properties for
+reading and editing. A command prefix adds a layer over the previous `ENV`,
+and child processes inherit string values from those layers. Shell settings
+such as the prompt and `PATH` use the base environment and defaults.
+
 ## Source map
 
 The implementation currently follows these sources on the Oils/Grease line:

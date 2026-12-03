@@ -78,7 +78,7 @@ version (linux) unittest {
     auto output = File.tmpfile();
     auto errors = File.tmpfile();
     auto mem = new Memory(output, errors);
-    auto env = mem.get("ENV").dictValue;
+    auto env = mem.baseEnvironment;
     env.set("PATH", Value.str(directory));
     env.erase("HOME");
     assert(runExternal(["shell-path-command", "from-shell-path\\n"], mem) == 0);

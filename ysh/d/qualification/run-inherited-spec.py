@@ -491,6 +491,7 @@ FOCUSED_SUITES = {
     "startup-eval": (13, ("ysh-d", "ysh")),
 }
 YSH_REGRESSIONS = {
+    "environment-object": 4,
     "foreground-pipeline-terminal": 1,
     "foreground-reaping": 1,
     "foreground-terminal": 1,
