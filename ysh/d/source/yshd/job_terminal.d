@@ -99,8 +99,9 @@ final class JobTerminal {
             throw new YshError("cannot give terminal to job: " ~ to!string(strerror(errno)), 2);
     }
 
-    void reclaim() nothrow {
-        if (fd >= 0 && getpid() == shellPid) setForeground(shellGroup);
+    void reclaim(int pipelineGroup = 0) nothrow {
+        if (fd >= 0 && getpid() == shellPid && (!pipelineGroup || setForeground(pipelineGroup) < 0))
+            setForeground(shellGroup);
     }
 
     /// Replacements remain in the foreground. Use this only on shell return.
@@ -116,8 +117,8 @@ final class JobTerminal {
         fd = -1;
     }
 
-    /// Called in a forked child. Pipeline children stay in the shell's
-    /// foreground group and keep SIGTSTP ignored under lastpipe.
+    /// Called in a forked child. Pipeline children keep SIGTSTP ignored
+    /// because the shell runs the final stage itself under lastpipe.
     void prepareChild(bool standalone = true) nothrow {
         assert(getpid() != shellPid);
         if (fd < 0) return;

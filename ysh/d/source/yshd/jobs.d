@@ -147,7 +147,7 @@ class JobTable {
         }
     }
 
-    int waitForeground(ForegroundChild child, Memory mem = null) {
+    int waitForeground(ForegroundChild child, Memory mem = null, int interruptGroup = 0) {
         auto pid = mem !is null && ownsAllChildren ? -1 : child.pid;
         while (!child.done) {
             WaitEvent event;
@@ -158,7 +158,10 @@ class JobTable {
                 try {
                     mem.traps.runPending(mem);
                 } catch (ShellExit control) {
-                    if (!child.done && control.status == 130) kill(child.pid, SIGINT);
+                    if (control.status == 130) {
+                        if (interruptGroup) kill(-interruptGroup, SIGINT);
+                        else if (!child.done) kill(child.pid, SIGINT);
+                    }
                     waitForeground(child);
                     throw control;
                 }
@@ -210,7 +213,7 @@ class JobTable {
     int waitControlledForeground(Job job, Memory mem) {
         assert(terminal !is null && job.group > 0);
         scope (exit) {
-            terminal.reclaim();
+            terminal.reclaim(mem.foregroundPipelineGroup);
             if (job.done()) discard(job);
         }
         int status;
@@ -366,10 +369,11 @@ class JobTable {
         if (job is null || !job.group) { mem.errorFile.writeln("fg: No job to put in the foreground"); return 1; }
         if (terminal !is null) {
             terminal.giveTo(job.group);
-            scope (failure) terminal.reclaim();
+            scope (failure) terminal.reclaim(mem.foregroundPipelineGroup);
             if (kill(-job.group, SIGCONT) < 0) {
-                terminal.reclaim();
-                mem.errorFile.writeln("fg: ", to!string(strerror(errno)));
+                auto failure = errno;
+                terminal.reclaim(mem.foregroundPipelineGroup);
+                mem.errorFile.writeln("fg: ", to!string(strerror(failure)));
                 return 1;
             }
             mem.errorFile.writef("[%%%d] PID %d Continued\n", job.id, job.group);

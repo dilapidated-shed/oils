@@ -171,8 +171,11 @@ when both stdin and stdout are terminals and a compatible shared library is
 available. Redirected input or output and hosts without the library use the
 plain interactive reader. The shell owns history expansion, entries and
 persistence. The `!^`, `!$`, and `!*` selectors copy original word spelling
-from the last simple command parsed in the previous entry. Shell-aware
-completion and terminal job control remain partial.
+from the last simple command parsed in the previous entry. A foreground
+pipeline gets its own terminal process group for input and Ctrl-C. The shell
+still runs the last stage so builtins can update shell state. Shell-aware
+completion and terminal job control remain partial, including suspension of
+pipelines with Ctrl-Z.
 
 ## Source map
 

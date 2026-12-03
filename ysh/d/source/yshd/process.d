@@ -16,7 +16,7 @@ import yshd.jobs : Job, JobTable, ChildState, ForegroundChild;
 import yshd.job_terminal : JobTerminal;
 
 version (Posix) {
-    import core.stdc.errno : errno, EINTR, EACCES, ENOENT, ENOTDIR, ENOEXEC;
+    import core.stdc.errno : errno, EINTR, EACCES, ENOENT, ENOTDIR, ENOEXEC, EPERM, ESRCH;
     import core.stdc.string : strerror;
     import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG;
     import core.sys.posix.unistd : fork, _exit, execve, dup2, close, read, write, setpgid,
@@ -48,7 +48,7 @@ private void prepareSubProgram(Memory mem, bool separateGroup = false) {
     mem.jobs.ownsAllChildren = ownsAllChildren;
     mem.traps.clearForSubProgram(mem.options.get("errtrace"));
     if (terminal !is null) terminal.prepareChild(separateGroup);
-    mem.foregroundPipelineDepth = 0;
+    mem.foregroundPipelineGroup = 0;
     mem.returnMode = ReturnMode.shell;
     mem.canReplaceProcess = true;
 }
@@ -65,10 +65,9 @@ struct ForegroundLaunch {
     }
 }
 
-private void awaitForegroundLaunch(ref ForegroundLaunch gate, int group) {
+private void awaitForegroundLaunch(ref ForegroundLaunch gate) {
     gate.ready.readEnd.close();
     gate.start.writeEnd.close();
-    if (setpgid(0, group) < 0) _exit(126);
     immutable char ready = '1';
     long count;
     do { count = write(gate.ready.writeEnd.fileno(), &ready, 1); }
@@ -82,6 +81,59 @@ private void awaitForegroundLaunch(ref ForegroundLaunch gate, int group) {
     if (count != 1 || start != '1') _exit(126);
 }
 
+// Gated children cannot exec until the parent assigns their process group.
+private int setForegroundGroup(int pid, int group, bool allowVanishedGroup = false) {
+    if (!group) group = pid;
+    if (setpgid(pid, group) == 0) return group;
+    auto failure = errno;
+    // An in-shell final stage may reap every producer before it forks.
+    if (allowVanishedGroup && failure == EPERM && kill(-group, 0) < 0 && errno == ESRCH) {
+        if (setpgid(pid, pid) == 0) return pid;
+        failure = errno;
+    }
+    throw new YshError("cannot set the foreground process group: " ~ to!string(strerror(failure)), 2);
+}
+
+private void waitForegroundReady(ref ForegroundLaunch gate, size_t children, Memory mem) {
+    gate.ready.writeEnd.close();
+    // The child must have reset its inherited shell signal handlers before
+    // the terminal starts sending keyboard signals to the new group.
+    foreach (_; 0 .. children) {
+        char ready;
+        while (true) {
+            auto count = read(gate.ready.readEnd.fileno(), &ready, 1);
+            if (count == 1 && ready == '1') break;
+            if (count < 0 && errno == EINTR) mem.traps.runPending(mem);
+            else throw new YshError("foreground process did not initialize", 2);
+        }
+    }
+    gate.ready.readEnd.close();
+}
+
+private void releaseForeground(ref ForegroundLaunch gate, size_t children) {
+    // Keep the parent's read end open until after the release. If the child
+    // has already exited, the one-byte write cannot signal SIGPIPE.
+    foreach (_; 0 .. children) {
+        immutable char ready = '1';
+        long count;
+        do { count = write(gate.start.writeEnd.fileno(), &ready, 1); }
+        while (count < 0 && errno == EINTR);
+        if (count != 1) throw new YshError("cannot release foreground process", 2);
+    }
+    gate.close();
+}
+
+private void startForegroundPipelineMembers(ref ForegroundLaunch gate,
+        ForegroundChild[] children, Memory mem, TraceProcessKind kind, string[] argv = []) {
+    waitForegroundReady(gate, children.length, mem);
+    // PS4 can reap the former group while expanding a command substitution.
+    foreach (child; children) mem.trace.processStart(child.pid, kind, argv, mem);
+    foreach (child; children)
+        mem.foregroundPipelineGroup = setForegroundGroup(child.pid, mem.foregroundPipelineGroup, true);
+    mem.jobs.terminal.giveTo(mem.foregroundPipelineGroup);
+    releaseForeground(gate, children.length);
+}
+
 private int startControlledForeground(Job job, Memory mem, ref ForegroundLaunch gate,
         TraceProcessKind traceKind, string[] argv = []) {
     bool released;
@@ -93,35 +145,11 @@ private int startControlledForeground(Job job, Memory mem, ref ForegroundLaunch 
         gate.close();
         mem.jobs.waitFor(job, mem, false);
     }
-    foreach (pid; job.pids) {
-        if (setpgid(pid, job.group) < 0)
-            throw new YshError("cannot set the foreground process group: " ~ to!string(strerror(errno)), 2);
-    }
-    gate.ready.writeEnd.close();
-    // The child must have reset its inherited shell signal handlers before
-    // the terminal starts sending keyboard signals to the new group.
-    foreach (pid; job.pids) {
-        char ready;
-        while (true) {
-            auto count = read(gate.ready.readEnd.fileno(), &ready, 1);
-            if (count == 1 && ready == '1') break;
-            if (count < 0 && errno == EINTR) mem.traps.runPending(mem);
-            else throw new YshError("foreground process did not initialize", 2);
-        }
-        mem.trace.processStart(pid, traceKind, argv, mem);
-    }
-    gate.ready.readEnd.close();
+    foreach (pid; job.pids) setForegroundGroup(pid, job.group);
+    waitForegroundReady(gate, job.pids.length, mem);
+    foreach (pid; job.pids) mem.trace.processStart(pid, traceKind, argv, mem);
     mem.jobs.terminal.giveTo(job.group);
-    // Keep the parent's read end open until after the release. If the child
-    // has already exited, the one-byte write cannot signal SIGPIPE.
-    foreach (pid; job.pids) {
-        immutable char ready = '1';
-        long count;
-        do { count = write(gate.start.writeEnd.fileno(), &ready, 1); }
-        while (count < 0 && errno == EINTR);
-        if (count != 1) throw new YshError("cannot release foreground process", 2);
-    }
-    gate.close();
+    releaseForeground(gate, job.pids.length);
     released = true;
     return mem.jobs.waitControlledForeground(job, mem);
 }
@@ -149,10 +177,13 @@ int runSourceJob(string[] stages, Memory mem,
     auto links = new Pipe[stages.length - 1];
     foreach (ref link; links) link = pipe();
     int[] children;
+    ForegroundChild[] pipelineChildren;
     string[] descriptions;
     int group;
     bool started;
-    auto controlled = mem.jobs.terminal !is null && !background && !mem.foregroundPipelineDepth;
+    auto controlled = mem.jobs.terminal !is null && !background;
+    auto joinsPipeline = controlled && mem.foregroundPipelineGroup != 0;
+    bool released;
     ForegroundLaunch gate;
     if (controlled) gate = ForegroundLaunch.open();
     scope (exit) if (controlled) gate.close();
@@ -160,7 +191,13 @@ int runSourceJob(string[] stages, Memory mem,
     mem.errorFile.flush();
     scope (exit) {
         foreach (ref link; links) link.close();
-        if (!started) foreach (child; children) {
+        if (joinsPipeline) {
+            if (!released) {
+                foreach (child; pipelineChildren) if (!child.done) kill(child.pid, SIGKILL);
+                gate.close();
+            }
+            foreach (child; pipelineChildren) if (!child.done) mem.jobs.waitForeground(child);
+        } else if (!started) foreach (child; children) {
             kill(child, SIGTERM);
             mem.jobs.waitForeground(mem.jobs.registerForeground(child));
         }
@@ -172,8 +209,8 @@ int runSourceJob(string[] stages, Memory mem,
             try {
                 if (!controlled && mem.jobs.controlEnabled && background) setpgid(0, group);
                 signal(SIGPIPE, SIG_DFL);
-                prepareSubProgram(mem, controlled || background);
-                if (controlled) awaitForegroundLaunch(gate, group);
+                prepareSubProgram(mem, (controlled && !joinsPipeline) || background);
+                if (controlled) awaitForegroundLaunch(gate);
                 if (index) mem.inputFile = links[index - 1].readEnd;
                 if (index + 1 < stages.length) mem.outputFile = links[index].writeEnd;
                 foreach (i, ref link; links) {
@@ -187,6 +224,10 @@ int runSourceJob(string[] stages, Memory mem,
                 _exit(2);
             }
         }
+        if (joinsPipeline) {
+            pipelineChildren ~= mem.jobs.registerForeground(child);
+            continue;
+        }
         if (controlled || (mem.jobs.controlEnabled && background)) {
             if (!group) group = child;
             // Both sides set the group, closing the parent/exec race.
@@ -196,6 +237,14 @@ int runSourceJob(string[] stages, Memory mem,
         descriptions ~= "Simple";
     }
     foreach (ref link; links) link.close();
+    if (joinsPipeline) {
+        startForegroundPipelineMembers(gate, pipelineChildren, mem, TraceProcessKind.forkWait);
+        released = true;
+        int status;
+        foreach (child; pipelineChildren)
+            status = mem.jobs.waitForeground(child, mem, mem.foregroundPipelineGroup);
+        return status;
+    }
     auto job = mem.jobs.add(children, group, background, descriptions);
     started = true;
     if (controlled) return startControlledForeground(job, mem, gate, TraceProcessKind.forkWait);
@@ -222,9 +271,13 @@ int runSourcePipeline(string[] stages, Memory mem,
     auto traceScope = TraceScope(mem, "pipeline");
     ++mem.errTrapSuppression;
     scope (exit) --mem.errTrapSuppression;
-    ++mem.foregroundPipelineDepth;
-    scope (exit) --mem.foregroundPipelineDepth;
     version (Posix) {
+        auto terminal = mem.jobs.terminal;
+        auto ownsTerminal = terminal !is null && !mem.foregroundPipelineGroup;
+        scope (exit) if (ownsTerminal) {
+            mem.foregroundPipelineGroup = 0;
+            terminal.reclaim();
+        }
         auto links = new Pipe[stages.length - 1];
         ForegroundChild[] children;
         int[] statuses = new int[stages.length];
@@ -232,51 +285,40 @@ int runSourcePipeline(string[] stages, Memory mem,
         scope (exit) mem.inputFile = originalInput;
         mem.outputFile.flush();
         mem.errorFile.flush();
+        ForegroundLaunch gate;
+        bool released;
         scope (exit) {
             foreach (ref link; links) link.close();
+            if (terminal !is null && !released) {
+                foreach (child; children) if (!child.done) kill(child.pid, SIGKILL);
+                gate.close();
+            }
             // Also reap producers when the final command exits or throws.
             foreach (child; children) if (!child.done) mem.jobs.waitForeground(child);
         }
         foreach (ref link; links) link = pipe();
+        if (terminal !is null) gate = ForegroundLaunch.open();
         foreach (index; 0 .. stages.length - 1) {
             auto child = fork();
             if (child < 0) throw new YshError("fork failed for pipeline stage");
             if (child == 0) {
                 signal(SIGPIPE, SIG_DFL);
                 prepareSubProgram(mem);
+                if (terminal !is null) awaitForegroundLaunch(gate);
                 if (index > 0) mem.inputFile = links[index - 1].readEnd;
                 mem.outputFile = links[index].writeEnd;
                 foreach (linkIndex, ref link; links) {
                     if (index == 0 || linkIndex != index - 1) link.readEnd.close();
                     if (linkIndex != index) link.writeEnd.close();
                 }
-                int status;
-                try {
-                    status = executeStage(stages[index], mem);
-                } catch (ShellExit control) {
-                    status = control.status;
-                } catch (ProcReturn control) {
-                    status = control.status;
-                } catch (InterpreterFailure error) {
-                    mem.errorFile.writeln("ysh-d: internal interpreter failure: ", error.msg);
-                    status = 1;
-                } catch (YshError error) {
-                    mem.errorFile.writeln("ysh-d: ", error.msg);
-                    status = error.status;
-                } catch (ErrnoException error) {
-                    mem.diagnostic("ysh-d: I/O error (main): " ~ error.msg);
-                    status = 2;
-                } catch (Throwable error) {
-                    mem.errorFile.writeln("ysh-d: ", error.msg);
-                    mem.errorFile.flush();
-                    status = 3;
-                }
-                mem.outputFile.flush();
-                mem.errorFile.flush();
-                _exit(status);
+                _exit(evaluateChild(stages[index], mem, executeStage));
             }
             children ~= mem.jobs.registerForeground(child);
-            mem.trace.processStart(child, TraceProcessKind.pipelinePart, [], mem);
+            if (terminal is null) mem.trace.processStart(child, TraceProcessKind.pipelinePart, [], mem);
+        }
+        if (terminal !is null) {
+            startForegroundPipelineMembers(gate, children, mem, TraceProcessKind.pipelinePart);
+            released = true;
         }
         foreach (index, ref link; links) {
             link.writeEnd.close();
@@ -290,11 +332,15 @@ int runSourcePipeline(string[] stages, Memory mem,
             // Only its terminal status is deferred to the pipeline owner.
             // Explicit exit/return remain control flow in the current shell.
             statuses[$ - 1] = failed.status;
+        } catch (ShellExit control) {
+            if (control.status == 130 && mem.foregroundPipelineGroup)
+                kill(-mem.foregroundPipelineGroup, SIGINT);
+            throw control;
         }
         mem.inputFile = originalInput;
         links[$ - 1].readEnd.close();
         foreach (index, child; children) {
-            statuses[index] = mem.jobs.waitForeground(child, mem);
+            statuses[index] = mem.jobs.waitForeground(child, mem, mem.foregroundPipelineGroup);
             if (statuses[index] == 141 && mem.options.get("sigpipe_status_ok")) statuses[index] = 0;
         }
         mem.pipelineStatus = statuses.dup;
@@ -421,7 +467,8 @@ private int launchExternal(string[] argv, File input, File output,
         File errors, string[string] childEnvironment, bool replaceProcess = false,
         bool useDefaultPath = false, int[int] extraDescriptors = null,
         bool hasArgumentZero = false, string argumentZero = "", bool explicitExec = false,
-        string resolvedPath = "", JobTerminal terminal = null, ForegroundLaunch* gate = null) {
+        string resolvedPath = "", JobTerminal terminal = null, ForegroundLaunch* gate = null,
+        bool standalone = false) {
     if (argv.length == 0 || argv[0].length == 0) {
         throw new YshError("external command needs a program name");
     }
@@ -444,12 +491,12 @@ private int launchExternal(string[] argv, File input, File output,
             auto child = fork();
             if (child < 0) throw new YshError("fork failed for external command");
             if (child != 0) return child;
-            if (terminal !is null) terminal.prepareChild(gate !is null);
+            if (terminal !is null) terminal.prepareChild(standalone);
             if (gate !is null) {
                 sigaction_t current;
                 if (sigaction(SIGINT, null, &current) < 0) _exit(126);
                 if (current.sa_handler != SIG_IGN) signal(SIGINT, SIG_DFL);
-                awaitForegroundLaunch(*gate, 0);
+                awaitForegroundLaunch(*gate);
             }
         }
         // Explicit exec inherits ignored signal dispositions. The kernel
@@ -542,21 +589,30 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
     auto replacing = mem.canReplaceProcess && !mem.traps.hasActions();
     if (replacing) mem.trace.exec(argv, mem);
     auto terminal = mem.jobs.terminal;
-    auto controlled = terminal !is null && !mem.foregroundPipelineDepth && !replacing;
+    auto controlled = terminal !is null && !replacing;
+    auto joinsPipeline = controlled && mem.foregroundPipelineGroup != 0;
+    auto standalone = controlled && !joinsPipeline;
     ForegroundLaunch gate;
     if (controlled) gate = ForegroundLaunch.open();
     scope (exit) if (controlled) gate.close();
     auto child = launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1),
         mem.descriptorFile(2), environment, replacing, useDefaultPath, mem.extraDescriptors,
-        false, "", false, path, terminal, controlled ? &gate : null);
-    if (controlled) {
+        false, "", false, path, terminal, controlled ? &gate : null, standalone);
+    if (standalone) {
         auto job = mem.jobs.add([child], child, false, ["Simple"]);
         return startControlledForeground(job, mem, gate, TraceProcessKind.external, argv);
     }
     auto tracked = mem.jobs.registerForeground(child);
-    scope (exit) if (!tracked.done) mem.jobs.waitForeground(tracked);
-    mem.trace.processStart(child, TraceProcessKind.external, argv, mem);
-    return mem.jobs.waitForeground(tracked, mem);
+    bool released;
+    scope (exit) if (!tracked.done) {
+        if (joinsPipeline && !released) kill(child, SIGKILL);
+        mem.jobs.waitForeground(tracked);
+    }
+    if (joinsPipeline) {
+        startForegroundPipelineMembers(gate, [tracked], mem, TraceProcessKind.external, argv);
+        released = true;
+    } else mem.trace.processStart(child, TraceProcessKind.external, argv, mem);
+    return mem.jobs.waitForeground(tracked, mem, mem.foregroundPipelineGroup);
 }
 
 /// builtin/process_osh.py:Exec bypasses command/proc/builtin lookup and replaces
@@ -570,6 +626,7 @@ void execExternal(string[] argv, Memory mem, bool hasArgumentZero = false, strin
     auto tracedArguments = argv.dup;
     if (hasArgumentZero) tracedArguments[0] = argumentZero;
     mem.trace.exec(tracedArguments, mem);
+    if (mem.foregroundPipelineGroup) mem.jobs.terminal.reclaim();
     launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1), mem.descriptorFile(2),
         environment, true, false, mem.extraDescriptors,
         hasArgumentZero, argumentZero, true, path);
