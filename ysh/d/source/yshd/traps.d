@@ -12,7 +12,7 @@ import core.sys.posix.signal;
 import yshd.libc_patterns : SIGWINCH;
 
 import yshd.state : Memory;
-import yshd.program : Errexit, executeProgram, parseProgram, ProgramParser, ShellExit;
+import yshd.program : Errexit, executeProgram, parseProgram, ProgramParser, ShellExit, ShellInterrupt;
 import yshd.func_proc : ProcReturn;
 import yshd.value : UsageError, YshError;
 
@@ -232,7 +232,7 @@ class TrapState {
             auto action = name in actions;
             if (action is null) {
                 if (number == SIGINT) {
-                    if (!readingTerminal) throw new ShellExit(130);
+                    if (!readingTerminal) throw new ShellInterrupt();
                     interrupted = true;
                 }
                 continue;

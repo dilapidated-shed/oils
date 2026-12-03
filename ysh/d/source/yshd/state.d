@@ -664,6 +664,7 @@ class Memory {
     }
 
     string interactivePrompt() { return interactiveConfig("PS1"); }
+    string promptHome(bool* defined = null) { return interactiveConfig("HOME", defined); }
 
     private void setInteractiveDefault(string name, string text) {
         if (options.get("env_obj")) environmentDefaults.set(name, Value.str(text));

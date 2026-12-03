@@ -216,7 +216,7 @@ private int runInteractiveStdin(Memory mem) {
 
     return executeInteractiveCommand(null, mem, (bool continuing) {
         mem.outputFile.flush();
-        auto prompt = continuing ? "> " : renderInteractivePrompt(mem.interactivePrompt(), mem);
+        auto prompt = continuing ? "> " : renderInteractivePrompt(mem);
         string line;
         bool eof;
         bool interrupted;

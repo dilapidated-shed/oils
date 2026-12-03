@@ -25,7 +25,7 @@ import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview,
     missingHereDocument, ParameterWordMode;
 import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput;
-import yshd.state : Memory, ReturnMode, Frame, DescriptorScope, ShellArgumentFrame, NameRefFlag;
+import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.trace : TraceScope, maybeShellQuote;
 import yshd.var_check : VariableChecker, DefinitionKind;
@@ -453,6 +453,10 @@ class ShellExit : Exception {
         super("YSH exit");
         this.status = status;
     }
+}
+
+class ShellInterrupt : ShellExit {
+    this() { super(130); }
 }
 
 /// Automatic failure propagation is catchable by try. An explicit exit still
@@ -7379,9 +7383,67 @@ int executeInteractiveCommand(string source, Memory mem,
     return status;
 }
 
-string renderInteractivePrompt(string prompt, Memory mem) {
+string renderInteractivePrompt(Memory mem) {
+    auto hook = mem.getCell("renderPrompt");
+    if (hook !is null && hook.value.kind == ValueKind.functionValue)
+        return callPromptFunction(cast(YshFunction)hook.value.callableValue, mem);
     auto parser = new ProgramParser("", false, mem.returnMode, false, mem.options);
-    return parser.evaluateParameterPrompt(prompt, mem);
+    return parser.evaluateParameterPrompt(mem.interactivePrompt(), mem);
+}
+
+/// The hook uses ordinary function evaluation with temporary shell registers.
+/// Its returned string already contains the complete prompt.
+private string callPromptFunction(YshFunction hook, Memory mem) {
+    auto optionNumbers = mem.options.pushExpression();
+    scope (exit) mem.options.pop(optionNumbers);
+
+    auto status = mem.lastStatus;
+    auto pipeline = mem.pipelineStatus;
+    auto regex = mem.regexMatch;
+    auto subEpoch = mem.commandSubEpoch;
+    auto subStatus = mem.commandSubLastStatus;
+    auto line = mem.currentLine;
+    auto cells = hook.moduleFrame.cells;
+    auto tryError = cells.get("_error");
+    auto tryStatus = cells.get("_status");
+    cells.set("_error", new Cell(Value.dict()));
+    if (tryStatus !is null) cells.set("_status", new Cell(Value.integer(0)));
+    mem.pipelineStatus = [];
+    mem.regexMatch = null;
+    scope (exit) {
+        mem.lastStatus = status;
+        mem.pipelineStatus = pipeline;
+        mem.regexMatch = regex;
+        mem.commandSubEpoch = subEpoch;
+        mem.commandSubLastStatus = subStatus;
+        mem.currentLine = line;
+        if (tryError is null) cells.remove("_error");
+        else cells.set("_error", tryError);
+        if (tryStatus is null) cells.remove("_status");
+        else cells.set("_status", tryStatus);
+    }
+
+    try {
+        auto value = hook.invoke([mem.builtins.cells["io"].value], null, mem);
+        if (value.kind == ValueKind.stringValue) return value.stringValue;
+        return "<Error: renderPrompt() should return Str, got " ~ kindName(value) ~ "> ";
+    } catch (Errexit error) {
+        // This matches the hook's error boundary even when the caller has
+        // disabled errexit or its normal error reporting.
+        auto message = error.diagnostic.length ? error.diagnostic :
+            "Command failed with status " ~ to!string(error.status);
+        return "<Runtime error: " ~ message ~ ">";
+    } catch (YshError error) {
+        return "<Runtime error: " ~ error.msg ~ ">";
+    } catch (ErrnoException error) {
+        return "<I/O error: " ~ error.errnoMsg ~ ">";
+    } catch (FileException error) {
+        import core.stdc.string : strerror;
+        auto message = error.errno ? to!string(strerror(cast(int)error.errno)) : error.msg;
+        return "<I/O error: " ~ message ~ ">";
+    } catch (ShellInterrupt) {
+        return "<Ctrl-C>";
+    }
 }
 
 struct HistoryWordSelections {

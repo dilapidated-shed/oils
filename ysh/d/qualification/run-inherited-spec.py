@@ -488,7 +488,7 @@ def run_inherited(session, only_fixture):
 FOCUSED_SUITES = {
     "compgen": (11, ("native-osh", "osh")),
     "word-eval": (66, ("native-osh", "osh")),
-    "startup-eval": (11, ("ysh-d", "ysh")),
+    "startup-eval": (13, ("ysh-d", "ysh")),
 }
 YSH_REGRESSIONS = {
     "foreground-pipeline-terminal": 1,
