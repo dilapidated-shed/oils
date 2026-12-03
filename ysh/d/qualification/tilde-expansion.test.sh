@@ -64,6 +64,26 @@ GREASE_TILDE_PATH=~:~/tail sh -c 'printf "%s\n" "$GREASE_TILDE_PATH"'
 write -- ${GREASE_TILDE_UNSET:-~} "${GREASE_TILDE_UNSET:-~}" ${GREASE_TILDE_UNSET:-"~"}
 readonly nested=~:${GREASE_TILDE_UNSET-~:~}
 write -- "$nested"
+
+var root_home = $(python3 -c 'import pwd; print(pwd.getpwnam("root").pw_dir)')
+slash_chain=~/~/~root
+assert [getVar('slash_chain') === '/grease-configured-home//grease-configured-home/' ++ root_home]
+readonly named_slash=~root/~
+assert [getVar('named_slash') === root_home ++ '/~']
+readonly colon_slash=~:~/~root
+assert [getVar('colon_slash') === '/grease-configured-home:/grease-configured-home/' ++ root_home]
+intervening=~/part/~root
+extra_slash=~//~root
+assert [getVar('intervening') === '/grease-configured-home/part/~root']
+assert [getVar('extra_slash') === '/grease-configured-home//~root']
+write -- ~/~root > ordinary-slash.txt
+var ordinary_slash = $(cat ordinary-slash.txt)
+assert [ordinary_slash === '/grease-configured-home/~root']
+GREASE_TILDE_PATH=~/~root sh -c 'printf "%s\n" "$GREASE_TILDE_PATH"' > prefix-slash.txt
+var prefix_slash = $(cat prefix-slash.txt)
+assert [prefix_slash === '/grease-configured-home/' ++ root_home]
+write -- slash-assignments
+
 declare -A table=([~]=bare)
 write -- "${table['~']:-missing}" "${table['/grease-configured-home']:-missing}"
 case ('~') {
@@ -79,6 +99,7 @@ ordinary=~
 ~
 ~
 /grease-configured-home:~:~
+slash-assignments
 bare
 missing
 case-literal

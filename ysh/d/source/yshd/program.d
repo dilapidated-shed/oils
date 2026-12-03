@@ -5393,15 +5393,21 @@ class ProgramParser {
             if (!alternative.length) continue;
             ShellWord word;
             bool tildeAllowed = !assignment;
+            bool afterBareTilde;
             for (size_t index; index < alternative.length;) {
                 auto part = alternative[index];
                 if (tildeAllowed && part.token.kind == TokenKind.tilde) {
                     auto next = appendBraceTilde(alternative, index, word, mem, assignment);
-                    if (next != index) { index = next; tildeAllowed = false; continue; }
+                    if (next != index) {
+                        afterBareTilde = next == index + 1;
+                        index = next;
+                        tildeAllowed = false;
+                        continue;
+                    }
                 }
                 ++index;
-                tildeAllowed = assignment && (part.token.kind == TokenKind.colon ||
-                    part.token.offset == assignmentEquals);
+                tildeAllowed = assignment && assignmentTildeFollows(part.token, assignmentEquals, afterBareTilde);
+                afterBareTilde = false;
                 switch (part.token.kind) {
                 case TokenKind.dollar:
                     auto substitution = new ProgramParser(part.source, false, returnMode_, true,
@@ -5438,6 +5444,13 @@ class ProgramParser {
         return ch == '/' || (assignment && ch == ':');
     }
 
+    private static bool assignmentTildeFollows(Token part, size_t equals, bool afterBareTilde) {
+        // TildeDetectAssign keeps looking after the first slash consumed by
+        // a bare ~, then resumes its usual rule for subsequent word parts.
+        return part.kind == TokenKind.colon || part.offset == equals ||
+            (afterBareTilde && part.kind == TokenKind.slash);
+    }
+
     private static size_t appendBraceTilde(BraceWordPart[] parts, size_t index,
             ref ShellWord word, Memory mem, bool assignment) {
         auto first = index + 1;
@@ -5455,7 +5468,7 @@ class ProgramParser {
         return end;
     }
 
-    private size_t appendTilde(ref ShellWord word, Memory mem, bool assignment) {
+    private size_t appendTilde(ref ShellWord word, Memory mem, bool assignment, out bool bare) {
         if (lexer_.inExtendedGlobArm || source_[current_.offset] != '~') return 0;
         auto first = current_.offset + 1;
         while (source_[first .. $].startsWith("\\\n")) first += 2;
@@ -5467,6 +5480,7 @@ class ProgramParser {
                 (lexer_.atParameterWordTopLevel || " \t\r\n;|&()<>".indexOf(source_[after]) < 0)) return 0;
         if (lexer_.offset > end) return 0;
         word.append(evaluateTilde(source_[first .. end], mem), true);
+        bare = first == end;
         lexer_.skipScalarExpansion(end);
         advance();
         return end;
@@ -5516,6 +5530,7 @@ class ProgramParser {
         bool tripleQuoted;
         bool hasBrace, hasQuote, allowQuotedJoin;
         bool tildeAllowed = tildeMode != TildeMode.literal && assignmentEquals == size_t.max;
+        bool afterBareTilde;
         const assignmentTildes = tildeMode == TildeMode.assignment;
         ptrdiff_t braceBalance;
         while (true) {
@@ -5546,8 +5561,10 @@ class ProgramParser {
                 if (raw[0 .. 3] == "'''" || raw[0 .. 3] == "\"\"\"" ||
                         (raw.length >= 7 && raw[1 .. 4] == "'''")) tripleQuoted = true;
             }
-            size_t tildeEnd = !syntaxOnly_ && tildeAllowed ? appendTilde(result, mem, assignmentTildes) : 0;
-            tildeAllowed = assignmentTildes && (part.kind == TokenKind.colon || part.offset == assignmentEquals);
+            bool bareTilde;
+            size_t tildeEnd = !syntaxOnly_ && tildeAllowed ? appendTilde(result, mem, assignmentTildes, bareTilde) : 0;
+            tildeAllowed = assignmentTildes && assignmentTildeFollows(part, assignmentEquals, afterBareTilde);
+            afterBareTilde = bareTilde;
             if (tildeEnd) {
                 end = tildeEnd;
                 consumed = true;
