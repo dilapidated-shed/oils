@@ -40,7 +40,7 @@ string physicalDirectory(string directory) {
 
 void setDirectory(Memory mem, string directory, bool exported = true) {
     mem.setGlobal("PWD", Value.str(directory));
-    if (exported) mem.get("ENV").dictValue.set("PWD", Value.str(directory));
+    if (exported) mem.baseEnvironment.set("PWD", Value.str(directory));
     mem.workingDirectory = directory;
 }
 

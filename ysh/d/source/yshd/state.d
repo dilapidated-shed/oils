@@ -4,7 +4,7 @@ import std.format : format;
 import std.process : environment;
 import std.stdio : File, stderr, stdin, stdout;
 
-import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError, UnsetVariableError, YshPlace, StructuredError;
+import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, FatalRuntimeError, UnsetVariableError, YshPlace, StructuredError;
 import std.bigint : BigInt;
 import yshd.options : ShellOptions;
 import yshd.dirs : DirectoryStack;
@@ -229,6 +229,9 @@ class Memory {
     HelpBuiltin helpBuiltin;
     SearchPath searchPath;
     private YshDict environmentDefaults;
+    private YshDict initialEnvironment;
+    private YshObject activeEnvironment;
+    private Cell environmentCell;
     private CommandHistory commandHistory_;
     TrapState traps;
     JobTable jobs;
@@ -526,14 +529,15 @@ class Memory {
         currentFrame = globalFrame;
         frameStack = [globalFrame];
 
-        // core/state.py exposes the process environment through the YSH ENV
-        // object.  Keep it as a mutable Dict so setglobal ENV.NAME updates the
-        // environment inherited by subsequently spawned child processes.
-        auto env = new YshDict();
+        // The base properties supply shell configuration. Prefix bindings
+        // create a new Obj whose prototype is the previous ENV.
+        initialEnvironment = new YshDict();
         foreach (name, value; environment.toAA()) {
-            env.set(name, Value.str(value));
+            initialEnvironment.set(name, Value.str(value));
         }
-        globalFrame.cells.set("ENV", new Cell(Value.dictRef(env)));
+        activeEnvironment = new YshObject(null, initialEnvironment);
+        environmentCell = new Cell(Value.object(activeEnvironment));
+        globalFrame.cells.set("ENV", environmentCell);
         globalFrame.cells.set("ARGV", new Cell(Value.list([])));
         // InitDefaultVars sets IFS even when no_init_globals is enabled.
         globalFrame.cells.set("IFS", new Cell(Value.str(" \t\n")));
@@ -550,7 +554,6 @@ class Memory {
         import yshd.module_ysh : moduleInvokeValue;
         builtins.cells["module-invoke"] = new Cell(moduleInvokeValue());
         auto builtinProperties = new YshDict();
-        import yshd.value : YshObject;
         auto builtinObject = Value.object(new YshObject(null, builtinProperties));
         foreach (name, cell; builtins.cells) builtinProperties.set(name, cell.value);
         builtinProperties.set("__builtins__", builtinObject);
@@ -572,7 +575,7 @@ class Memory {
     void initializeShellEnvironment() {
         shellEnvironmentInitialized = true;
         if (options.get("no_init_globals")) return;
-        foreach (name, value; get("ENV").dictValue) {
+        foreach (name, value; baseEnvironment) {
             if (globalFrame.cells.find(name) !is null) continue;
             auto cell = new Cell(value);
             cell.exported = true;
@@ -595,7 +598,7 @@ class Memory {
         if (options.get("no_init_globals")) return;
         import core.sys.posix.sys.stat : stat_t, stat;
         import std.string : toStringz;
-        auto env = get("ENV").dictValue;
+        auto env = baseEnvironment;
         if (auto inherited = env.find("PWD")) {
             auto path = inherited.stringValue;
             stat_t here, there;
@@ -625,6 +628,34 @@ class Memory {
         return previous;
     }
 
+    @property YshDict baseEnvironment() { return initialEnvironment; }
+
+    /// The fallback for shell words only sees inherited values. A YSH prefix
+    /// binding is a property of the scoped ENV Obj, not a shell variable.
+    Value* environmentBinding(string name) { return baseEnvironment.find(name); }
+
+    private void bindEnvironment() {
+        // Modules share the ENV cell. Keep its identity as the object changes.
+        environmentCell.store(Value.object(activeEnvironment));
+        globalFrame.cells.set("ENV", environmentCell);
+    }
+
+    void pushEnvironment(YshDict properties) {
+        activeEnvironment = new YshObject(activeEnvironment, properties);
+        bindEnvironment();
+    }
+
+    void popEnvironment() {
+        assert(activeEnvironment.prototype !is null);
+        activeEnvironment = activeEnvironment.prototype;
+        bindEnvironment();
+    }
+
+    private Value* environmentConfig(string name) {
+        auto value = baseEnvironment.find(name);
+        return value is null ? environmentDefaults.find(name) : value;
+    }
+
     string getEnv(string name, string fallback = "", bool* defined = null) {
         if (defined !is null) *defined = false;
         if (!options.get("env_obj")) {
@@ -636,11 +667,7 @@ class Memory {
             }
             if (shellEnvironmentInitialized) return fallback;
         }
-        auto env = get("ENV");
-        if (env.kind != ValueKind.dict) {
-            throw new YshError("ENV must be a Dict");
-        }
-        auto found = env.dictValue.find(name);
+        auto found = options.get("env_obj") ? environmentConfig(name) : baseEnvironment.find(name);
         if (found is null) {
             return fallback;
         }
@@ -653,11 +680,8 @@ class Memory {
 
     private string interactiveConfig(string name, bool* defined = null) {
         Value* value;
-        if (options.get("env_obj")) {
-            auto env = get("ENV");
-            if (env.kind == ValueKind.dict) value = env.dictValue.find(name);
-            if (value is null) value = environmentDefaults.find(name);
-        } else if (auto cell = getCell(name)) value = &cell.value;
+        if (options.get("env_obj")) value = environmentConfig(name);
+        else if (auto cell = getCell(name)) value = &cell.value;
         const present = value !is null && value.kind == ValueKind.stringValue;
         if (defined !is null) *defined = present;
         return present ? value.stringValue : null;
@@ -678,7 +702,7 @@ class Memory {
         if (!defined) {
             setInteractiveDefault("PS1", defaultPrompt);
         } else if (helpBuiltin.shellLanguage == "ysh") {
-            get("ENV").dictValue.set("PS1", Value.str("ysh " ~ prompt));
+            baseEnvironment.set("PS1", Value.str("ysh " ~ prompt));
         }
     }
 
@@ -712,23 +736,11 @@ class Memory {
             }
             if (shellEnvironmentInitialized) return null;
             // A bare Memory has not imported its shell cells yet.
-            value = get("ENV").dictValue.find("PATH");
-        } else {
-            auto env = get("ENV");
-            if (env.kind == ValueKind.dict) value = env.dictValue.find("PATH");
-            if (value is null) value = environmentDefaults.find("PATH");
-        }
+            value = baseEnvironment.find("PATH");
+        } else value = environmentConfig("PATH");
         if (value is null || value.kind != ValueKind.stringValue) return null;
         if (defined !is null) *defined = true;
         return value.stringValue;
-    }
-
-    private YshDict childEnvironmentObject() {
-        auto env = get("ENV");
-        if (env.kind != ValueKind.dict) {
-            throw new YshError("ENV must be a Dict");
-        }
-        return env.dictValue;
     }
 
     private static void visitEnvironmentStrings(YshDict env, scope void delegate(string, string) visit) {
@@ -739,6 +751,11 @@ class Memory {
         }
     }
 
+    private static void visitEnvironmentLayers(YshObject env, scope void delegate(string, string) visit) {
+        if (env.prototype !is null) visitEnvironmentLayers(env.prototype, visit);
+        visitEnvironmentStrings(env.properties, visit);
+    }
+
     private void visitExportedStrings(scope void delegate(string, string) visit) {
         if (!options.get("no_exported")) foreach (frame; frameStack) foreach (name, cell; frame.cells) {
             if (cell.exported && cell.value.kind == ValueKind.stringValue) visit(name, cell.value.stringValue);
@@ -746,13 +763,12 @@ class Memory {
     }
 
     string[string] childEnvironment() {
-        auto env = childEnvironmentObject();
         string[string] result;
         auto set = (string name, string value) { result[name] = value; };
         const useEnvObject = options.get("env_obj");
-        if (!shellEnvironmentInitialized || useEnvObject) visitEnvironmentStrings(env, set);
+        if (!shellEnvironmentInitialized) visitEnvironmentStrings(baseEnvironment, set);
         visitExportedStrings(set);
-        if (useEnvObject) visitEnvironmentStrings(env, set);
+        if (useEnvObject) visitEnvironmentLayers(activeEnvironment, set);
         return result;
     }
 
@@ -767,9 +783,9 @@ class Memory {
             names ~= name;
         };
         const useEnvObject = options.get("env_obj");
-        if (!shellEnvironmentInitialized && !useEnvObject) visitEnvironmentStrings(childEnvironmentObject(), append);
+        if (!shellEnvironmentInitialized && !useEnvObject) visitEnvironmentStrings(baseEnvironment, append);
         visitExportedStrings(append);
-        if (useEnvObject) visitEnvironmentStrings(childEnvironmentObject(), append);
+        if (useEnvObject) visitEnvironmentLayers(activeEnvironment, append);
         return names;
     }
 
@@ -881,7 +897,7 @@ class Memory {
             }
             return stringify(cell.value);
         }
-        auto environmentValue = get("ENV").dictValue.find(name);
+        auto environmentValue = environmentBinding(name);
         if (environmentValue !is null) return stringify(*environmentValue);
         if (nounset) throw new UnsetVariableError(format("Undefined variable '%s'", name));
         return "";
@@ -1225,7 +1241,7 @@ unittest {
 
 unittest {
     auto mem = new Memory();
-    mem.get("ENV").dictValue.set("testPrefix_ENV", Value.str("inherited"));
+    mem.baseEnvironment.set("testPrefix_ENV", Value.str("inherited"));
     mem.setGlobal("testPrefix_Z", Value.str("global"));
     mem.setGlobal("testPrefix_A", Value.str("global"));
     assert(mem.shellVariableNamesStartingWith("testPrefix_") == ["testPrefix_A", "testPrefix_Z"]);

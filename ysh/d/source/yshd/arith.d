@@ -370,7 +370,7 @@ private class ArithmeticContext {
         if (name == "LINENO" || name == "BASHPID") { defined = true; return Value.str(mem.wordVariable(name)); }
         auto cell = mem.getShellCell(name);
         if (cell !is null) { defined = true; return cell.value; }
-        auto environment = mem.get("ENV").dictValue.find(name);
+        auto environment = mem.environmentBinding(name);
         if (environment !is null) { defined = true; return *environment; }
         defined = false;
         if (mem.nounset) throw new UnsetVariableError("Undefined arithmetic variable " ~ name);

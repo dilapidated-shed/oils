@@ -89,7 +89,7 @@ version (unittest) {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         mem.options.set("ysh:all", true);
         mem.initializeShellEnvironment();
-        auto env = mem.get("ENV").dictValue;
+        auto env = mem.baseEnvironment;
         env.set("NATIVE_ENV_STRING", Value.str("kept"));
         env.set("NATIVE_ENV_EMPTY", Value.str(""));
         env.set("NATIVE_ENV_NULL", Value.nullValue());

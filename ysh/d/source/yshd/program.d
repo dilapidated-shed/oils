@@ -167,7 +167,7 @@ private class ShellCondition {
             auto value = conditionWord(firstWord, mem, spliceSyntax).text();
             if (operation == "-n") return value.length != 0;
             if (operation == "-z") return value.length == 0;
-            if (operation == "-v") return mem.getShellCell(value) !is null || mem.get("ENV").dictValue.contains(value);
+            if (operation == "-v") return mem.getShellCell(value) !is null || mem.environmentBinding(value) !is null;
             if (operation == "-o") return mem.options.get(value);
             if (operation == "-t") {
                 import core.sys.posix.unistd : isatty;
@@ -2460,12 +2460,6 @@ class ProgramParser {
         require(TokenKind.rightBracket, "]");
     }
 
-    private struct SavedEnvBinding {
-        string name;
-        bool existed;
-        Value value;
-    }
-
     private struct ShellDeclarationFlags {
         ValueKind arrayKind;
         bool readOnly;
@@ -2732,41 +2726,6 @@ class ProgramParser {
         return true;
     }
 
-    private static SavedEnvBinding[] applyTempBindings(
-            string[string] bindings, Memory mem) {
-        SavedEnvBinding[] saved;
-        auto envValue = mem.get("ENV");
-        if (envValue.kind != ValueKind.dict) {
-            throw new YshError("ENV must be a Dict");
-        }
-
-        foreach (name, text; bindings) {
-            auto old = envValue.dictValue.find(name);
-            if (old is null) {
-                saved ~= SavedEnvBinding(name, false, Value.nullValue());
-            } else {
-                saved ~= SavedEnvBinding(name, true, *old);
-            }
-            envValue.dictValue.set(name, Value.str(text));
-        }
-        return saved;
-    }
-
-    private static void restoreTempBindings(
-            SavedEnvBinding[] saved, Memory mem) {
-        auto envValue = mem.get("ENV");
-        if (envValue.kind != ValueKind.dict) {
-            throw new YshError("ENV must be a Dict");
-        }
-        foreach_reverse (entry; saved) {
-            if (entry.existed) {
-                envValue.dictValue.set(entry.name, entry.value);
-            } else {
-                envValue.dictValue.erase(entry.name);
-            }
-        }
-    }
-
     private static string shellQuotedAlias(string value) {
         string quoted = "'";
         foreach (character; value) {
@@ -3005,15 +2964,15 @@ class ProgramParser {
         EvaluatedArguments evalArguments() { return arguments; }
 
         return () {
-        SavedEnvBinding[] saved;
+        bool temporaryEnvironment;
         bool temporaryFrame;
         scope (exit) {
             if (temporaryFrame) mem.popFrame();
-            if (saved.length) restoreTempBindings(saved, mem);
+            if (temporaryEnvironment) mem.popEnvironment();
         }
         if (bindingSources.length) {
             if (mem.options.get("env_obj")) {
-                string[string] bindings;
+                auto bindings = new YshDict();
                 // _EvalTempEnv evaluates sequential bindings in an enclosed
                 // frame, then exposes only their ENV overlay to the command.
                 {
@@ -3021,10 +2980,11 @@ class ProgramParser {
                     scope (exit) mem.popFrame();
                     foreach (source; bindingSources) foreach (name, text; evaluateTempBinding(source, mem)) {
                         mem.declareLocal(name, Value.str(text));
-                        bindings[name] = text;
+                        bindings.set(name, Value.str(text));
                     }
                 }
-                saved = applyTempBindings(bindings, mem);
+                mem.pushEnvironment(bindings);
+                temporaryEnvironment = true;
             } else {
                 auto kind = builtinKind(argv[0]);
                 bool persists = kind == BuiltinKind.assignment ||
@@ -3988,7 +3948,7 @@ class ProgramParser {
         } else {
             setDirectory(mem, destination);
             mem.setGlobal("OLDPWD", Value.str(previousDirectory));
-            mem.get("ENV").dictValue.set("OLDPWD", Value.str(previousDirectory));
+            mem.baseEnvironment.set("OLDPWD", Value.str(previousDirectory));
             mem.directoryStack.replace(destination);
             mem.lastStatus = 0;
         }
@@ -5993,7 +5953,7 @@ class ProgramParser {
                 temporary = indexedParameterValue(quotedArray("BASH_REMATCH[@]", mem));
                 bound = &temporary;
             } else if (cell !is null) bound = &cell.value;
-            else bound = mem.get("ENV").dictValue.find(name);
+            else bound = mem.environmentBinding(name);
         }
         ReferenceValue result;
         result.assignValue = assignValue;
@@ -6447,7 +6407,7 @@ class ProgramParser {
             if (syntaxOnly_) return evaluateParameterTest(test, ParameterOperand.init, mem, quoted,
                 name, parameterDefault);
             auto cell = mem.getShellCell(name);
-            auto environmentValue = mem.get("ENV").dictValue.find(name);
+            auto environmentValue = mem.environmentBinding(name);
             bool defined = positional ? mem.shellArgumentDefined(positionalIndex) :
                 cell !is null || environmentValue !is null;
             if (!positional && cell !is null && (cell.value.kind == ValueKind.bashArrayValue ||

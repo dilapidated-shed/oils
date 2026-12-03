@@ -182,7 +182,7 @@ version (unittest) {
         auto f = new Fixture();
         scope (exit) f.finish();
         auto mem = f.memory();
-        auto env = mem.get("ENV").dictValue;
+        auto env = mem.baseEnvironment;
         env.set("PATH", Value.str(f.first));
         assert(runHash(["cachecmd"], mem) == 0);
         executeProgram("shvar PATH='" ~ f.second ~ "' { hash cachecmd }", mem);

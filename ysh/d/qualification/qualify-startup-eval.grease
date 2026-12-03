@@ -31,5 +31,5 @@ compare ysh/d/qualification/interactive-input.test.sh 0-14 interactive-input 30
 compare ysh/d/qualification/interactive-history.test.sh 0-11 interactive-history 24
 compare ysh/d/qualification/interactive-history-expansion.test.sh 0-15 interactive-history-expansion 32
 compare ysh/d/qualification/interactive-history-recall.test.sh 0 interactive-history-recall 2
-compare spec/ysh-prompt.test.sh 1-8 interactive-prompt-original 16
+compare spec/ysh-prompt.test.sh 0-8 interactive-prompt-original 18
 compare ysh/d/qualification/interactive-prompt.test.sh 0-3 interactive-prompt 8
