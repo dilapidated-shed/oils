@@ -324,6 +324,12 @@ jobs:
           --focused foreground-terminal
           --output-dir ysh/d/.build/qualification/foreground-terminal
 
+      - name: Qualify foreground pipeline terminal control through YSH
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused foreground-pipeline-terminal
+          --output-dir ysh/d/.build/qualification/foreground-pipeline-terminal
+
       - name: Qualify paired reporter I/O boundaries through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-reporter-io.grease
 

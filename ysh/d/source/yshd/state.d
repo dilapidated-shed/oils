@@ -232,7 +232,8 @@ class Memory {
     private CommandHistory commandHistory_;
     TrapState traps;
     JobTable jobs;
-    int foregroundPipelineDepth;
+    // A terminal-owning pipeline can run its last stage in this interpreter.
+    int foregroundPipelineGroup;
     bool canReplaceProcess;
     // CLI -n applies to the main input after startup files have executed.
     bool evaluatingStartup;
