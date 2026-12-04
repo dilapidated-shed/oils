@@ -2706,27 +2706,17 @@ private class Parser {
     }
 
     private string parseCommandFragment() {
-        auto start = current_.offset + 1;
-        auto previousStrings = lexer_.expressionStrings;
-        lexer_.expressionStrings = false;
-        advance();
-        int depth;
-        while (current_.kind != TokenKind.eof) {
-            if (current_.kind == TokenKind.rightParen && depth == 0) {
-                auto command = source_[start .. current_.offset];
-                lexer_.expressionStrings = previousStrings;
-                advance();
-                if (validateNested_) {
-                    import yshd.program : parseProgram;
-                    parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_);
-                }
-                return command;
-            }
-            if (current_.kind == TokenKind.leftParen) ++depth;
-            else if (current_.kind == TokenKind.rightParen) --depth;
-            advance();
-        }
-        throw new ParseError("Unterminated command fragment");
+        import yshd.program : commandFragmentClose, parseProgram;
+        const start = current_.offset + 1;
+        auto close = commandFragmentClose(source_, start, options_, &spliceSyntax_);
+        auto command = source_[start .. close];
+        // Read the actual closer so the expression lexer pops its boundary.
+        lexer_.skipScalarExpansion(close);
+        current_ = lexer_.next();
+        require(TokenKind.rightParen, ")");
+        if (validateNested_)
+            parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_);
+        return command;
     }
 
     private Expr parseAtom() {
@@ -2859,29 +2849,8 @@ private class Parser {
                 }
                 return new DoubleQuotedExpr(content, spliceSyntax_);
             }
-            if (current_.kind == TokenKind.leftParen) {
-                auto start = current_.offset + 1;
-                auto previousStrings = lexer_.expressionStrings;
-                lexer_.expressionStrings = false;
-                advance();
-                int depth;
-                while (current_.kind != TokenKind.eof) {
-                    if (current_.kind == TokenKind.rightParen && depth == 0) {
-                        auto command = source_[start .. current_.offset];
-                        lexer_.expressionStrings = previousStrings;
-                        advance();
-                        if (validateNested_) {
-                            import yshd.program : parseProgram;
-                            parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_);
-                        }
-                        return new CommandSubstitutionExpr(command, spliceSyntax_);
-                    }
-                    if (current_.kind == TokenKind.leftParen) ++depth;
-                    else if (current_.kind == TokenKind.rightParen) --depth;
-                    advance();
-                }
-                throw new ParseError("unterminated command substitution");
-            }
+            if (current_.kind == TokenKind.leftParen)
+                return new CommandSubstitutionExpr(parseCommandFragment(), spliceSyntax_);
             require(TokenKind.leftBracket, "[");
             auto scalarChild = parseTest();
             require(TokenKind.rightBracket, "]");
