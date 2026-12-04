@@ -448,6 +448,22 @@ private class CommandScanner {
     }
 }
 
+/// Find the end of an expression's embedded command with the command
+/// scanner. The caller still owns validation of the completed fragment.
+package size_t commandFragmentClose(string source, size_t start, ShellOptions options,
+        const SpliceSyntax* spliceSyntax, SyntaxCursor* cursor = null,
+        HereDocumentPreview documents = null) {
+    auto scanner = new CommandScanner(source[start .. $], ReturnMode.shell, options,
+        false, false, 0, spliceSyntax, cursor, start, documents);
+    int depth;
+    while (true) {
+        auto token = scanner.next();
+        if (token.kind == TokenKind.rightParen && !depth) return start + token.offset;
+        if (token.kind == TokenKind.eof) throw new ParseError("Unterminated command fragment");
+        ProgramParser.adjustDepth(depth, token);
+    }
+}
+
 class ShellExit : Exception {
     int status;
 
@@ -7191,6 +7207,20 @@ class ProgramParser {
     }
 
     private bool consumeDelimitedAtom(ref bool atomExpected) {
+        if (atomExpected && (current_.kind == TokenKind.dollar || current_.kind == TokenKind.at ||
+                current_.kind == TokenKind.caret) && current_.offset + 1 < source_.length &&
+                source_[current_.offset + 1] == '(') {
+            const start = current_.offset + 2;
+            // Shell arithmetic has its own scanner and option checks.
+            auto end = current_.kind == TokenKind.dollar && start < source_.length && source_[start] == '('
+                ? shellArithmeticEnd(source_, start - 1)
+                : commandFragmentClose(source_, start, parserOptions_, &spliceSyntax_,
+                    trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_) + 1;
+            lexer_.skipScalarExpansion(end);
+            advance();
+            atomExpected = false;
+            return true;
+        }
         if (atomExpected && (current_.kind == TokenKind.slash ||
                 (current_.kind == TokenKind.colon && lexer_.peek().kind == TokenKind.pipe))) {
             auto end = current_.offset + expressionAtomEnd(source_[current_.offset .. $], parserOptions_, &spliceSyntax_);
