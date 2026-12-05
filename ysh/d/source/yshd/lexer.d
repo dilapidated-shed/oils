@@ -123,6 +123,7 @@ struct HereDocument {
     string body;
     bool quoted;
     bool stripTabs;
+    bool unread;
 }
 
 // Interactive lookahead can find a missing body before the parser accepts its
@@ -145,7 +146,7 @@ final class HereDocumentPreview {
 
 enum missingHereDocument = "Couldn't find terminator for here document";
 package enum expressionHereDocument = "Here docs aren't allowed in expressions";
-package enum HereDocumentPolicy { allow, disallow }
+package enum HereDocumentPolicy { allow, disallow, allowAtCaptureEnd }
 
 bool asciiDigit(char c) {
     return c >= '0' && c <= '9';
@@ -201,6 +202,7 @@ class Lexer {
         bool multiline;
         bool extendedGlob;
         bool shellCommands;
+        bool expressionPreview;
     }
     private Boundary[] boundaries_;
     private Token previousToken_;
@@ -235,6 +237,18 @@ class Lexer {
     @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
     @property bool expressionMode() const {
         return !emitNewlines_ || expressionCommand_ || (boundaries_.length && boundaries_[$ - 1].expression);
+    }
+
+    @property bool previewsExpressionCapture() const {
+        return documentPreview_ !is null &&
+            (expressionMode || (boundaries_.length && boundaries_[$ - 1].expressionPreview));
+    }
+
+    // Interactive lookahead needs to detect rejected here-document headers
+    // before the caller reads another line, without changing lexical tokens.
+    void previewExpressionDelimiter(bool outermost = false) {
+        if (documentPreview_ !is null && boundaries_.length && (!outermost || boundaries_.length == 1))
+            boundaries_[$ - 1].expressionPreview = true;
     }
 
     @property bool inExtendedGlobArm() const {
@@ -387,6 +401,7 @@ class Lexer {
             if (opensSubstitution) {
                 boundary.parameter = token.kind == TokenKind.leftBrace;
                 boundary.expression = token.kind == TokenKind.leftBracket;
+                boundary.expressionPreview = boundary.expression;
             }
             // A substitution has a fresh word parser in Oils. Likewise typed
             // expressions own their newlines rather than inheriting ... mode.
@@ -398,7 +413,7 @@ class Lexer {
                 (opensSubstitution || (commandStart_ && !boundary.expression));
             shellCommands |= token.kind == TokenKind.leftBrace && !boundary.parameter && !boundary.expression;
             boundaries_ ~= Boundary(close, boundary.parameter, boundary.expression, conditional, nestedMultiline,
-                false, shellCommands);
+                false, shellCommands, boundary.expressionPreview);
         } else if (!token.wordBracket && boundaries_.length && token.kind == boundaries_[$ - 1].close) --boundaries_.length;
         previousToken_ = token;
         if (!emitNewlines_) return token;
@@ -425,9 +440,14 @@ class Lexer {
         } else if (!expressionCommand_ && !expressionDepth_ && token.kind == TokenKind.leftBrace) commandStart_ = true;
         if (token.kind == TokenKind.newline) {
             if (pendingDocuments_.length) {
-                if (hereDocumentPolicy_ == HereDocumentPolicy.disallow) {
+                foreach (document; pendingDocuments_) if (document.unread) {
+                    if (hereDocumentPolicy_ == HereDocumentPolicy.allowAtCaptureEnd && documentPreview_ !is null) {
+                        documentPreview_.recordMissing(input_, document.bodyStart);
+                        continue;
+                    }
                     newlineErrorOffset_ = token.offset + 1;
-                    throw new LexError(expressionHereDocument);
+                    throw new LexError(hereDocumentPolicy_ == HereDocumentPolicy.disallow
+                        ? expressionHereDocument : missingHereDocument);
                 }
                 position_ = pendingDocuments_[$ - 1].endOffset;
                 pendingDocuments_.length = 0;
@@ -476,15 +496,7 @@ class Lexer {
         cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : headerEnd + (headerEnd < input_.length);
         if (priorDocumentEnd_ > cursor) cursor = priorDocumentEnd_;
         document.bodyStart = cursor;
-        // The header has been recognized. An expression may parse it, but
-        // cannot ask the underlying reader for its here-document body.
-        if (hereDocumentPolicy_ == HereDocumentPolicy.disallow) {
-            document.endOffset = cursor;
-            pendingDocuments_ ~= document;
-            hereDocuments[offset] = document;
-            return;
-        }
-        while (cursor < input_.length) {
+        while (hereDocumentPolicy_ != HereDocumentPolicy.disallow && cursor < input_.length) {
             auto begin = cursor;
             while (cursor < input_.length && input_[cursor] != '\n') ++cursor;
             auto end = cursor;
@@ -498,13 +510,18 @@ class Lexer {
             }
             document.body ~= input_[begin .. cursor];
         }
-        if (documentPreview_ is null) {
+        if (hereDocumentPolicy_ != HereDocumentPolicy.allow) {
+            // A capture can close before a logical newline requests the body.
+            // Keep an empty redirect at that boundary, but fail an actual read
+            // when the reader is restricted or the body terminator is missing.
+            document.unread = true;
+        } else if (documentPreview_ is null) {
             position_ = cursor;
             throw new LexError(missingHereDocument);
+        } else {
+            // Interactive lookahead retains an incomplete header's shape.
+            documentPreview_.recordMissing(input_, document.bodyStart);
         }
-        // Keep the header's redirection shape, without skipping any text that
-        // has yet to be accepted as a body.
-        documentPreview_.recordMissing(input_, document.bodyStart);
         document.endOffset = document.bodyStart;
         document.body = null;
         pendingDocuments_ ~= document;
@@ -1197,10 +1214,15 @@ class Lexer {
         return c == ' ' || c == '\t' || c == '\r';
     }
 
+    private struct QuotedCommandSpan {
+        size_t start;
+        size_t end;
+    }
+
     /// Apply YSH's triple-quoted indentation rule: discard whitespace through
     /// the first newline, use the indentation before the closing delimiter as
     /// the per-line prefix, and remove that prefix where present.
-    private static string trimTripleQuoted(string raw) {
+    private static string trimTripleQuoted(string raw, const(QuotedCommandSpan)[] commands = []) {
         size_t start;
         size_t firstNewline;
         bool foundFirstNewline;
@@ -1247,6 +1269,7 @@ class Lexer {
 
         string result;
         size_t lineStart;
+        size_t commandIndex;
         while (lineStart < body.length) {
             size_t lineEnd = lineStart;
             while (lineEnd < body.length && body[lineEnd] != '\n') {
@@ -1254,7 +1277,10 @@ class Lexer {
             }
 
             auto line = body[lineStart .. lineEnd];
-            if (line.length >= indent.length &&
+            const rawLineStart = start + lineStart;
+            while (commandIndex < commands.length && commands[commandIndex].end <= rawLineStart) ++commandIndex;
+            const literalLine = commandIndex == commands.length || rawLineStart <= commands[commandIndex].start;
+            if (literalLine && line.length >= indent.length &&
                     line[0 .. indent.length] == indent) {
                 line = line[indent.length .. $];
             }
@@ -1580,19 +1606,22 @@ class Lexer {
             tripleQuoteAllowed();
         position_ += triple ? 3 : 1;
         auto contentStart = position_;
+        QuotedCommandSpan[] commands;
         while (position_ < input_.length) {
             if (input_[position_] == '$' &&
                     position_ + 1 < input_.length &&
                     "[({".indexOf(input_[position_ + 1]) >= 0) {
                 auto open = input_[position_ + 1];
-                if (open == '(' && !startsWith("$((") && documentPreview_ !is null &&
-                        (hereDocumentPolicy_ == HereDocumentPolicy.disallow || expressionMode)) {
-                    // A here-doc header in a still-open quoted substitution
-                    // can fail before interactive input supplies the closer.
-                    import yshd.program : previewQuotedExpressionCommand;
-                    auto end = previewQuotedExpressionCommand(input_, position_ + 2, options_,
+                if (open == '(' && !startsWith("$((")) {
+                    // Here-document bytes can contain unmatched quotes and
+                    // parentheses that do not close the command or the word.
+                    import yshd.program : scanQuotedCommand;
+                    auto policy = expressionMode || previewsExpressionCapture
+                        ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
+                    auto end = scanQuotedCommand(input_, position_ + 2, options_, policy,
                         documentPreview_, newlineErrorOffset_);
                     if (end != size_t.max) {
+                        if (triple) commands ~= QuotedCommandSpan(position_ - contentStart, end + 1 - contentStart);
                         position_ = end + 1;
                         continue;
                     }
@@ -1605,7 +1634,7 @@ class Lexer {
                     (position_ + 2 < input_.length && input_[position_ .. position_ + 3] == "\"\"\""))) {
                 auto text = input_[contentStart .. position_];
                 position_ += triple ? 3 : 1;
-                if (triple) text = trimTripleQuoted(text);
+                if (triple) text = trimTripleQuoted(text, commands);
                 return Token(TokenKind.doubleQuoted, text, start);
             }
             if (input_[position_] == '\\') {

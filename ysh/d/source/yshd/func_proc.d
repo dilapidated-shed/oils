@@ -3,6 +3,7 @@ module yshd.func_proc;
 import std.format : format;
 
 import yshd.expr : evaluate, EvaluatedArguments;
+import yshd.lexer : HereDocumentPolicy;
 import yshd.options : SpliceSyntax;
 import yshd.program : executeProcedureBody;
 import yshd.trace : TraceScope;
@@ -99,6 +100,7 @@ class YshFunction {
     bool attributeScope;
     bool multiline;
     private SpliceSyntax spliceSyntax_;
+    private HereDocumentPolicy hereDocumentPolicy_;
     Frame closure;
     Frame moduleFrame;
     BuiltinRegistry builtins;
@@ -107,7 +109,7 @@ class YshFunction {
             Memory definitionMemory, string restPositionalName = "",
             FunctionParameter[] namedParameters = [],
             string restNamedName = "", bool attributeScope = false, bool multiline = false,
-            const SpliceSyntax* spliceSyntax = null) {
+            const SpliceSyntax* spliceSyntax = null, HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
         this.name = name;
         this.parameters = parameters;
         this.restPositionalName = restPositionalName;
@@ -117,6 +119,7 @@ class YshFunction {
         this.attributeScope = attributeScope;
         this.multiline = multiline;
         spliceSyntax_ = spliceSyntax is null ? definitionMemory.options.spliceSyntax() : *spliceSyntax;
+        hereDocumentPolicy_ = hereDocumentPolicy;
         closure = definitionMemory.currentFrame;
         moduleFrame = definitionMemory.globalFrame;
         builtins = definitionMemory.builtins;
@@ -238,7 +241,7 @@ class YshFunction {
         }
 
         try {
-            executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_);
+            executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_, hereDocumentPolicy_);
         } catch (FunctionReturn returned) {
             return returned.value;
         }
@@ -265,6 +268,7 @@ class YshProc {
     bool attributeScope;
     bool multiline;
     private SpliceSyntax spliceSyntax_;
+    private HereDocumentPolicy hereDocumentPolicy_;
     Frame closure;
     BuiltinRegistry builtins;
     ProcSignature signature;
@@ -280,7 +284,7 @@ class YshProc {
             FunctionParameter[] wordParameters = [],
             string restWordName = "", ProcSignature signature = ProcSignature.init,
             bool shellCompatible = false, bool attributeScope = false, bool multiline = false,
-            const SpliceSyntax* spliceSyntax = null) {
+            const SpliceSyntax* spliceSyntax = null, HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
         this.name = name;
         this.shellCompatible = shellCompatible;
         moduleFrame = definitionMemory.globalFrame;
@@ -291,6 +295,7 @@ class YshProc {
         this.attributeScope = attributeScope;
         this.multiline = multiline;
         spliceSyntax_ = spliceSyntax is null ? definitionMemory.options.spliceSyntax() : *spliceSyntax;
+        hereDocumentPolicy_ = hereDocumentPolicy;
         this.signature = signature;
         closure = shellCompatible ? null : definitionMemory.currentFrame;
         builtins = definitionMemory.builtins;
@@ -438,7 +443,7 @@ class YshProc {
         }
 
         try {
-            executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_);
+            executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_, hereDocumentPolicy_);
         } catch (ProcReturn returned) {
             memory.lastStatus = returned.status;
             return Value.integer(returned.status);
@@ -469,7 +474,7 @@ class YshProc {
             memory.shellArgumentFrame = previousArguments;
             memory.returnMode = previousMode;
         }
-        try { executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_); }
+        try { executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_, hereDocumentPolicy_); }
         catch (ProcReturn returned) { memory.lastStatus = returned.status; }
         return Value.integer(memory.lastStatus);
     }

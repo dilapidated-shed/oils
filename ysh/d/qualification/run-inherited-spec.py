@@ -491,6 +491,8 @@ FOCUSED_SUITES = {
     "startup-eval": (13, ("ysh-d", "ysh")),
 }
 YSH_REGRESSIONS = {
+    "capture-unread-here-doc": 7,
+    "command-here-doc": 6,
     "command-substitution-lexer": 5,
     "compound-command-capture": 4,
     "environment-object": 4,
@@ -498,6 +500,7 @@ YSH_REGRESSIONS = {
     "foreground-pipeline-terminal": 1,
     "foreground-reaping": 1,
     "foreground-terminal": 1,
+    "interactive-expression-here-doc": 3,
     "nested-command-lexer": 4,
     "noclobber": 5,
     "tilde-expansion": 5,
