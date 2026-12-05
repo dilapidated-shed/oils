@@ -54,9 +54,5 @@ if grep -Fq "Here docs aren't allowed in expressions" diagnostic {
   exit 1
 }
 
-## STDOUT:
-$(cat <<END
-ordinary
-done
-## END
+## stdout-json: "$(cat <<END\nordinary\ndone\n"
 ## stderr-json: ""
