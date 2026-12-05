@@ -23,7 +23,7 @@ import yshd.io_ysh : WriteEncoding, encodeDataValue, renderEcho,
 import yshd.io_stream : openNoclobberOutput;
 import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview,
-    HereDocumentPolicy, expressionHereDocument, missingHereDocument, ParameterWordMode;
+    HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode;
 import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput;
 import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag;
 import yshd.options : ShellOptions, SpliceSyntax;
@@ -249,6 +249,7 @@ private Token nextCommandToken(Lexer lexer, SpliceSyntax spliceSyntax, string so
             lexer.skipScalarExpansion(close + 1);
         }
         catch (YshError error) {
+            lexer.previewParameterCapture(token.offset + 2, false, &spliceSyntax);
             lexer.skipScalarExpansion(source.length);
             throw new ParseError(error.msg);
         }
@@ -522,6 +523,17 @@ package size_t scanQuotedCommand(string source, size_t start, ShellOptions optio
         if (cursor.afterNewline) newlineErrorOffset = cursor.offset;
         throw error;
     }
+}
+
+// An incomplete parameter word may already contain a complete command
+// header. Use its ordinary syntax-only parser to recognize the redirect.
+package void previewIncompleteParameter(string parameter, bool quoted, ShellOptions options,
+        const SpliceSyntax* spliceSyntax, HereDocumentPreview documents) {
+    auto parser = new ProgramParser("", true, ReturnMode.shell, true, options, null, false, false,
+        spliceSyntax, true, ParameterWordMode.none, false, documents, HereDocumentPolicy.disallow);
+    try parser.evaluateBracedParameter(parameter, null, quoted);
+    catch (ExpressionHereDocumentError error) { throw error; }
+    catch (YshError) {} // Leave other incomplete syntax to the caller.
 }
 
 class ShellExit : Exception {
@@ -5881,7 +5893,14 @@ class ProgramParser {
 
             if (ch == '$' && position + 1 < content.length &&
                     content[position + 1] == '{') {
-                auto close = substitutionClose(content, position + 1, '{', '}');
+                size_t close;
+                try close = substitutionClose(content, position + 1, '{', '}');
+                catch (YshError error) {
+                    if (documentPreview_ !is null && hereDocumentPolicy_ == HereDocumentPolicy.disallow)
+                        previewIncompleteParameter(content[position + 2 .. $], true, parserOptions_,
+                            &spliceSyntax_, documentPreview_);
+                    throw error;
+                }
                 auto parameter = content[position + 2 .. close];
                 if (word !is null && isQuotedArrayParameter(parameter)) {
                     appendArray(syntaxOnly_ ? [] : quotedArray(parameter, mem));
@@ -5925,7 +5944,8 @@ class ProgramParser {
                     continue;
                 }
                 auto close = commandFragmentClose(content, position + 2, parserOptions_, &spliceSyntax_,
-                    null, null, 0, hereDocumentPolicy_);
+                    null, hereDocumentPolicy_ == HereDocumentPolicy.disallow ? documentPreview_ : null,
+                    0, hereDocumentPolicy_);
                 auto command = content[position + 2 .. close];
                 auto output = captureCommandOutput(command, mem);
                 while (output.length != 0 && output[$ - 1] == '\n') {
@@ -6668,7 +6688,8 @@ class ProgramParser {
     private ShellWord readParameterWord(string source, ParameterWordMode mode, Memory mem,
             bool syntaxOnly, out size_t end, TildeMode tildeMode = TildeMode.leading) {
         auto parser = new ProgramParser(source, syntaxOnly, returnMode_, true,
-            parserOptions_, null, false, false, &spliceSyntax_, true, mode, false, null, hereDocumentPolicy_);
+            parserOptions_, null, false, false, &spliceSyntax_, true, mode, false,
+            hereDocumentPolicy_ == HereDocumentPolicy.disallow ? documentPreview_ : null, hereDocumentPolicy_);
         ShellWord word;
         if (parser.current_.kind != TokenKind.eof && parser.current_.kind != TokenKind.parameterSlash)
             word = parser.readScalarWord(mem, false, false, false, null, true, null, tildeMode);
@@ -7469,6 +7490,10 @@ private InteractiveLine previewInteractiveLine(string source, Memory mem, bool c
         if (!documents.missingThrough(line.consumed)) return line;
     } catch (YshError error) {
         auto failure = syntax.syntaxFailure();
+        if (auto header = cast(ExpressionHereDocumentError) error) {
+            auto offset = header.recoveryOffset(source);
+            if (offset != size_t.max) failure = SyntaxCursor(offset, true);
+        }
         line.consumed = failure.nextLine(source);
         line.hasCommand = false;
         line.error = error.msg;

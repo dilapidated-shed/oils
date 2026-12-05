@@ -501,6 +501,7 @@ YSH_REGRESSIONS = {
     "foreground-reaping": 1,
     "foreground-terminal": 1,
     "interactive-expression-here-doc": 3,
+    "interactive-parameter-here-doc": 3,
     "nested-command-lexer": 4,
     "noclobber": 5,
     "tilde-expansion": 5,
