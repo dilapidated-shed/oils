@@ -10,7 +10,7 @@ import std.string : endsWith, indexOf, lastIndexOf, replace, split,
     startsWith, strip, stripLeft, stripRight;
 import std.uni : toLower, toUpper;
 
-import yshd.lexer : Lexer, Token, TokenKind, asciiDigit;
+import yshd.lexer : HereDocumentPolicy, Lexer, Token, TokenKind, asciiDigit;
 import yshd.func_proc : YshFunction;
 import yshd.type_objects : YshTypeIndexFunction;
 import yshd.state : Memory, ReturnMode, Frame;
@@ -456,7 +456,7 @@ private class DoubleQuotedExpr : Expr {
 
     override Value eval(Memory mem) {
         import yshd.program : evaluateDoubleQuotedExpression;
-        return Value.str(evaluateDoubleQuotedExpression(content_, mem, &spliceSyntax_));
+        return Value.str(evaluateDoubleQuotedExpression(content_, mem, &spliceSyntax_, HereDocumentPolicy.disallow));
     }
 }
 
@@ -2714,8 +2714,9 @@ private class Parser {
         lexer_.skipScalarExpansion(close);
         current_ = lexer_.next();
         require(TokenKind.rightParen, ")");
-        if (validateNested_)
-            parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_);
+        if (validateNested_ || command.indexOf("<<") >= 0)
+            parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_,
+                null, HereDocumentPolicy.disallow);
         return command;
     }
 
@@ -2785,7 +2786,7 @@ private class Parser {
             advance();
             if (validateNested_) {
                 import yshd.program : validateDoubleQuoted;
-                validateDoubleQuoted(token.text, options_, &spliceSyntax_);
+                validateDoubleQuoted(token.text, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
             }
             return new DoubleQuotedExpr(token.text, spliceSyntax_);
         case TokenKind.stringValue:
@@ -2805,7 +2806,7 @@ private class Parser {
                 current_ = lexer_.next();
                 if (validateNested_) {
                     import yshd.program : validateDoubleQuoted;
-                    validateDoubleQuoted(word, options_, &spliceSyntax_);
+                    validateDoubleQuoted(word, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
                 }
                 return new DoubleQuotedExpr(word, spliceSyntax_);
             }
@@ -2836,7 +2837,7 @@ private class Parser {
                 advance();
                 if (validateNested_) {
                     import yshd.program : validateDoubleQuoted;
-                    validateDoubleQuoted(word, options_, &spliceSyntax_);
+                    validateDoubleQuoted(word, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
                 }
                 return new DoubleQuotedExpr(word, spliceSyntax_);
             }
@@ -2845,7 +2846,7 @@ private class Parser {
                 advance();
                 if (validateNested_) {
                     import yshd.program : validateDoubleQuoted;
-                    validateDoubleQuoted(content, options_, &spliceSyntax_);
+                    validateDoubleQuoted(content, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
                 }
                 return new DoubleQuotedExpr(content, spliceSyntax_);
             }

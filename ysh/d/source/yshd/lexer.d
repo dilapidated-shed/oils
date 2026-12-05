@@ -144,6 +144,8 @@ final class HereDocumentPreview {
 }
 
 enum missingHereDocument = "Couldn't find terminator for here document";
+package enum expressionHereDocument = "Here docs aren't allowed in expressions";
+package enum HereDocumentPolicy { allow, disallow }
 
 bool asciiDigit(char c) {
     return c >= '0' && c <= '9';
@@ -205,18 +207,21 @@ class Lexer {
     private HereDocument[] pendingDocuments_;
     private size_t priorDocumentEnd_;
     private HereDocumentPreview documentPreview_;
+    private HereDocumentPolicy hereDocumentPolicy_;
     HereDocument[size_t] hereDocuments;
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
             ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
             bool extendedGlobEnabled = true, ParameterWordMode parameterWordMode = ParameterWordMode.none,
-            HereDocumentPreview documentPreview = null) {
+            HereDocumentPreview documentPreview = null,
+            HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
         input_ = input;
         emitNewlines_ = emitNewlines;
         recognizeHereDocuments_ = recognizeHereDocuments;
         options_ = options;
         parameterWordMode_ = parameterWordMode;
         documentPreview_ = documentPreview;
+        hereDocumentPolicy_ = hereDocumentPolicy;
         this.extendedGlobEnabled = extendedGlobEnabled;
         expressionStrings = !emitNewlines;
         assert(startOffset <= input.length);
@@ -420,6 +425,10 @@ class Lexer {
         } else if (!expressionCommand_ && !expressionDepth_ && token.kind == TokenKind.leftBrace) commandStart_ = true;
         if (token.kind == TokenKind.newline) {
             if (pendingDocuments_.length) {
+                if (hereDocumentPolicy_ == HereDocumentPolicy.disallow) {
+                    newlineErrorOffset_ = token.offset + 1;
+                    throw new LexError(expressionHereDocument);
+                }
                 position_ = pendingDocuments_[$ - 1].endOffset;
                 pendingDocuments_.length = 0;
             } else if (priorDocumentEnd_ > position_) position_ = priorDocumentEnd_;
@@ -467,6 +476,14 @@ class Lexer {
         cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : headerEnd + (headerEnd < input_.length);
         if (priorDocumentEnd_ > cursor) cursor = priorDocumentEnd_;
         document.bodyStart = cursor;
+        // The header has been recognized. An expression may parse it, but
+        // cannot ask the underlying reader for its here-document body.
+        if (hereDocumentPolicy_ == HereDocumentPolicy.disallow) {
+            document.endOffset = cursor;
+            pendingDocuments_ ~= document;
+            hereDocuments[offset] = document;
+            return;
+        }
         while (cursor < input_.length) {
             auto begin = cursor;
             while (cursor < input_.length && input_[cursor] != '\n') ++cursor;
@@ -1568,6 +1585,18 @@ class Lexer {
                     position_ + 1 < input_.length &&
                     "[({".indexOf(input_[position_ + 1]) >= 0) {
                 auto open = input_[position_ + 1];
+                if (open == '(' && !startsWith("$((") && documentPreview_ !is null &&
+                        (hereDocumentPolicy_ == HereDocumentPolicy.disallow || expressionMode)) {
+                    // A here-doc header in a still-open quoted substitution
+                    // can fail before interactive input supplies the closer.
+                    import yshd.program : previewQuotedExpressionCommand;
+                    auto end = previewQuotedExpressionCommand(input_, position_ + 2, options_,
+                        documentPreview_, newlineErrorOffset_);
+                    if (end != size_t.max) {
+                        position_ = end + 1;
+                        continue;
+                    }
+                }
                 auto close = open == '[' ? ']' : open == '(' ? ')' : '}';
                 skipDollarDelimited(open, close, position_);
                 continue;
