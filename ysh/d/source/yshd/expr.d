@@ -422,7 +422,8 @@ private class CommandClosureExpr : Expr {
     }
     override Value eval(Memory mem) {
         import yshd.program : YshCommand;
-        return Value.closure(ValueKind.commandValue, new YshCommand(command_, mem, false, false, &spliceSyntax_));
+        return Value.closure(ValueKind.commandValue,
+            new YshCommand(command_, mem, false, false, &spliceSyntax_, HereDocumentPolicy.disallow));
     }
 }
 
@@ -472,9 +473,9 @@ private class CommandSubstitutionExpr : Expr {
     }
     override Value eval(Memory mem) {
         import yshd.program : evaluateCommandSubstitution, evaluateSplitCommandSubstitution;
-        if (!split_) return Value.str(evaluateCommandSubstitution(command_, mem, &spliceSyntax_));
+        if (!split_) return Value.str(evaluateCommandSubstitution(command_, mem, &spliceSyntax_, HereDocumentPolicy.disallow));
         Value[] values;
-        foreach (word; evaluateSplitCommandSubstitution(command_, mem, &spliceSyntax_))
+        foreach (word; evaluateSplitCommandSubstitution(command_, mem, &spliceSyntax_, HereDocumentPolicy.disallow))
             values ~= Value.str(word);
         return Value.list(values);
     }

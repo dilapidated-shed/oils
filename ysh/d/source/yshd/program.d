@@ -112,12 +112,14 @@ class YshCommand {
     bool attributeScope;
     bool multiline;
     SpliceSyntax spliceSyntax;
+    private HereDocumentPolicy hereDocumentPolicy;
     this(string source, Memory mem, bool attributeScope = false, bool multiline = false,
-            const SpliceSyntax* spliceSyntax = null) {
+            const SpliceSyntax* spliceSyntax = null, HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
         this.source = source;
         this.attributeScope = attributeScope;
         this.multiline = multiline;
         this.spliceSyntax = spliceSyntax is null ? mem.options.spliceSyntax() : *spliceSyntax;
+        this.hereDocumentPolicy = hereDocumentPolicy;
         captured = mem.currentFrame;
         moduleFrame = mem.globalFrame;
     }
@@ -138,7 +140,7 @@ class YshCommand {
         return Value.dictRef(dictionary);
     }
     int evalInCurrentFrame(Memory mem) {
-        executeProgram(source, mem, attributeScope, multiline, null, false, &spliceSyntax);
+        executeProgram(source, mem, attributeScope, multiline, null, false, &spliceSyntax, false, hereDocumentPolicy);
         return mem.lastStatus;
     }
 }
@@ -362,9 +364,9 @@ private class CommandScanner {
         do { token = nextCommandToken(lexer, spliceSyntax, source); }
         while (continuation && token.kind == TokenKind.newline);
         readToken = true;
-        auto expressionFragment = lexer.expressionMode && atomExpected && opensExpressionCommandFragment(token, source);
-        auto restrictedShellFragment = hereDocumentPolicy == HereDocumentPolicy.disallow &&
-            (token.kind == TokenKind.dollar || (token.kind == TokenKind.at && spliceSyntax.enabled)) &&
+        auto expressionFragment = (lexer.expressionMode || lexer.previewsExpressionCapture) &&
+            atomExpected && opensExpressionCommandFragment(token, source);
+        auto shellFragment = (token.kind == TokenKind.dollar || (token.kind == TokenKind.at && spliceSyntax.enabled)) &&
             opensExpressionCommandFragment(token, source);
         atomExpected = expressionExpectsAtomAfter(token.kind);
         auto suppressTime = suppressInitialTimeKeyword;
@@ -391,9 +393,10 @@ private class CommandScanner {
         }
         // The nested command needs a shell lexer, even when this scanner is
         // currently looking through a variable declaration or other expression.
-        if (expressionFragment || restrictedShellFragment) {
+        if (expressionFragment || shellFragment) {
+            auto policy = expressionFragment ? HereDocumentPolicy.disallow : hereDocumentPolicy;
             auto end = commandFragmentClose(source, token.offset + 2, options,
-                &spliceSyntax, syntaxCursor, documentPreview, sourceOffset) + 1;
+                &spliceSyntax, syntaxCursor, documentPreview, sourceOffset, policy) + 1;
             lexer.skipScalarExpansion(end);
             commandStart = false;
             atomExpected = false;
@@ -478,6 +481,11 @@ private class CommandScanner {
             commandStart = false;
             return Token(TokenKind.caseKeyword, source[token.offset .. end], token.offset);
         }
+        // Operator discovery runs before the typed argument parser. Preview
+        // its top-level delimiters so a rejected header can end this line.
+        if (!commandStart && (token.kind == TokenKind.leftParen || token.kind == TokenKind.leftBracket) &&
+                token.offset && (source[token.offset - 1] == ' ' || source[token.offset - 1] == '\t'))
+            lexer.previewExpressionDelimiter(true);
         commandStart = token.kind == TokenKind.newline || token.kind == TokenKind.semicolon ||
             token.kind == TokenKind.leftBrace || token.kind == TokenKind.pipe ||
             token.kind == TokenKind.andIf || token.kind == TokenKind.orIf ||
@@ -486,13 +494,15 @@ private class CommandScanner {
     }
 }
 
-/// Find the end of an expression's embedded command with the command
+/// Find the end of an embedded command with the command
 /// scanner. The caller still owns validation of the completed fragment.
 package size_t commandFragmentClose(string source, size_t start, ShellOptions options,
         const SpliceSyntax* spliceSyntax, SyntaxCursor* cursor = null,
-        HereDocumentPreview documents = null, size_t sourceOffset = 0) {
+        HereDocumentPreview documents = null, size_t sourceOffset = 0,
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.disallow) {
+    if (hereDocumentPolicy == HereDocumentPolicy.allow) hereDocumentPolicy = HereDocumentPolicy.allowAtCaptureEnd;
     auto scanner = new CommandScanner(source[start .. $], ReturnMode.shell, options,
-        false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents, HereDocumentPolicy.disallow);
+        false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents, hereDocumentPolicy);
     int depth;
     while (true) {
         auto token = scanner.next();
@@ -502,11 +512,12 @@ package size_t commandFragmentClose(string source, size_t start, ShellOptions op
     }
 }
 
-package size_t previewQuotedExpressionCommand(string source, size_t start, ShellOptions options,
-        HereDocumentPreview documents, ref size_t newlineErrorOffset) {
+package size_t scanQuotedCommand(string source, size_t start, ShellOptions options,
+        HereDocumentPolicy hereDocumentPolicy, HereDocumentPreview documents, ref size_t newlineErrorOffset) {
     SyntaxCursor cursor;
-    try return commandFragmentClose(source, start, options, null, &cursor, documents);
+    try return commandFragmentClose(source, start, options, null, &cursor, documents, 0, hereDocumentPolicy);
     catch (YshError error) {
+        if (error.msg == missingHereDocument) throw error;
         if (error.msg != expressionHereDocument) return size_t.max;
         if (cursor.afterNewline) newlineErrorOffset = cursor.offset;
         throw error;
@@ -869,7 +880,7 @@ class ProgramParser {
     }
 
     private void executeProgram(string source, Memory mem) {
-        .executeProgram(source, mem, attributeScope_, multiline_, null, false, &spliceSyntax_);
+        .executeProgram(source, mem, attributeScope_, multiline_, null, false, &spliceSyntax_, false, hereDocumentPolicy_);
     }
 
     private static bool attributeCommandName(string name) {
@@ -1411,7 +1422,8 @@ class ProgramParser {
         if (historyTrail_ !is null) parseHistoryFragment(fragment, start, returnMode_, attributeScope_, true);
         else .parseProgram(fragment, returnMode_, parserOptions_, variableChecker_, attributeScope_, true, false,
                 &spliceSyntax_, documentPreview_, hereDocumentPolicy_);
-        if (!syntaxOnly_) .executeProgram(fragment, mem, attributeScope_, true, null, false, &spliceSyntax_);
+        if (!syntaxOnly_) .executeProgram(fragment, mem, attributeScope_, true, null, false, &spliceSyntax_,
+            false, hereDocumentPolicy_);
         moveTo(start + end);
         return true;
     }
@@ -1609,6 +1621,7 @@ class ProgramParser {
         foreach (offset; offsets) {
             if (offset < begin || offset >= end) continue;
             auto document = scanner.documents()[offset];
+            if (document.unread) continue;
             if (!appended) { fragment ~= '\n'; appended = true; }
             fragment ~= source_[sourceStart + document.bodyStart .. sourceStart + document.endOffset];
         }
@@ -2039,7 +2052,8 @@ class ProgramParser {
             if (dispatch !is null) {
                 dispatch();
                 checkErrexit(mem);
-            } else .executeProgram(commandSource, mem, attributeScope_, multiline_, frame, leadingRedirect, &spliceSyntax_);
+            } else .executeProgram(commandSource, mem, attributeScope_, multiline_, frame, leadingRedirect, &spliceSyntax_,
+                false, hereDocumentPolicy_);
             redirectStatusChecked_ = true;
         } else if (captureInput) {
             import yshd.private_builtins : runPrivateBuiltin;
@@ -2267,7 +2281,8 @@ class ProgramParser {
         parseNestedProgram(definition.body, attributeScope_, ReturnMode.procValue);
         moveTo(start + definition.endOffset, shiftedDocuments(definition.pendingDocuments, start));
         if (!syntaxOnly_) {
-            auto functionProc = new YshProc(definition.name, definition.body, mem, true, [], "", ProcSignature.init, true, attributeScope_, multiline_, &spliceSyntax_);
+            auto functionProc = new YshProc(definition.name, definition.body, mem, true, [], "", ProcSignature.init,
+                true, attributeScope_, multiline_, &spliceSyntax_, hereDocumentPolicy_);
             mem.builtins.shellFunctions.set(definition.name, Value.proc(functionProc));
             mem.lastStatus = 0;
         }
@@ -2407,7 +2422,8 @@ class ProgramParser {
         parseNestedProgram(body, attributeScope_, ReturnMode.functionValue);
         if (syntaxOnly_) return;
         auto userFunction = new YshFunction(name, parameters, body, mem,
-            restPositionalName, namedParameters, restNamedName, attributeScope_, multiline_, &spliceSyntax_);
+            restPositionalName, namedParameters, restNamedName, attributeScope_, multiline_, &spliceSyntax_,
+            hereDocumentPolicy_);
         mem.declareLocal(name, Value.callable(userFunction));
     }
 
@@ -2518,7 +2534,8 @@ class ProgramParser {
         parseNestedProgram(body, attributeScope_, ReturnMode.procValue);
         if (syntaxOnly_) return;
         auto userProc = new YshProc(name, body, mem, openSignature,
-            wordParameters, restWordName, signature, false, attributeScope_, multiline_, &spliceSyntax_);
+            wordParameters, restWordName, signature, false, attributeScope_, multiline_, &spliceSyntax_,
+            hereDocumentPolicy_);
         mem.declareLocal(name, Value.proc(userProc));
     }
 
@@ -3039,7 +3056,7 @@ class ProgramParser {
             if (arguments.hasBlock) throw new FatalRuntimeError("Can't accept both block expression and block literal");
             arguments.hasBlock = true;
             arguments.block = Value.closure(ValueKind.commandValue,
-                new YshCommand(blockSource, mem, attributeBlock, multiline_, &spliceSyntax_));
+                new YshCommand(blockSource, mem, attributeBlock, multiline_, &spliceSyntax_, hereDocumentPolicy_));
         }
         EvaluatedArguments evalArguments() { return arguments; }
 
@@ -5079,7 +5096,7 @@ class ProgramParser {
         scope (exit) flushBuiltinOutput(mem, "try", reportFlushError);
         scope (failure) reportFlushError = false;
         try {
-            .executeProgram(body, mem, false, multiline_, null, false, &spliceSyntax_);
+            .executeProgram(body, mem, false, multiline_, null, false, &spliceSyntax_, false, hereDocumentPolicy_);
             error.dictValue.set("code", Value.integer(0));
         } catch (Errexit caught) {
             error.dictValue.set("code", Value.integer(caught.status));
@@ -5907,9 +5924,8 @@ class ProgramParser {
                     position = end;
                     continue;
                 }
-                auto close = hereDocumentPolicy_ == HereDocumentPolicy.disallow
-                    ? commandFragmentClose(content, position + 2, parserOptions_, &spliceSyntax_)
-                    : substitutionClose(content, position + 1, '(', ')');
+                auto close = commandFragmentClose(content, position + 2, parserOptions_, &spliceSyntax_,
+                    null, null, 0, hereDocumentPolicy_);
                 auto command = content[position + 2 .. close];
                 auto output = captureCommandOutput(command, mem);
                 while (output.length != 0 && output[$ - 1] == '\n') {
@@ -6847,8 +6863,7 @@ class ProgramParser {
         }
         if (current_.kind == TokenKind.leftParen) {
             size_t commandEnd;
-            auto command = collectParenthesizedCommand("@ command substitution",
-                commandEnd);
+            auto command = collectParenthesizedCommand("@ command substitution", commandEnd, true);
             requireSpliceWordEnd(commandEnd);
             if (sourceEnd !is null) *sourceEnd = commandEnd;
             return decodeSplitCommandOutput(captureCommandOutput(command, mem));
@@ -6934,8 +6949,7 @@ class ProgramParser {
             return;
         }
         if (current_.kind == TokenKind.leftParen) {
-            auto command = collectParenthesizedCommand("$ command substitution",
-                endOffset);
+            auto command = collectParenthesizedCommand("$ command substitution", endOffset, true);
             auto output = captureCommandOutput(command, mem);
             while (output.length != 0 && output[$ - 1] == '\n') {
                 output = output[0 .. $ - 1];
@@ -6974,17 +6988,19 @@ class ProgramParser {
     }
 
     private string captureCommandOutput(string command, Memory mem) {
+        auto documentPolicy = hereDocumentPolicy_ == HereDocumentPolicy.disallow
+            ? HereDocumentPolicy.disallow : HereDocumentPolicy.allowAtCaptureEnd;
         if (syntaxOnly_ || (hereDocumentPolicy_ == HereDocumentPolicy.disallow && command.indexOf("<<") >= 0)) {
             // Command substitution has its own CommandParser / VarChecker.
             .parseProgram(command, ReturnMode.shell, parserOptions_, null, false, false, false, &spliceSyntax_,
-                null, hereDocumentPolicy_);
+                null, documentPolicy);
             if (syntaxOnly_) return "";
         }
         if (!mem.options.get("_allow_command_sub"))
             throw new FatalRuntimeError("Command substitution is disabled in recursive arithmetic (eval_unsafe_arith)");
         auto result = captureSourceOutput(command, mem,
             (string source, Memory childMemory) {
-                .executeProgram(source, childMemory, false, false, null, false, &spliceSyntax_, true);
+                .executeProgram(source, childMemory, false, false, null, false, &spliceSyntax_, true, documentPolicy);
                 return childMemory.lastStatus;
             });
         if (mem.options.get("command_sub_errexit") && mem.commandSubLastStatus != 0)
@@ -6994,11 +7010,11 @@ class ProgramParser {
     }
 
     private string collectParenthesizedCommand(string description,
-            ref size_t endOffset) {
-        if (hereDocumentPolicy_ == HereDocumentPolicy.disallow && current_.kind == TokenKind.leftParen) {
+            ref size_t endOffset, bool substitution = false) {
+        if (current_.kind == TokenKind.leftParen && (substitution || hereDocumentPolicy_ == HereDocumentPolicy.disallow)) {
             const start = current_.offset + 1;
             auto close = commandFragmentClose(source_, start, parserOptions_, &spliceSyntax_,
-                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_);
+                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_, 0, hereDocumentPolicy_);
             lexer_.skipScalarExpansion(close);
             advance();
             require(TokenKind.rightParen, ")");
@@ -7028,6 +7044,7 @@ class ProgramParser {
     }
 
     private string collectBracketedExpression(string description, ref size_t endOffset, bool allowEmpty = false) {
+        if (current_.kind == TokenKind.leftBracket) lexer_.previewExpressionDelimiter();
         require(TokenKind.leftBracket, "[");
         auto start = current_.offset;
         int depth;
@@ -7187,6 +7204,7 @@ class ProgramParser {
     }
 
     private string collectParenthesizedExpression(bool allowEmpty = false) {
+        if (current_.kind == TokenKind.leftParen) lexer_.previewExpressionDelimiter();
         require(TokenKind.leftParen, "(");
         auto start = current_.offset;
         auto end = start;
@@ -7376,8 +7394,10 @@ string evaluateDoubleQuotedExpression(string content, Memory mem, const SpliceSy
     return parser.evaluateDoubleQuoted(content, mem);
 }
 
-string evaluateCommandSubstitution(string command, Memory mem, const SpliceSyntax* spliceSyntax = null) {
-    auto parser = new ProgramParser("", false, ReturnMode.shell, false, mem.options, null, false, false, spliceSyntax);
+string evaluateCommandSubstitution(string command, Memory mem, const SpliceSyntax* spliceSyntax = null,
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+    auto parser = new ProgramParser("", false, ReturnMode.shell, false, mem.options, null, false, false,
+        spliceSyntax, true, ParameterWordMode.none, false, null, hereDocumentPolicy);
     auto output = parser.captureCommandOutput(command, mem);
     while (output.length != 0 && output[$ - 1] == '\n') output = output[0 .. $ - 1];
     return output;
@@ -7392,15 +7412,18 @@ private string[] decodeSplitCommandOutput(string output) {
     }
 }
 
-string[] evaluateSplitCommandSubstitution(string command, Memory mem, const SpliceSyntax* spliceSyntax) {
-    return decodeSplitCommandOutput(evaluateCommandSubstitution(command, mem, spliceSyntax));
+string[] evaluateSplitCommandSubstitution(string command, Memory mem, const SpliceSyntax* spliceSyntax,
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+    return decodeSplitCommandOutput(evaluateCommandSubstitution(command, mem, spliceSyntax, hereDocumentPolicy));
 }
 
 private bool evaluateProgramSource(string source, Memory mem, bool attributeScope = false, bool multiline = false,
         DescriptorScope redirectionOwner = null, bool suppressInitialTimeKeyword = false,
-        const SpliceSyntax* spliceSyntax = null, bool commandSubstitution = false) {
+        const SpliceSyntax* spliceSyntax = null, bool commandSubstitution = false,
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
     mem.registerSource(source);
-    auto parser = new ProgramParser(source, false, mem.returnMode, false, mem.options, null, attributeScope, multiline, spliceSyntax);
+    auto parser = new ProgramParser(source, false, mem.returnMode, false, mem.options, null, attributeScope,
+        multiline, spliceSyntax, true, ParameterWordMode.none, false, null, hereDocumentPolicy);
     parser.redirectionOwner_ = redirectionOwner;
     parser.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword;
     parser.execute(mem, commandSubstitution);
@@ -7409,11 +7432,12 @@ private bool evaluateProgramSource(string source, Memory mem, bool attributeScop
 
 void executeProgram(string source, Memory mem, bool attributeScope = false, bool multiline = false,
         DescriptorScope redirectionOwner = null, bool suppressInitialTimeKeyword = false,
-        const SpliceSyntax* spliceSyntax = null, bool commandSubstitution = false) {
+        const SpliceSyntax* spliceSyntax = null, bool commandSubstitution = false,
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
     // Batch and command-list evaluation return zero for an empty program.
     // Do this afterward so a first command's $? still sees its caller's status.
     if (!evaluateProgramSource(source, mem, attributeScope, multiline, redirectionOwner,
-            suppressInitialTimeKeyword, spliceSyntax, commandSubstitution)) mem.lastStatus = 0;
+            suppressInitialTimeKeyword, spliceSyntax, commandSubstitution, hereDocumentPolicy)) mem.lastStatus = 0;
 }
 
 int executeStartupProgram(string source, Memory mem) {
@@ -7626,8 +7650,8 @@ HistoryWordSelections selectHistoryWords(string source, ShellOptions options) {
 }
 
 void executeProcedureBody(string source, Memory mem, bool attributeScope = false, bool multiline = false,
-        const SpliceSyntax* spliceSyntax = null) {
-    try { executeProgram(source, mem, attributeScope, multiline, null, false, spliceSyntax); }
+        const SpliceSyntax* spliceSyntax = null, HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+    try { executeProgram(source, mem, attributeScope, multiline, null, false, spliceSyntax, false, hereDocumentPolicy); }
     catch (LoopControl control) { throw new FatalRuntimeError("Unexpected break or continue across a procedure call"); }
 }
 

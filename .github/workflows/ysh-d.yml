@@ -324,6 +324,18 @@ jobs:
           --focused tilde-expansion
           --output-dir ysh/d/.build/qualification/tilde-expansion
 
+      - name: Qualify here-document bodies in YSH command captures
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused command-here-doc
+          --output-dir ysh/d/.build/qualification/command-here-doc
+
+      - name: Qualify unread here-documents at command capture boundaries
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused capture-unread-here-doc
+          --output-dir ysh/d/.build/qualification/capture-unread-here-doc
+
       - name: Qualify command substitution inside YSH expressions
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py
@@ -347,6 +359,12 @@ jobs:
           python3 ysh/d/qualification/run-inherited-spec.py
           --focused expression-here-doc
           --output-dir ysh/d/.build/qualification/expression-here-doc
+
+      - name: Qualify interactive rejection of here-document reads in typed arguments
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused interactive-expression-here-doc
+          --output-dir ysh/d/.build/qualification/interactive-expression-here-doc
 
       - name: Qualify foreground and background child reaping through YSH
         run: >-
