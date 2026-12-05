@@ -228,6 +228,9 @@ class Lexer {
 
     @property size_t offset() const { return position_; }
     @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
+    @property bool expressionMode() const {
+        return boundaries_.length ? boundaries_[$ - 1].expression : !emitNewlines_ || expressionCommand_;
+    }
 
     @property bool inExtendedGlobArm() const {
         return boundaries_.length != 0 && boundaries_[$ - 1].extendedGlob;
