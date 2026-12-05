@@ -336,6 +336,12 @@ jobs:
           --focused nested-command-lexer
           --output-dir ysh/d/.build/qualification/nested-command-lexer
 
+      - name: Qualify command captures inside compound command bodies
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused compound-command-capture
+          --output-dir ysh/d/.build/qualification/compound-command-capture
+
       - name: Qualify foreground and background child reaping through YSH
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py

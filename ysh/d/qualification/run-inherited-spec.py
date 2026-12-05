@@ -492,6 +492,7 @@ FOCUSED_SUITES = {
 }
 YSH_REGRESSIONS = {
     "command-substitution-lexer": 5,
+    "compound-command-capture": 4,
     "environment-object": 4,
     "foreground-pipeline-terminal": 1,
     "foreground-reaping": 1,

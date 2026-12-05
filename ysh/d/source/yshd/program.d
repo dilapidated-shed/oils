@@ -7173,7 +7173,10 @@ class ProgramParser {
         require(TokenKind.leftBrace, "{");
         auto start = current_.offset;
         int depth = 1;
+        bool atomExpected = true;
         while (current_.kind != TokenKind.eof && depth != 0) {
+            if (lexer_.expressionMode && consumeExpressionCommandFragment(atomExpected)) continue;
+            atomExpected = expressionExpectsAtomAfter(current_.kind);
             if (current_.kind == TokenKind.leftBrace) {
                 ++depth;
             } else if (current_.kind == TokenKind.rightBrace) {
@@ -7237,19 +7240,22 @@ class ProgramParser {
         return rhs;
     }
 
+    private bool consumeExpressionCommandFragment(ref bool atomExpected) {
+        if (!atomExpected || !opensExpressionCommandFragment(current_, source_)) return false;
+        const start = current_.offset + 2;
+        // Shell arithmetic has its own scanner and option checks.
+        auto end = current_.kind == TokenKind.dollar && start < source_.length && source_[start] == '('
+            ? shellArithmeticEnd(source_, start - 1)
+            : commandFragmentClose(source_, start, parserOptions_, &spliceSyntax_,
+                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_) + 1;
+        lexer_.skipScalarExpansion(end);
+        advance();
+        atomExpected = false;
+        return true;
+    }
+
     private bool consumeDelimitedAtom(ref bool atomExpected) {
-        if (atomExpected && opensExpressionCommandFragment(current_, source_)) {
-            const start = current_.offset + 2;
-            // Shell arithmetic has its own scanner and option checks.
-            auto end = current_.kind == TokenKind.dollar && start < source_.length && source_[start] == '('
-                ? shellArithmeticEnd(source_, start - 1)
-                : commandFragmentClose(source_, start, parserOptions_, &spliceSyntax_,
-                    trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_) + 1;
-            lexer_.skipScalarExpansion(end);
-            advance();
-            atomExpected = false;
-            return true;
-        }
+        if (consumeExpressionCommandFragment(atomExpected)) return true;
         if (atomExpected && (current_.kind == TokenKind.slash ||
                 (current_.kind == TokenKind.colon && lexer_.peek().kind == TokenKind.pipe))) {
             auto end = current_.offset + expressionAtomEnd(source_[current_.offset .. $], parserOptions_, &spliceSyntax_);
