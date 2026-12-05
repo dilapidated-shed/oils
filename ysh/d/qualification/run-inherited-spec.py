@@ -494,6 +494,7 @@ YSH_REGRESSIONS = {
     "command-substitution-lexer": 5,
     "compound-command-capture": 4,
     "environment-object": 4,
+    "expression-here-doc": 10,
     "foreground-pipeline-terminal": 1,
     "foreground-reaping": 1,
     "foreground-terminal": 1,

@@ -342,6 +342,12 @@ jobs:
           --focused compound-command-capture
           --output-dir ysh/d/.build/qualification/compound-command-capture
 
+      - name: Qualify here-document restrictions inside YSH expressions
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused expression-here-doc
+          --output-dir ysh/d/.build/qualification/expression-here-doc
+
       - name: Qualify foreground and background child reaping through YSH
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py
