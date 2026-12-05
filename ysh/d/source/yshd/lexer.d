@@ -229,7 +229,7 @@ class Lexer {
     @property size_t offset() const { return position_; }
     @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
     @property bool expressionMode() const {
-        return boundaries_.length ? boundaries_[$ - 1].expression : !emitNewlines_ || expressionCommand_;
+        return !emitNewlines_ || expressionCommand_ || (boundaries_.length && boundaries_[$ - 1].expression);
     }
 
     @property bool inExtendedGlobArm() const {
@@ -642,9 +642,7 @@ class Lexer {
                 ++position_;
             }
             auto text = input_[start .. position_];
-            bool expressionContext = !emitNewlines_ || expressionCommand_ ||
-                (boundaries_.length && boundaries_[$ - 1].expression);
-            if (!expressionContext && position_ < input_.length && !shellWordBoundary(input_[position_]))
+            if (!expressionMode && position_ < input_.length && !shellWordBoundary(input_[position_]))
                 return Token(TokenKind.name, text, start);
             switch (text) {
             case "null":
@@ -936,9 +934,7 @@ class Lexer {
 
     private Token numberToken() {
         auto start = position_;
-        bool expressionContext = !emitNewlines_ || expressionCommand_ ||
-            (boundaries_.length && boundaries_[$ - 1].expression);
-        if (!expressionContext) {
+        if (!expressionMode) {
             // Shell words are bytes, even when they begin like an invalid
             // numeric literal (for example a commit ID starting with 0b).
             // Keep decimal descriptor prefixes as integer tokens; adjacent
