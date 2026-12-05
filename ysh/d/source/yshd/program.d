@@ -256,6 +256,23 @@ private Token nextCommandToken(Lexer lexer, SpliceSyntax spliceSyntax, string so
     return token;
 }
 
+private bool opensExpressionCommandFragment(Token token, string source) {
+    return (token.kind == TokenKind.dollar || token.kind == TokenKind.at || token.kind == TokenKind.caret) &&
+        token.offset + 1 < source.length && source[token.offset + 1] == '(';
+}
+
+private bool expressionExpectsAtomAfter(TokenKind kind) {
+    switch (kind) {
+    case TokenKind.name: case TokenKind.integer: case TokenKind.floating:
+    case TokenKind.stringValue: case TokenKind.doubleQuoted: case TokenKind.charValue:
+    case TokenKind.trueKeyword: case TokenKind.falseKeyword: case TokenKind.nullKeyword:
+    case TokenKind.rightParen: case TokenKind.rightBracket: case TokenKind.rightBrace:
+        return false;
+    default:
+        return true;
+    }
+}
+
 /// Operator discovery treats a parsed case as one compound command. Its
 /// pattern parentheses, pipes and bracket expressions are not shell grouping
 /// or pipeline operators. Reuse the structural parser rather than balancing
@@ -277,6 +294,7 @@ private class CommandScanner {
     private Lexer lexer;
     private ReturnMode returnMode;
     private bool commandStart = true;
+    private bool atomExpected = true;
     private bool bracketCommand;
     private bool continuation;
     private ShellOptions options;
@@ -340,6 +358,8 @@ private class CommandScanner {
         do { token = nextCommandToken(lexer, spliceSyntax, source); }
         while (continuation && token.kind == TokenKind.newline);
         readToken = true;
+        auto expressionFragment = lexer.expressionMode && atomExpected && opensExpressionCommandFragment(token, source);
+        atomExpected = expressionExpectsAtomAfter(token.kind);
         auto suppressTime = suppressInitialTimeKeyword;
         suppressInitialTimeKeyword = false;
         continuation = token.kind == TokenKind.pipe || token.kind == TokenKind.andIf || token.kind == TokenKind.orIf;
@@ -359,6 +379,17 @@ private class CommandScanner {
             parseShellArithmetic(source[token.offset + 3 .. end - 2], options);
             resetLexer(end);
             commandStart = false;
+            atomExpected = false;
+            return Token(TokenKind.name, source[token.offset .. end], token.offset);
+        }
+        // The nested command needs a shell lexer, even when this scanner is
+        // currently looking through a variable declaration or other expression.
+        if (expressionFragment) {
+            auto end = commandFragmentClose(source, token.offset + 2, options,
+                &spliceSyntax, syntaxCursor, documentPreview, sourceOffset) + 1;
+            lexer.skipScalarExpansion(end);
+            commandStart = false;
+            atomExpected = false;
             return Token(TokenKind.name, source[token.offset .. end], token.offset);
         }
         // Shell arithmetic is one command. Its operators must not be exposed
@@ -452,9 +483,9 @@ private class CommandScanner {
 /// scanner. The caller still owns validation of the completed fragment.
 package size_t commandFragmentClose(string source, size_t start, ShellOptions options,
         const SpliceSyntax* spliceSyntax, SyntaxCursor* cursor = null,
-        HereDocumentPreview documents = null) {
+        HereDocumentPreview documents = null, size_t sourceOffset = 0) {
     auto scanner = new CommandScanner(source[start .. $], ReturnMode.shell, options,
-        false, false, 0, spliceSyntax, cursor, start, documents);
+        false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents);
     int depth;
     while (true) {
         auto token = scanner.next();
@@ -7207,9 +7238,7 @@ class ProgramParser {
     }
 
     private bool consumeDelimitedAtom(ref bool atomExpected) {
-        if (atomExpected && (current_.kind == TokenKind.dollar || current_.kind == TokenKind.at ||
-                current_.kind == TokenKind.caret) && current_.offset + 1 < source_.length &&
-                source_[current_.offset + 1] == '(') {
+        if (atomExpected && opensExpressionCommandFragment(current_, source_)) {
             const start = current_.offset + 2;
             // Shell arithmetic has its own scanner and option checks.
             auto end = current_.kind == TokenKind.dollar && start < source_.length && source_[start] == '('
@@ -7228,15 +7257,7 @@ class ProgramParser {
             atomExpected = false;
             return true;
         }
-        switch (current_.kind) {
-        case TokenKind.name: case TokenKind.integer: case TokenKind.floating:
-        case TokenKind.stringValue: case TokenKind.doubleQuoted: case TokenKind.charValue:
-        case TokenKind.trueKeyword: case TokenKind.falseKeyword: case TokenKind.nullKeyword:
-        case TokenKind.rightParen: case TokenKind.rightBracket: case TokenKind.rightBrace:
-            atomExpected = false;
-            break;
-        default: atomExpected = true; break;
-        }
+        atomExpected = expressionExpectsAtomAfter(current_.kind);
         return false;
     }
 

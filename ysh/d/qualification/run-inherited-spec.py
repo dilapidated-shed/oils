@@ -496,6 +496,7 @@ YSH_REGRESSIONS = {
     "foreground-pipeline-terminal": 1,
     "foreground-reaping": 1,
     "foreground-terminal": 1,
+    "nested-command-lexer": 4,
     "noclobber": 5,
     "tilde-expansion": 5,
     "wait-all": 5,
