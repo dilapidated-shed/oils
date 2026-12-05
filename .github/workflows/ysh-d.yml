@@ -366,6 +366,12 @@ jobs:
           --focused interactive-expression-here-doc
           --output-dir ysh/d/.build/qualification/interactive-expression-here-doc
 
+      - name: Qualify interactive here-document rejection inside parameter words
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused interactive-parameter-here-doc
+          --output-dir ysh/d/.build/qualification/interactive-parameter-here-doc
+
       - name: Qualify foreground and background child reaping through YSH
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py

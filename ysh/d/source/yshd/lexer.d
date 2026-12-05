@@ -4,11 +4,28 @@ import std.format : format;
 import std.string : indexOf;
 
 import yshd.value : YshError;
-import yshd.options : ShellOptions;
+import yshd.options : ShellOptions, SpliceSyntax;
 
 class LexError : YshError {
     this(string message) {
         super(message, 2);
+    }
+}
+
+package class ExpressionHereDocumentError : LexError {
+    // Keep the original source slice when command and word parsers take
+    // their own sub-slices. The interactive reader needs its exact newline.
+    private string newline_;
+
+    this(string newline) {
+        super(expressionHereDocument);
+        newline_ = newline;
+    }
+
+    size_t recoveryOffset(string source) const {
+        if (newline_.ptr < source.ptr || newline_.ptr + newline_.length > source.ptr + source.length)
+            return size_t.max;
+        return cast(size_t)(newline_.ptr - source.ptr) + newline_.length;
     }
 }
 
@@ -251,6 +268,13 @@ class Lexer {
             boundaries_[$ - 1].expressionPreview = true;
     }
 
+    package void previewParameterCapture(size_t start, bool quoted, const SpliceSyntax* spliceSyntax = null) {
+        if (documentPreview_ is null || (hereDocumentPolicy_ != HereDocumentPolicy.disallow && !previewsExpressionCapture))
+            return;
+        import yshd.program : previewIncompleteParameter;
+        previewIncompleteParameter(input_[start .. $], quoted, options_, spliceSyntax, documentPreview_);
+    }
+
     @property bool inExtendedGlobArm() const {
         return boundaries_.length != 0 && boundaries_[$ - 1].extendedGlob;
     }
@@ -446,8 +470,9 @@ class Lexer {
                         continue;
                     }
                     newlineErrorOffset_ = token.offset + 1;
-                    throw new LexError(hereDocumentPolicy_ == HereDocumentPolicy.disallow
-                        ? expressionHereDocument : missingHereDocument);
+                    if (hereDocumentPolicy_ == HereDocumentPolicy.disallow)
+                        throw new ExpressionHereDocumentError(input_[token.offset .. newlineErrorOffset_]);
+                    throw new LexError(missingHereDocument);
                 }
                 position_ = pendingDocuments_[$ - 1].endOffset;
                 pendingDocuments_.length = 0;
@@ -1627,7 +1652,12 @@ class Lexer {
                     }
                 }
                 auto close = open == '[' ? ']' : open == '(' ? ')' : '}';
-                skipDollarDelimited(open, close, position_);
+                auto substitutionStart = position_;
+                try skipDollarDelimited(open, close, substitutionStart);
+                catch (LexError error) {
+                    if (open == '{') previewParameterCapture(substitutionStart + 2, true);
+                    throw error;
+                }
                 continue;
             }
             if (input_[position_] == '"' && (!triple ||
