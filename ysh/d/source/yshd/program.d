@@ -240,7 +240,7 @@ private struct CaseArm {
 }
 
 private Token nextCommandToken(Lexer lexer, SpliceSyntax spliceSyntax, string source) {
-    auto token = lexer.next();
+    auto token = lexer.next(&spliceSyntax);
     if (token.kind == TokenKind.dollar && source[token.offset .. $].startsWith("${")) {
         // A parameter argument has its own lexical mode. Its literal pipes,
         // redirects and parentheses are not enclosing command operators.
@@ -264,7 +264,21 @@ private bool opensExpressionCommandFragment(Token token, string source) {
         token.offset + 1 < source.length && source[token.offset + 1] == '(';
 }
 
-private bool expressionExpectsAtomAfter(TokenKind kind) {
+package enum CommandFragmentKind { none, shell, expression, arithmetic }
+
+package CommandFragmentKind commandFragmentKind(Lexer lexer, Token token, string source,
+        SpliceSyntax spliceSyntax, bool atomExpected) {
+    if (!opensExpressionCommandFragment(token, source)) return CommandFragmentKind.none;
+    if (token.kind == TokenKind.dollar && token.offset + 2 < source.length && source[token.offset + 2] == '(')
+        return CommandFragmentKind.arithmetic;
+    if ((lexer.expressionMode || lexer.previewsExpressionCapture) && atomExpected)
+        return CommandFragmentKind.expression;
+    if (token.kind == TokenKind.dollar || (token.kind == TokenKind.at && spliceSyntax.enabled))
+        return CommandFragmentKind.shell;
+    return CommandFragmentKind.none;
+}
+
+package bool expressionExpectsAtomAfter(TokenKind kind) {
     switch (kind) {
     case TokenKind.name: case TokenKind.integer: case TokenKind.floating:
     case TokenKind.stringValue: case TokenKind.doubleQuoted: case TokenKind.charValue:
@@ -365,10 +379,7 @@ private class CommandScanner {
         do { token = nextCommandToken(lexer, spliceSyntax, source); }
         while (continuation && token.kind == TokenKind.newline);
         readToken = true;
-        auto expressionFragment = (lexer.expressionMode || lexer.previewsExpressionCapture) &&
-            atomExpected && opensExpressionCommandFragment(token, source);
-        auto shellFragment = (token.kind == TokenKind.dollar || (token.kind == TokenKind.at && spliceSyntax.enabled)) &&
-            opensExpressionCommandFragment(token, source);
+        auto fragment = commandFragmentKind(lexer, token, source, spliceSyntax, atomExpected);
         atomExpected = expressionExpectsAtomAfter(token.kind);
         auto suppressTime = suppressInitialTimeKeyword;
         suppressInitialTimeKeyword = false;
@@ -381,8 +392,7 @@ private class CommandScanner {
             commandStart = false;
             return Token(TokenKind.name, token.text, token.offset);
         }
-        if (token.kind == TokenKind.dollar && token.offset + 2 < source.length &&
-                source[token.offset + 1 .. token.offset + 3] == "((") {
+        if (fragment == CommandFragmentKind.arithmetic) {
             if (options !is null && options.get("no_parse_sh_arith"))
                 throw new ParseError("Shell arithmetic substitutions are disabled (no_parse_sh_arith)");
             auto end = shellArithmeticEnd(source, token.offset + 1);
@@ -394,8 +404,8 @@ private class CommandScanner {
         }
         // The nested command needs a shell lexer, even when this scanner is
         // currently looking through a variable declaration or other expression.
-        if (expressionFragment || shellFragment) {
-            auto policy = expressionFragment ? HereDocumentPolicy.disallow : hereDocumentPolicy;
+        if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
+            auto policy = fragment == CommandFragmentKind.expression ? HereDocumentPolicy.disallow : hereDocumentPolicy;
             auto end = commandFragmentClose(source, token.offset + 2, options,
                 &spliceSyntax, syntaxCursor, documentPreview, sourceOffset, policy) + 1;
             lexer.skipScalarExpansion(end);
@@ -418,7 +428,7 @@ private class CommandScanner {
         if (timingEnd) {
             // A marker keeps timed pipeline ownership visible to splitters
             // without recursively validating the same timed subtree.
-            while (lexer.peek().offset < timingEnd) lexer.next();
+            while (lexer.peek(&spliceSyntax).offset < timingEnd) lexer.next(&spliceSyntax);
             token.timingPrefix = true;
             commandStart = true;
             return token;
@@ -442,7 +452,7 @@ private class CommandScanner {
                 auto wordParser = startLookahead(true);
                 wordParser.readScalarWord(null, false, false, true);
                 auto wordEnd = token.offset + wordParser.current_.offset;
-                while (lexer.peek().offset < wordEnd) lexer.next();
+                while (lexer.peek(&spliceSyntax).offset < wordEnd) lexer.next(&spliceSyntax);
                 commandStart = false;
                 return Token(TokenKind.name, source[token.offset .. wordEnd], token.offset);
             }
@@ -465,8 +475,8 @@ private class CommandScanner {
             commandStart = false;
             return Token(TokenKind.name, source[token.offset .. end], token.offset);
         }
-        if (commandStart && token.kind == TokenKind.leftBracket && lexer.peek().kind == TokenKind.leftBracket &&
-                lexer.peek().offset == token.offset + 1) {
+        if (commandStart && token.kind == TokenKind.leftBracket && lexer.peek(&spliceSyntax).kind == TokenKind.leftBracket &&
+                lexer.peek(&spliceSyntax).offset == token.offset + 1) {
             auto parser = startLookahead();
             parser.parseDoubleBracket(null);
             auto end = token.offset + parser.current_.offset;
@@ -2143,7 +2153,7 @@ class ProgramParser {
     private bool tryBareDeclaration(Memory mem) {
         if (parserOptions_ !is null && !parserOptions_.get("parse_equals")) return false;
         if (current_.kind != TokenKind.name) return false;
-        auto next = lexer_.peek();
+        auto next = lexer_.peek(&spliceSyntax_);
         if (next.kind != TokenKind.equal || next.offset <= current_.offset + current_.text.length) return false;
         if (!attributeScope_) throw new ParseError("Unexpected = (Hint: use var/setvar, or quote it)");
         auto name = current_.text;
@@ -4291,7 +4301,7 @@ class ProgramParser {
             if (depth == 0) {
                 if (commandStart && current_.kind == TokenKind.esacKeyword) break;
                 if (current_.kind == TokenKind.semicolon) {
-                    auto next = lexer_.peek();
+                    auto next = lexer_.peek(&spliceSyntax_);
                     if (next.offset == current_.offset + 1 &&
                             (next.kind == TokenKind.semicolon || next.kind == TokenKind.amp)) break;
                 }
@@ -4486,7 +4496,7 @@ class ProgramParser {
 
     private bool atConditionalEnd() {
         if (current_.kind != TokenKind.rightBracket) return false;
-        auto next = lexer_.peek();
+        auto next = lexer_.peek(&spliceSyntax_);
         return next.kind == TokenKind.rightBracket && next.offset == current_.offset + 1;
     }
 
@@ -7338,7 +7348,7 @@ class ProgramParser {
     private bool consumeDelimitedAtom(ref bool atomExpected) {
         if (consumeExpressionCommandFragment(atomExpected)) return true;
         if (atomExpected && (current_.kind == TokenKind.slash ||
-                (current_.kind == TokenKind.colon && lexer_.peek().kind == TokenKind.pipe))) {
+                (current_.kind == TokenKind.colon && lexer_.peek(&spliceSyntax_).kind == TokenKind.pipe))) {
             auto end = current_.offset + expressionAtomEnd(source_[current_.offset .. $], parserOptions_, &spliceSyntax_);
             while (current_.kind != TokenKind.eof && current_.offset < end) advance();
             atomExpected = false;
@@ -7395,8 +7405,8 @@ class ProgramParser {
     private bool atProgramEnd() {
         auto remaining = new Lexer(source_, true, current_.offset, true, parserOptions_);
         remaining.multiline = multiline_;
-        auto token = remaining.next();
-        while (token.kind == TokenKind.newline || token.kind == TokenKind.semicolon) token = remaining.next();
+        auto token = remaining.next(&spliceSyntax_);
+        while (token.kind == TokenKind.newline || token.kind == TokenKind.semicolon) token = remaining.next(&spliceSyntax_);
         return token.kind == TokenKind.eof;
     }
 

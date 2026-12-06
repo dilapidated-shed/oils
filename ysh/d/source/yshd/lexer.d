@@ -314,7 +314,7 @@ class Lexer {
             previous == '(' || previous == '<' || previous == '>' || previous == '$';
     }
 
-    Token peek() {
+    Token peek(const SpliceSyntax* spliceSyntax = null) {
         auto saved = position_;
         auto savedStart = commandStart_;
         auto savedExpression = expressionCommand_;
@@ -343,13 +343,13 @@ class Lexer {
             hereDocuments = savedDocuments;
             newlineState_ = savedNewlineState;
         }
-        return next();
+        return next(spliceSyntax);
     }
 
-    Token next() {
+    Token next(const SpliceSyntax* spliceSyntax = null) {
         newlineErrorOffset_ = 0;
         while (true) {
-            auto token = nextRaw();
+            auto token = nextRaw(spliceSyntax);
             if (token.kind == TokenKind.newline) {
                 ++newlineState_;
                 if (multilineActive()) {
@@ -394,7 +394,7 @@ class Lexer {
         return opener;
     }
 
-    private Token nextRaw() {
+    private Token nextRaw(const SpliceSyntax* spliceSyntax) {
         bool insideExtendedGlob = inExtendedGlobArm;
         auto token = nextToken();
         if (token.kind == TokenKind.extendedGlobOpen) return enterExtendedGlob(token);
@@ -455,7 +455,7 @@ class Lexer {
         }
         if (declarationBody) declarationHeader_ = false;
         if (recognizeHereDocuments_ && token.kind == TokenKind.shiftLeft && !expressionCommand_ && expressionDepth_ == 0)
-            registerHereDocument(token.offset);
+            registerHereDocument(token.offset, spliceSyntax);
         if (token.kind == TokenKind.leftParen || (token.kind == TokenKind.leftBracket && !token.wordBracket) ||
                 (expressionCommand_ && token.kind == TokenKind.leftBrace)) ++expressionDepth_;
         else if (token.kind == TokenKind.rightParen || (token.kind == TokenKind.rightBracket && !token.wordBracket) ||
@@ -487,7 +487,7 @@ class Lexer {
         return token;
     }
 
-    private size_t hereDocumentBodyStart(size_t wordEnd) {
+    private size_t hereDocumentBodyStart(size_t wordEnd, const SpliceSyntax* spliceSyntax) {
         if (wordEnd == input_.length) return wordEnd;
         if (input_[wordEnd] == '\n') return wordEnd + 1;
         if (hereDocumentPolicy_ != HereDocumentPolicy.disallow) {
@@ -499,11 +499,27 @@ class Lexer {
             header.boundaries_ = boundaries_.dup;
             header.multiline = multiline;
             header.expressionStrings = expressionStrings;
+            const syntax = spliceSyntax !is null ? *spliceSyntax
+                : options_ is null ? SpliceSyntax.init : options_.spliceSyntax();
+            bool atomExpected = true;
+            import yshd.program : commandFragmentClose, commandFragmentKind, CommandFragmentKind,
+                expressionExpectsAtomAfter;
             try {
                 while (true) {
-                    auto token = header.nextRaw();
+                    auto token = header.nextRaw(&syntax);
                     if (token.kind == TokenKind.newline) return token.offset + 1;
                     if (token.kind == TokenKind.eof) return input_.length;
+                    // The child reader owns its newlines and any documents
+                    // introduced inside the substitution.
+                    auto fragment = commandFragmentKind(header, token, input_, syntax, atomExpected);
+                    if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
+                        auto policy = fragment == CommandFragmentKind.expression
+                            ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
+                        auto close = commandFragmentClose(input_, token.offset + 2, options_, &syntax,
+                            null, null, 0, policy);
+                        header.skipScalarExpansion(close + 1);
+                        atomExpected = false;
+                    } else atomExpected = expressionExpectsAtomAfter(token.kind);
                 }
             } catch (YshError) {
                 // The main scan still needs to see an incomplete or invalid
@@ -517,7 +533,7 @@ class Lexer {
 
     /// Delimiters undergo quote removal, never variable or command expansion.
     /// Bodies remain source data and are skipped by command tokenization.
-    private void registerHereDocument(size_t offset) {
+    private void registerHereDocument(size_t offset, const SpliceSyntax* spliceSyntax) {
         HereDocument document;
         document.operatorOffset = offset;
         auto cursor = position_;
@@ -544,7 +560,7 @@ class Lexer {
         }
         if (!sawWord || quote) throw new LexError("invalid here document delimiter");
         document.wordEnd = cursor;
-        cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : hereDocumentBodyStart(cursor);
+        cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : hereDocumentBodyStart(cursor, spliceSyntax);
         if (priorDocumentEnd_ > cursor) cursor = priorDocumentEnd_;
         document.bodyStart = cursor;
         while (hereDocumentPolicy_ != HereDocumentPolicy.disallow && cursor < input_.length) {
