@@ -103,3 +103,108 @@ printf '%b' 'cat <<END\nbody\nEND \t' | $[ENV.SH]
 
 ## stdout: body
 ## stderr-json: ""
+
+#### an escaped newline continues the header but a comment backslash does not
+
+printf '%b' \
+  'cat <<END \\\n# still header\ncontinued body\nEND\n' \
+  'cat <<END # literal backslash \\\ncomment body\nEND\n' \
+  'write -- resumed\n' | $[ENV.SH]
+
+## STDOUT:
+continued body
+comment body
+resumed
+## END
+## stderr-json: ""
+
+#### queued documents start after the continued header and stay in order
+
+$[ENV.SH] <<'SOURCE'
+{ cat <&3; cat <&4; } 3<<'ONE' \
+4<<'TWO'
+first
+ONE
+second
+TWO
+cat <<'ONE'; \
+cat <<'TWO'
+third
+ONE
+fourth
+TWO
+write -- resumed
+SOURCE
+
+## STDOUT:
+first
+second
+third
+fourth
+resumed
+## END
+## stderr-json: ""
+
+#### newlines in quoted command arguments cannot start or end a here-document
+
+$[ENV.SH] <<'SOURCE'
+<<'END' write -- 'header one
+END
+header two'
+body
+END
+write -- "pre$(<<'END' write -- "quoted one
+END
+quoted two"
+body
+END
+)post"
+write -- resumed
+SOURCE
+
+## STDOUT:
+header one
+END
+header two
+prequoted one
+END
+quoted twopost
+resumed
+## END
+## stderr-json: ""
+
+#### a quoted inner capture reads its body before the outer header ends
+
+$[ENV.SH] <<'SOURCE'
+cat <<'OUTER'; write -- "$(cat <<'INNER'
+inner ) "
+INNER
+)"
+outer
+OUTER
+write -- resumed
+SOURCE
+
+## STDOUT:
+outer
+inner ) "
+resumed
+## END
+## stderr-json: ""
+
+#### interactive input waits for the complete header before reading the body
+
+printf '%b' \
+  'cat <<END \\\n# still header\ncontinued body\nEND\n' \
+  '<<END write -- "header one\nEND\nheader two"\nbody\nEND\n' \
+  'write -- resumed\nexit\n' |
+  $[ENV.SH] --norc -i 2>diagnostic
+
+## STDOUT:
+continued body
+header one
+END
+header two
+resumed
+## END
+## stderr-json: ""

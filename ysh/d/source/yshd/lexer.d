@@ -487,6 +487,34 @@ class Lexer {
         return token;
     }
 
+    private size_t hereDocumentBodyStart(size_t wordEnd) {
+        if (wordEnd == input_.length) return wordEnd;
+        if (input_[wordEnd] == '\n') return wordEnd + 1;
+        if (hereDocumentPolicy_ != HereDocumentPolicy.disallow) {
+            // Find a command newline without draining the redirect queue.
+            // The actual scanner reports syntax errors at their original token.
+            auto header = new Lexer(input_, true, wordEnd, false, options_, [], 0,
+                extendedGlobEnabled, parameterWordMode_, null, hereDocumentPolicy_);
+            header.commandStart_ = false;
+            header.boundaries_ = boundaries_.dup;
+            header.multiline = multiline;
+            header.expressionStrings = expressionStrings;
+            try {
+                while (true) {
+                    auto token = header.nextRaw();
+                    if (token.kind == TokenKind.newline) return token.offset + 1;
+                    if (token.kind == TokenKind.eof) return input_.length;
+                }
+            } catch (YshError) {
+                // The main scan still needs to see an incomplete or invalid
+                // header, including when interactive input can continue.
+            }
+        }
+        auto end = wordEnd;
+        while (end < input_.length && input_[end] != '\n') ++end;
+        return end + (end < input_.length);
+    }
+
     /// Delimiters undergo quote removal, never variable or command expansion.
     /// Bodies remain source data and are skipped by command tokenization.
     private void registerHereDocument(size_t offset) {
@@ -516,9 +544,7 @@ class Lexer {
         }
         if (!sawWord || quote) throw new LexError("invalid here document delimiter");
         document.wordEnd = cursor;
-        auto headerEnd = cursor;
-        while (headerEnd < input_.length && input_[headerEnd] != '\n') ++headerEnd;
-        cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : headerEnd + (headerEnd < input_.length);
+        cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : hereDocumentBodyStart(cursor);
         if (priorDocumentEnd_ > cursor) cursor = priorDocumentEnd_;
         document.bodyStart = cursor;
         while (hereDocumentPolicy_ != HereDocumentPolicy.disallow && cursor < input_.length) {
