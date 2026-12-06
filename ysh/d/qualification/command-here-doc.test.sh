@@ -82,3 +82,24 @@ write -- "$output"
 
 ## stdout-json: ""
 ## status: 2
+
+#### a quoted capture accepts trailing spaces, tabs, and carriage returns on its delimiter
+
+printf '%b' 'write -- "pre$(cat <<END\nbody ) " tail\nEND \t\r\n)post"\nwrite -- resumed\n' | $[ENV.SH]
+
+## stdout-json: "prebody ) \" tailpost\nresumed\n"
+## stderr-json: ""
+
+#### tab stripping and delimiter matching preserve non-terminator body bytes
+
+printf '%b' 'cat <<-END\n\tbody \r\n\t END\t \n\tEND extra\t \n\tEND \t\nwrite -- resumed\n' | $[ENV.SH]
+
+## stdout-json: "body \r\n END\t \nEND extra\t \nresumed\n"
+## stderr-json: ""
+
+#### a delimiter at EOF accepts trailing whitespace without a final newline
+
+printf '%b' 'cat <<END\nbody\nEND \t' | $[ENV.SH]
+
+## stdout: body
+## stderr-json: ""

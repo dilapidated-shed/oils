@@ -492,7 +492,7 @@ FOCUSED_SUITES = {
 }
 YSH_REGRESSIONS = {
     "capture-unread-here-doc": 7,
-    "command-here-doc": 6,
+    "command-here-doc": 9,
     "command-substitution-lexer": 5,
     "compound-command-capture": 4,
     "environment-object": 4,

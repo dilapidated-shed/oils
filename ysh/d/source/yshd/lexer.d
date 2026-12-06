@@ -527,6 +527,9 @@ class Lexer {
             auto end = cursor;
             if (document.stripTabs) while (begin < end && input_[begin] == '\t') ++begin;
             if (cursor < input_.length) ++cursor;
+            // Match native Grease's delimiter comparison after rstrip.
+            // Non-terminator lines retain their trailing bytes in the body.
+            while (begin < end && " \t\r".indexOf(input_[end - 1]) >= 0) --end;
             if (input_[begin .. end] == delimiter) {
                 document.endOffset = cursor;
                 pendingDocuments_ ~= document;
