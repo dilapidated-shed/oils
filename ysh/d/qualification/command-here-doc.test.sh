@@ -208,3 +208,117 @@ header two
 resumed
 ## END
 ## stderr-json: ""
+
+#### an unquoted substitution can reuse the outer document's delimiter
+
+$[ENV.SH] <<'SOURCE'
+cat <<'END'; write -- $(write -- once >&2; cat <<'END'
+inner ) "
+END
+)
+outer
+END
+write -- resumed
+SOURCE
+
+## STDOUT:
+outer
+inner ) "
+resumed
+## END
+## stderr: once
+
+#### a substitution in the redirected command keeps both readers separate
+
+$[ENV.SH] <<'SOURCE'
+proc show (value) {
+  cat
+  write -- "$value"
+}
+show <<'OUTER' $(cat <<'INNER'
+inner
+INNER
+)
+outer
+OUTER
+write -- resumed
+SOURCE
+
+## STDOUT:
+outer
+inner
+resumed
+## END
+## stderr-json: ""
+
+#### a split substitution leaves the queued outer documents in order
+
+$[ENV.SH] <<'SOURCE'
+{ cat <&3; cat <&4; } 3<<'ONE' 4<<'TWO'; write -- @(cat <<'INNER'
+one
+two words
+INNER
+)
+first
+ONE
+second
+TWO
+write -- resumed
+SOURCE
+
+## STDOUT:
+first
+second
+one
+two words
+resumed
+## END
+## stderr-json: ""
+
+#### interactive input keeps inner delimiter lookalikes in the inner body
+
+$[ENV.SH] --norc -i 2>diagnostic <<'SOURCE'
+cat <<'OUTER'; write -- $(cat <<'INNER'
+OUTER
+)
+INNER
+)
+outer
+OUTER
+write -- resumed
+exit
+SOURCE
+
+## STDOUT:
+outer
+OUTER
+)
+resumed
+## END
+## stderr-json: ""
+
+#### arithmetic, extglobs, and an unread inner document keep their own syntax
+
+$[ENV.SH] +O no_parse_sh_arith +O parse_at +O no_parse_bare_word <<'SOURCE'
+cat <<OUTER; write -- $((1 << 2))
+arithmetic
+OUTER
+cat <<OUTER; case two in @(one|two)) write -- pattern ;; esac
+extglob
+OUTER
+cat <<OUTER; write -- pre$(cat <<IGNORED )post
+unread
+OUTER
+write -- resumed
+SOURCE
+
+## STDOUT:
+arithmetic
+4
+extglob
+pattern
+unread
+prepost
+resumed
+## END
+## stderr-json: ""
