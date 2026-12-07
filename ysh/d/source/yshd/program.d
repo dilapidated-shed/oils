@@ -323,6 +323,9 @@ private class CommandScanner {
     private HereDocumentPreview documentPreview;
     private HereDocumentPolicy hereDocumentPolicy;
     private bool readHereDocumentsAtNewline;
+    private bool retainStatementTokens;
+    private Token[] statementTokens;
+    private size_t statementPosition;
     this(string source, ReturnMode returnMode, ShellOptions options = null, bool multiline = false,
             bool suppressInitialTimeKeyword = false, size_t priorDocumentEnd = 0,
             const SpliceSyntax* spliceSyntax = null, SyntaxCursor* syntaxCursor = null, size_t sourceOffset = 0,
@@ -349,8 +352,25 @@ private class CommandScanner {
         lexer.multiline = multiline;
         lexer.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
     }
-    HereDocument[size_t] documents() { return lexer.hereDocuments; }
+    void rewindStatement() {
+        retainStatementTokens = true;
+        statementPosition = 0;
+    }
+
+    HereDocument[size_t] documents() {
+        // The statement probes use bodies at the shared terminator, or
+        // during the first read when the background operator ends a command.
+        assert(!retainStatementTokens || statementPosition == statementTokens.length);
+        return lexer.hereDocuments;
+    }
+
     Token next() {
+        if (!retainStatementTokens) return readNext();
+        if (statementPosition == statementTokens.length) statementTokens ~= readNext();
+        return statementTokens[statementPosition++];
+    }
+
+    private Token readNext() {
         Token token;
         bool readToken;
         ProgramParser lookahead;
@@ -697,10 +717,12 @@ class ProgramParser {
         ++parsedCommands_;
         parsedSimple_ = false;
         simpleOffset_ = current_.offset;
-        if (tryMultiline(null) || tryExecuteAsync(null) || tryExecuteAndOr(null) || tryTime(null) || tryExecuteTopLevelPipeline(null)) {
+        CommandScanner statement;
+        if (tryMultiline(null) || tryExecuteAsync(null, statement) || tryExecuteAndOr(null, statement) ||
+                tryTime(null) || tryExecuteTopLevelPipeline(null, statement)) {
             return;
         }
-        if (tryParseShellFunction(null) || tryExecuteTopLevelRedirect(null)) {
+        if (tryParseShellFunction(null) || tryExecuteTopLevelRedirect(null, null, false, &statement)) {
             return;
         }
         if (tryBareDeclaration(null)) return;
@@ -962,9 +984,10 @@ class ProgramParser {
             }
             bool firstCommand = !executedCommand_;
             executedCommand_ = true;
+            CommandScanner statement;
             if (tryMultiline(mem)) { skipEndStatements(true); continue; }
-            if (tryExecuteAsync(mem)) { skipEndStatements(true); continue; }
-            if (tryExecuteAndOr(mem)) {
+            if (tryExecuteAsync(mem, statement)) { skipEndStatements(true); continue; }
+            if (tryExecuteAndOr(mem, statement)) {
                 // Each eligible command owns its errexit decision. A failed
                 // nonfinal operand and a negated final operand stay exempt.
                 skipEndStatements(true);
@@ -975,13 +998,13 @@ class ProgramParser {
                 skipEndStatements(true);
                 continue;
             }
-            if (tryExecuteTopLevelPipeline(mem)) {
+            if (tryExecuteTopLevelPipeline(mem, statement)) {
                 checkErrexit(mem);
                 skipEndStatements(true);
                 continue;
             }
             if (tryParseShellFunction(mem)) { skipEndStatements(true); continue; }
-            if (tryExecuteTopLevelRedirect(mem, null, commandSubstitution && firstCommand)) {
+            if (tryExecuteTopLevelRedirect(mem, null, commandSubstitution && firstCommand, &statement)) {
                 if (!redirectStatusChecked_) checkErrexit(mem);
                 skipEndStatements(true);
                 continue;
@@ -1455,11 +1478,11 @@ class ProgramParser {
         return true;
     }
 
-    private bool tryExecuteAndOr(Memory mem) {
+    private bool tryExecuteAndOr(Memory mem, ref CommandScanner statement) {
         if (!pipelineStatementStart(current_.kind) && current_.kind != TokenKind.bang &&
                 current_.kind != TokenKind.ifKeyword) return false;
         auto start = current_.offset;
-        auto scanner = commandScannerAt(start);
+        auto scanner = statementScannerAt(start, &statement);
         Token[] operators;
         int depth;
         size_t end;
@@ -1507,10 +1530,10 @@ class ProgramParser {
         return true;
     }
 
-    private bool tryExecuteAsync(Memory mem) {
+    private bool tryExecuteAsync(Memory mem, ref CommandScanner statement) {
         if (!pipelineStatementStart(current_.kind) && current_.kind != TokenKind.bang) return false;
         auto start = current_.offset;
-        auto scanner = commandScannerAt(start);
+        auto scanner = statementScannerAt(start, &statement);
         int depth;
         size_t[] separators;
         bool timedStage;
@@ -1600,6 +1623,17 @@ class ProgramParser {
             trackSyntaxCursor_ ? &scannedSyntax_ : null, start, documentPreview_, hereDocumentPolicy_);
     }
 
+    // The operator and redirect probes read the same statement before
+    // executing anything. Share their tokens and the associated bodies.
+    private CommandScanner statementScannerAt(size_t start, CommandScanner* statement) {
+        if (statement is null || trackSyntaxCursor_ || documentPreview_ !is null)
+            return commandScannerAt(start);
+        if (*statement is null) *statement = commandScannerAt(start);
+        assert((*statement).source.ptr == source_.ptr + start);
+        (*statement).rewindStatement();
+        return *statement;
+    }
+
     private bool tryTime(Memory mem) {
         auto keywordEnd = suppressInitialTimeKeyword_ ? 0 : timeKeywordEnd(source_, current_);
         if (!keywordEnd) return false;
@@ -1655,13 +1689,13 @@ class ProgramParser {
         return fragment;
     }
 
-    private bool tryExecuteTopLevelPipeline(Memory mem) {
+    private bool tryExecuteTopLevelPipeline(Memory mem, ref CommandScanner statement) {
         if (!pipelineStatementStart(current_.kind)) {
             return false;
         }
 
         auto statementStart = current_.offset;
-        auto scanner = commandScannerAt(statementStart);
+        auto scanner = statementScannerAt(statementStart, &statement);
         int depth;
         size_t[] separators;
         bool timedStage;
@@ -1821,14 +1855,14 @@ class ProgramParser {
     }
 
     private bool tryExecuteTopLevelRedirect(Memory mem, string* redirectedCommand = null,
-            bool commandSubstitution = false) {
+            bool commandSubstitution = false, CommandScanner* statement = null) {
         redirectStatusChecked_ = false;
         if (!redirectableStatementStart(current_.kind)) {
             return false;
         }
 
         auto statementStart = current_.offset;
-        auto scanner = commandScannerAt(statementStart);
+        auto scanner = statementScannerAt(statementStart, statement);
         int depth;
         size_t statementEnd = source_.length - statementStart;
         TokenKind terminator;
