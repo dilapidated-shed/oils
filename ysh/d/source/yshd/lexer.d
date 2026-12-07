@@ -1,5 +1,7 @@
 module yshd.lexer;
 
+import yshd.program : CaptureBoundaries;
+
 import std.format : format;
 import std.string : indexOf;
 
@@ -237,6 +239,8 @@ class Lexer {
     // A reader looking only for a command's closing token can consume its
     // here-documents at the newline, after reading any nested commands.
     package bool readHereDocumentsAtNewline;
+    package CaptureBoundaries captureBoundaries;
+    package size_t captureReadEnd;
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
             ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
@@ -324,6 +328,7 @@ class Lexer {
     }
 
     Token peek(const SpliceSyntax* spliceSyntax = null) {
+        if (captureBoundaries !is null) captureReadEnd = input_.length;
         auto saved = position_;
         auto savedStart = commandStart_;
         auto savedExpression = expressionCommand_;
@@ -408,6 +413,9 @@ class Lexer {
     private Token nextRaw(const SpliceSyntax* spliceSyntax) {
         bool insideExtendedGlob = inExtendedGlobArm;
         auto token = nextToken();
+        if (captureBoundaries !is null &&
+                (token.kind == TokenKind.leftBrace || token.kind == TokenKind.rightBrace))
+            captureReadEnd = input_.length;
         if (token.kind == TokenKind.extendedGlobOpen) return enterExtendedGlob(token);
         auto boundary = boundaries_.length ? boundaries_[$ - 1]
             : Boundary(TokenKind.eof, false, !emitNewlines_ || expressionCommand_, false, multiline);
@@ -515,6 +523,7 @@ class Lexer {
             header.boundaries_ = boundaries_.dup;
             header.multiline = multiline;
             header.expressionStrings = expressionStrings;
+            header.captureBoundaries = captureBoundaries;
             const syntax = spliceSyntax !is null ? *spliceSyntax
                 : options_ is null ? SpliceSyntax.init : options_.spliceSyntax();
             bool atomExpected = true;
@@ -532,7 +541,7 @@ class Lexer {
                         auto policy = fragment == CommandFragmentKind.expression
                             ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
                         auto close = commandFragmentClose(input_, token.offset + 2, options_, &syntax,
-                            null, null, 0, policy);
+                            null, null, 0, policy, captureBoundaries);
                         header.skipScalarExpansion(close + 1);
                         atomExpected = false;
                     } else atomExpected = expressionExpectsAtomAfter(token.kind);
@@ -576,6 +585,14 @@ class Lexer {
         }
         if (!sawWord || quote) throw new LexError("invalid here document delimiter");
         document.wordEnd = cursor;
+        if (captureBoundaries !is null) {
+            // The raw delimiter word can extend beyond an apparent ')'.
+            if (!readHereDocumentsAtNewline) captureReadEnd = input_.length;
+            else {
+                auto inspected = cursor + (cursor < input_.length);
+                if (inspected > captureReadEnd) captureReadEnd = inspected;
+            }
+        }
         if (readHereDocumentsAtNewline) {
             documentHeaders_ ~= HereDocumentHeader(document, delimiter);
             return;
@@ -1712,14 +1729,17 @@ class Lexer {
                     import yshd.program : scanQuotedCommand;
                     auto policy = expressionMode || previewsExpressionCapture
                         ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
+                    size_t required;
                     auto end = scanQuotedCommand(input_, position_ + 2, options_, policy,
-                        documentPreview_, newlineErrorOffset_);
+                        documentPreview_, newlineErrorOffset_, captureBoundaries, &required);
+                    if (required > captureReadEnd) captureReadEnd = required;
                     if (end != size_t.max) {
                         if (triple) commands ~= QuotedCommandSpan(position_ - contentStart, end + 1 - contentStart);
                         position_ = end + 1;
                         continue;
                     }
                 }
+                if (captureBoundaries !is null) captureReadEnd = input_.length;
                 auto close = open == '[' ? ']' : open == '(' ? ')' : '}';
                 auto substitutionStart = position_;
                 try skipDollarDelimited(open, close, substitutionStart);

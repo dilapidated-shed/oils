@@ -306,6 +306,31 @@ private struct SyntaxCursor {
     }
 }
 
+private struct CaptureKey {
+    size_t start;
+    SpliceSyntax syntax;
+    HereDocumentPolicy policy;
+}
+
+private struct CaptureBoundary {
+    size_t close;
+    size_t requiredEnd;
+    size_t scannedEnd;
+}
+
+// One syntax pass owns these reads. Offsets belong to the original source,
+// including when the validator enters a shorter slice of a capture.
+package final class CaptureBoundaries {
+    private string source;
+    private ShellOptions options;
+    private CaptureBoundary[CaptureKey] reads;
+
+    this(string source, ShellOptions options) {
+        this.source = source;
+        this.options = options;
+    }
+}
+
 private class CommandScanner {
     private string source;
     private Lexer lexer;
@@ -323,6 +348,8 @@ private class CommandScanner {
     private HereDocumentPreview documentPreview;
     private HereDocumentPolicy hereDocumentPolicy;
     private bool readHereDocumentsAtNewline;
+    private CaptureBoundaries captures;
+    private size_t captureReadEnd;
     private bool retainStatementTokens;
     private Token[] statementTokens;
     private size_t statementPosition;
@@ -331,7 +358,7 @@ private class CommandScanner {
             const SpliceSyntax* spliceSyntax = null, SyntaxCursor* syntaxCursor = null, size_t sourceOffset = 0,
             HereDocumentPreview documentPreview = null,
             HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow,
-            bool readHereDocumentsAtNewline = false) {
+            bool readHereDocumentsAtNewline = false, CaptureBoundaries captures = null) {
         this.source = source;
         this.returnMode = returnMode;
         this.options = options;
@@ -342,6 +369,7 @@ private class CommandScanner {
         this.documentPreview = documentPreview;
         this.hereDocumentPolicy = hereDocumentPolicy;
         this.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
+        this.captures = captures;
         this.spliceSyntax = spliceSyntax !is null ? *spliceSyntax : options is null ? SpliceSyntax.init : options.spliceSyntax();
         resetLexer(0, [], priorDocumentEnd);
     }
@@ -351,6 +379,7 @@ private class CommandScanner {
             true, ParameterWordMode.none, documentPreview, hereDocumentPolicy);
         lexer.multiline = multiline;
         lexer.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
+        lexer.captureBoundaries = captures;
     }
     void rewindStatement() {
         retainStatementTokens = true;
@@ -404,6 +433,17 @@ private class CommandScanner {
         while (continuation && token.kind == TokenKind.newline);
         readToken = true;
         auto fragment = commandFragmentKind(lexer, token, source, spliceSyntax, atomExpected);
+        if (captures !is null && fragment != CommandFragmentKind.shell) {
+            // These tokens use the forward lexer. Other paths can hand an
+            // unbounded suffix to a second parser or reinterpret a token.
+            switch (token.kind) {
+            case TokenKind.name: case TokenKind.stringValue: case TokenKind.doubleQuoted:
+            case TokenKind.minus: case TokenKind.shiftLeft: case TokenKind.semicolon:
+            case TokenKind.newline: case TokenKind.rightParen:
+                break;
+            default: captureReadEnd = source.length; break;
+            }
+        }
         atomExpected = expressionExpectsAtomAfter(token.kind);
         auto suppressTime = suppressInitialTimeKeyword;
         suppressInitialTimeKeyword = false;
@@ -430,8 +470,10 @@ private class CommandScanner {
         // currently looking through a variable declaration or other expression.
         if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
             auto policy = fragment == CommandFragmentKind.expression ? HereDocumentPolicy.disallow : hereDocumentPolicy;
+            size_t required;
             auto end = commandFragmentClose(source, token.offset + 2, options,
-                &spliceSyntax, syntaxCursor, documentPreview, sourceOffset, policy) + 1;
+                &spliceSyntax, syntaxCursor, documentPreview, sourceOffset, policy, captures, &required) + 1;
+            if (required > captureReadEnd) captureReadEnd = required;
             lexer.skipScalarExpansion(end);
             commandStart = false;
             atomExpected = false;
@@ -449,6 +491,7 @@ private class CommandScanner {
             return Token(TokenKind.name, source[token.offset .. end], token.offset);
         }
         auto timingEnd = commandStart && !suppressTime ? timeKeywordEnd(source, token) : 0;
+        if (commandStart && token.text == "time") captureReadEnd = source.length;
         if (timingEnd) {
             // A marker keeps timed pipeline ownership visible to splitters
             // without recursively validating the same timed subtree.
@@ -460,12 +503,15 @@ private class CommandScanner {
         if (commandStart && token.kind == TokenKind.name) {
             auto parser = startLookahead();
             ShellFunctionDefinition definition;
-            if (parser.scanShellFunction(definition)) {
+            bool functionLookahead;
+            if (parser.scanShellFunction(definition, &functionLookahead)) {
+                captureReadEnd = source.length;
                 auto end = token.offset + definition.endOffset;
                 resetLexer(end, shiftedDocuments(definition.pendingDocuments, token.offset));
                 commandStart = false;
                 return Token(TokenKind.name, source[token.offset .. end], token.offset);
             }
+            if (functionLookahead) captureReadEnd = source.length;
             // A literal brace attached to a command-name token belongs to
             // that word. Do not probe parameter or expression substitutions
             // as fragments: they keep their own structural boundaries.
@@ -473,6 +519,7 @@ private class CommandScanner {
             bool literalCommandStart = token.offset == 0 ||
                 " \t\r\n;|&".indexOf(source[token.offset - 1]) >= 0;
             if (literalCommandStart && tokenEnd < source.length && (source[tokenEnd] == '{' || source[tokenEnd] == '}')) {
+                captureReadEnd = source.length;
                 auto wordParser = startLookahead(true);
                 wordParser.readScalarWord(null, false, false, true);
                 auto wordEnd = token.offset + wordParser.current_.offset;
@@ -483,6 +530,7 @@ private class CommandScanner {
         }
         if (commandStart && (token.kind == TokenKind.forKeyword || token.kind == TokenKind.whileKeyword ||
                 (token.kind == TokenKind.name && token.text == "until" && completeCommandWord(source, token)))) {
+            captureReadEnd = source.length;
             auto parser = startLookahead();
             if (token.kind == TokenKind.forKeyword) parser.parseForCommand();
             else parser.parseWhileCommand();
@@ -534,30 +582,87 @@ private class CommandScanner {
 package size_t commandFragmentClose(string source, size_t start, ShellOptions options,
         const SpliceSyntax* spliceSyntax, SyntaxCursor* cursor = null,
         HereDocumentPreview documents = null, size_t sourceOffset = 0,
-        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.disallow) {
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.disallow,
+        CaptureBoundaries captures = null, size_t* requiredEnd = null, bool quoteCursor = false) {
     if (hereDocumentPolicy == HereDocumentPolicy.allow) hereDocumentPolicy = HereDocumentPolicy.allowAtCaptureEnd;
+    if ((!quoteCursor && cursor !is null) || documents !is null || (captures !is null && (options !is captures.options ||
+            source.ptr < captures.source.ptr || source.ptr + source.length > captures.source.ptr + captures.source.length)))
+        captures = null;
+    size_t base;
+    CaptureKey key;
+    if (captures !is null) {
+        base = cast(size_t)(source.ptr - captures.source.ptr);
+        const syntax = spliceSyntax !is null ? *spliceSyntax : options is null ? SpliceSyntax.init : options.spliceSyntax();
+        key = CaptureKey(base + start, syntax, hereDocumentPolicy);
+        auto previous = key in captures.reads;
+        const end = base + source.length;
+        if (previous !is null && previous.requiredEnd <= end && end <= previous.scannedEnd) {
+            if (requiredEnd !is null) *requiredEnd = previous.requiredEnd - base;
+            return previous.close - base;
+        }
+    }
     auto scanner = new CommandScanner(source[start .. $], ReturnMode.shell, options,
         false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents, hereDocumentPolicy,
-        hereDocumentPolicy == HereDocumentPolicy.allowAtCaptureEnd);
+        hereDocumentPolicy == HereDocumentPolicy.allowAtCaptureEnd, captures);
     int depth;
     while (true) {
         auto token = scanner.next();
-        if (token.kind == TokenKind.rightParen && !depth) return start + token.offset;
+        if (token.kind == TokenKind.rightParen && !depth) {
+            const close = start + token.offset;
+            size_t required = source.length;
+            if (captures !is null) {
+                // The forward lexer has at most three bytes of fixed token
+                // lookahead. Variable-length lookahead reports its own end.
+                import std.algorithm : max, min;
+                required = max(min(close + 4, source.length),
+                    start + max(scanner.captureReadEnd, scanner.lexer.captureReadEnd));
+                captures.reads[key] = CaptureBoundary(base + close, base + required, base + source.length);
+            }
+            if (requiredEnd !is null) *requiredEnd = required;
+            return close;
+        }
         if (token.kind == TokenKind.eof) throw new ParseError("Unterminated command fragment");
         ProgramParser.adjustDepth(depth, token);
     }
 }
 
 package size_t scanQuotedCommand(string source, size_t start, ShellOptions options,
-        HereDocumentPolicy hereDocumentPolicy, HereDocumentPreview documents, ref size_t newlineErrorOffset) {
+        HereDocumentPolicy hereDocumentPolicy, HereDocumentPreview documents, ref size_t newlineErrorOffset,
+        CaptureBoundaries captures = null, size_t* requiredEnd = null) {
     SyntaxCursor cursor;
-    try return commandFragmentClose(source, start, options, null, &cursor, documents, 0, hereDocumentPolicy);
+    // A successful quoted scan never reads this cursor. On errors the lexer
+    // needs it to report the newline that requested a disallowed document.
+    try return commandFragmentClose(source, start, options, null, &cursor, documents, 0,
+        hereDocumentPolicy, captures, requiredEnd, true);
     catch (YshError error) {
         if (error.msg == missingHereDocument) throw error;
         if (error.msg != expressionHereDocument) return size_t.max;
         if (cursor.afterNewline) newlineErrorOffset = cursor.offset;
         throw error;
     }
+}
+
+unittest {
+    import std.exception : assertThrown;
+    auto source = "cat <<D)'a'";
+    auto captures = new CaptureBoundaries(source, null);
+    size_t close(string view) {
+        return commandFragmentClose(view, 0, null, null, null, null, 0,
+            HereDocumentPolicy.allow, captures);
+    }
+    // The here-document delimiter reader inspects bytes after the closer.
+    assert(close(source) == 7);
+    assertThrown!LexError(close(source[0 .. $ - 1]));
+    assert(close(source[0 .. 8]) == 7);
+    assert(close(source) == 7);
+
+    source = "write -- leaf\n)\nfollowing text";
+    captures = new CaptureBoundaries(source, null);
+    assert(close(source) == 14);
+    const key = CaptureKey(0, SpliceSyntax.init, HereDocumentPolicy.allowAtCaptureEnd);
+    const required = captures.reads[key].requiredEnd;
+    assert(required < source.length && close(source[0 .. required]) == 14);
+    assert(captures.reads[key].scannedEnd == source.length);
 }
 
 // An incomplete parameter word may already contain a complete command
@@ -663,6 +768,7 @@ class ProgramParser {
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
     private HereDocumentPolicy hereDocumentPolicy_;
+    private CaptureBoundaries captureBoundaries_;
     private bool readingToken_;
     private SyntaxCursor scannedSyntax_;
     private size_t nestedSyntaxRestart_ = size_t.max;
@@ -681,13 +787,15 @@ class ProgramParser {
             bool multiline = false, const SpliceSyntax* spliceSyntax = null, bool extendedGlobEnabled = true,
             ParameterWordMode parameterWordMode = ParameterWordMode.none, bool deferFirstToken = false,
             HereDocumentPreview documentPreview = null,
-            HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+            HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow,
+            CaptureBoundaries captureBoundaries = null) {
         source_ = source;
         returnMode_ = returnMode;
         syntaxOnly_ = syntaxOnly;
         trackSyntaxCursor_ = deferFirstToken;
         documentPreview_ = documentPreview;
         hereDocumentPolicy_ = hereDocumentPolicy;
+        captureBoundaries_ = captureBoundaries;
         attributeScope_ = attributeScope;
         multiline_ = multiline;
         parserOptions_ = options;
@@ -697,6 +805,7 @@ class ProgramParser {
         lexer_ = new Lexer(source, true, 0, !wordsOnly, options, [], 0, extendedGlobEnabled, parameterWordMode,
             documentPreview_, hereDocumentPolicy_);
         lexer_.multiline = multiline_;
+        lexer_.captureBoundaries = captureBoundaries_;
         if (!deferFirstToken) advance();
     }
 
@@ -913,7 +1022,7 @@ class ProgramParser {
             return;
         }
         .parseProgram(source, mode, parserOptions_, variableChecker_, attributeScope, multiline_, false, &spliceSyntax_,
-            documentPreview_, hereDocumentPolicy_);
+            documentPreview_, hereDocumentPolicy_, captureBoundaries_);
     }
 
     private SyntaxCursor syntaxFailure() const {
@@ -1620,7 +1729,8 @@ class ProgramParser {
                 priorEnd = document.endOffset;
         return new CommandScanner(source_[start .. $], returnMode_, parserOptions_, multiline_,
             suppressInitialTimeKeyword_, priorEnd > start ? priorEnd - start : 0, &spliceSyntax_,
-            trackSyntaxCursor_ ? &scannedSyntax_ : null, start, documentPreview_, hereDocumentPolicy_);
+            trackSyntaxCursor_ ? &scannedSyntax_ : null, start, documentPreview_, hereDocumentPolicy_,
+            false, captureBoundaries_);
     }
 
     // The operator and redirect probes read the same statement before
@@ -2271,22 +2381,29 @@ class ProgramParser {
         executeMutation(Mutation(targets, assignmentScope, rhs, operation), mem, &spliceSyntax_);
     }
 
-    private bool scanShellFunction(out ShellFunctionDefinition definition) {
+    private bool scanShellFunction(out ShellFunctionDefinition definition, bool* readAhead = null) {
         if (current_.kind != TokenKind.name && current_.kind != TokenKind.trueKeyword &&
                 current_.kind != TokenKind.falseKeyword) return false;
         bool explicitKeyword = current_.text == "function" && completeCommandWord(source_, current_);
-        if (explicitKeyword) advance();
+        if (explicitKeyword) {
+            if (readAhead !is null) *readAhead = true;
+            advance();
+        }
         if (current_.kind != TokenKind.name && current_.kind != TokenKind.trueKeyword &&
                 current_.kind != TokenKind.falseKeyword) {
             if (explicitKeyword) throw new ParseError("Expected a shell function name");
             return false;
         }
         auto start = current_.offset;
-        auto end = start;
-        while (end < source_.length && !isCommandWhitespace(source_[end]) && source_[end] != '(' && source_[end] != '{') ++end;
+        if (start == source_.length || !asciiIdentifierStart(source_[start])) return false;
+        auto end = start + 1;
+        while (end < source_.length) {
+            auto ch = source_[end];
+            if (isCommandWhitespace(ch) || ch == '(' || ch == '{') break;
+            if (!asciiIdentifierContinue(ch) && ch != '-') return false;
+            ++end;
+        }
         auto name = source_[start .. end];
-        if (!name.length || !asciiIdentifierStart(name[0])) return false;
-        foreach (ch; name) if (!asciiIdentifierContinue(ch) && ch != '-') return false;
         if (!explicitKeyword) {
             // Check for the opening parenthesis before lexing an argument
             // or redirect, either of which can contain a nested command.
@@ -2294,6 +2411,7 @@ class ProgramParser {
             while (next < source_.length && " \t\r".indexOf(source_[next]) >= 0) ++next;
             if (next == source_.length || "(\\\n#".indexOf(source_[next]) < 0) return false;
         }
+        if (readAhead !is null) *readAhead = true;
         moveTo(end);
         if (current_.kind == TokenKind.leftParen) {
             advance();
@@ -4475,6 +4593,7 @@ class ProgramParser {
         lexer_ = new Lexer(source_, true, offset, true, parserOptions_, pendingDocuments,
             0, lexer_.extendedGlobEnabled, ParameterWordMode.none, documentPreview_, hereDocumentPolicy_);
         lexer_.multiline = multiline_;
+        lexer_.captureBoundaries = captureBoundaries_;
         advance();
     }
 
@@ -6001,7 +6120,7 @@ class ProgramParser {
                 }
                 auto close = commandFragmentClose(content, position + 2, parserOptions_, &spliceSyntax_,
                     null, hereDocumentPolicy_ == HereDocumentPolicy.disallow ? documentPreview_ : null,
-                    0, hereDocumentPolicy_);
+                    0, hereDocumentPolicy_, captureBoundaries_);
                 auto command = content[position + 2 .. close];
                 auto output = captureCommandOutput(command, mem);
                 while (output.length != 0 && output[$ - 1] == '\n') {
@@ -7070,7 +7189,7 @@ class ProgramParser {
         if (syntaxOnly_ || (hereDocumentPolicy_ == HereDocumentPolicy.disallow && command.indexOf("<<") >= 0)) {
             // Command substitution has its own CommandParser / VarChecker.
             .parseProgram(command, ReturnMode.shell, parserOptions_, null, false, false, false, &spliceSyntax_,
-                null, documentPolicy);
+                null, documentPolicy, captureBoundaries_);
             if (syntaxOnly_) return "";
         }
         if (!mem.options.get("_allow_command_sub"))
@@ -7091,7 +7210,7 @@ class ProgramParser {
         if (current_.kind == TokenKind.leftParen && (substitution || hereDocumentPolicy_ == HereDocumentPolicy.disallow)) {
             const start = current_.offset + 1;
             auto close = commandFragmentClose(source_, start, parserOptions_, &spliceSyntax_,
-                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_, 0, hereDocumentPolicy_);
+                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_, 0, hereDocumentPolicy_, captureBoundaries_);
             lexer_.skipScalarExpansion(close);
             advance();
             require(TokenKind.rightParen, ")");
@@ -7741,10 +7860,14 @@ void parseProgram(string source, ReturnMode returnMode = ReturnMode.shell, Shell
         VariableChecker variableChecker = null, bool attributeScope = false, bool multiline = false,
         bool suppressInitialTimeKeyword = false, const SpliceSyntax* spliceSyntax = null,
         HereDocumentPreview documentPreview = null,
-        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+        HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow,
+        CaptureBoundaries captureBoundaries = null) {
     try {
+        if (captureBoundaries is null && documentPreview is null)
+            captureBoundaries = new CaptureBoundaries(source, options);
         auto parser = new ProgramParser(source, true, returnMode, false, options, variableChecker, attributeScope,
-            multiline, spliceSyntax, true, ParameterWordMode.none, false, documentPreview, hereDocumentPolicy);
+            multiline, spliceSyntax, true, ParameterWordMode.none, false, documentPreview, hereDocumentPolicy,
+            captureBoundaries);
         parser.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword;
         parser.parse();
     } catch (ParseError error) {
