@@ -322,11 +322,13 @@ private class CommandScanner {
     private size_t sourceOffset;
     private HereDocumentPreview documentPreview;
     private HereDocumentPolicy hereDocumentPolicy;
+    private bool readHereDocumentsAtNewline;
     this(string source, ReturnMode returnMode, ShellOptions options = null, bool multiline = false,
             bool suppressInitialTimeKeyword = false, size_t priorDocumentEnd = 0,
             const SpliceSyntax* spliceSyntax = null, SyntaxCursor* syntaxCursor = null, size_t sourceOffset = 0,
             HereDocumentPreview documentPreview = null,
-            HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+            HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow,
+            bool readHereDocumentsAtNewline = false) {
         this.source = source;
         this.returnMode = returnMode;
         this.options = options;
@@ -336,6 +338,7 @@ private class CommandScanner {
         this.sourceOffset = sourceOffset;
         this.documentPreview = documentPreview;
         this.hereDocumentPolicy = hereDocumentPolicy;
+        this.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
         this.spliceSyntax = spliceSyntax !is null ? *spliceSyntax : options is null ? SpliceSyntax.init : options.spliceSyntax();
         resetLexer(0, [], priorDocumentEnd);
     }
@@ -344,6 +347,7 @@ private class CommandScanner {
         lexer = new Lexer(source, true, offset, true, options, documents, priorDocumentEnd,
             true, ParameterWordMode.none, documentPreview, hereDocumentPolicy);
         lexer.multiline = multiline;
+        lexer.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
     }
     HereDocument[size_t] documents() { return lexer.hereDocuments; }
     Token next() {
@@ -513,7 +517,8 @@ package size_t commandFragmentClose(string source, size_t start, ShellOptions op
         HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.disallow) {
     if (hereDocumentPolicy == HereDocumentPolicy.allow) hereDocumentPolicy = HereDocumentPolicy.allowAtCaptureEnd;
     auto scanner = new CommandScanner(source[start .. $], ReturnMode.shell, options,
-        false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents, hereDocumentPolicy);
+        false, false, 0, spliceSyntax, cursor, sourceOffset + start, documents, hereDocumentPolicy,
+        hereDocumentPolicy == HereDocumentPolicy.allowAtCaptureEnd);
     int depth;
     while (true) {
         auto token = scanner.next();
@@ -2248,6 +2253,13 @@ class ProgramParser {
         auto name = source_[start .. end];
         if (!name.length || !asciiIdentifierStart(name[0])) return false;
         foreach (ch; name) if (!asciiIdentifierContinue(ch) && ch != '-') return false;
+        if (!explicitKeyword) {
+            // Check for the opening parenthesis before lexing an argument
+            // or redirect, either of which can contain a nested command.
+            auto next = end;
+            while (next < source_.length && " \t\r".indexOf(source_[next]) >= 0) ++next;
+            if (next == source_.length || "(\\\n#".indexOf(source_[next]) < 0) return false;
+        }
         moveTo(end);
         if (current_.kind == TokenKind.leftParen) {
             advance();

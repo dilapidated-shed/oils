@@ -143,6 +143,11 @@ struct HereDocument {
     bool unread;
 }
 
+private struct HereDocumentHeader {
+    HereDocument document;
+    string delimiter;
+}
+
 // Interactive lookahead can find a missing body before the parser accepts its
 // header. Keep the first missing body's start in the original input.
 final class HereDocumentPreview {
@@ -224,10 +229,14 @@ class Lexer {
     private Boundary[] boundaries_;
     private Token previousToken_;
     private HereDocument[] pendingDocuments_;
+    private HereDocumentHeader[] documentHeaders_;
     private size_t priorDocumentEnd_;
     private HereDocumentPreview documentPreview_;
     private HereDocumentPolicy hereDocumentPolicy_;
     HereDocument[size_t] hereDocuments;
+    // A reader looking only for a command's closing token can consume its
+    // here-documents at the newline, after reading any nested commands.
+    package bool readHereDocumentsAtNewline;
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
             ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
@@ -325,6 +334,7 @@ class Lexer {
         auto savedBoundaries = boundaries_.dup;
         auto savedPrevious = previousToken_;
         auto savedPending = pendingDocuments_.dup;
+        auto savedHeaders = documentHeaders_;
         auto savedPriorDocumentEnd = priorDocumentEnd_;
         auto savedDocuments = hereDocuments.dup;
         auto savedNewlineState = newlineState_;
@@ -339,6 +349,7 @@ class Lexer {
             boundaries_ = savedBoundaries;
             previousToken_ = savedPrevious;
             pendingDocuments_ = savedPending;
+            documentHeaders_ = savedHeaders;
             priorDocumentEnd_ = savedPriorDocumentEnd;
             hereDocuments = savedDocuments;
             newlineState_ = savedNewlineState;
@@ -463,6 +474,11 @@ class Lexer {
             if (expressionDepth_) --expressionDepth_;
         } else if (!expressionCommand_ && !expressionDepth_ && token.kind == TokenKind.leftBrace) commandStart_ = true;
         if (token.kind == TokenKind.newline) {
+            foreach (header; documentHeaders_) {
+                const start = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : position_;
+                readHereDocument(header.document, header.delimiter, start);
+            }
+            documentHeaders_ = null;
             if (pendingDocuments_.length) {
                 foreach (document; pendingDocuments_) if (document.unread) {
                     if (hereDocumentPolicy_ == HereDocumentPolicy.allowAtCaptureEnd && documentPreview_ !is null) {
@@ -560,7 +576,15 @@ class Lexer {
         }
         if (!sawWord || quote) throw new LexError("invalid here document delimiter");
         document.wordEnd = cursor;
+        if (readHereDocumentsAtNewline) {
+            documentHeaders_ ~= HereDocumentHeader(document, delimiter);
+            return;
+        }
         cursor = pendingDocuments_.length ? pendingDocuments_[$ - 1].endOffset : hereDocumentBodyStart(cursor, spliceSyntax);
+        readHereDocument(document, delimiter, cursor);
+    }
+
+    private void readHereDocument(HereDocument document, string delimiter, size_t cursor) {
         if (priorDocumentEnd_ > cursor) cursor = priorDocumentEnd_;
         document.bodyStart = cursor;
         while (hereDocumentPolicy_ != HereDocumentPolicy.disallow && cursor < input_.length) {
@@ -575,7 +599,7 @@ class Lexer {
             if (input_[begin .. end] == delimiter) {
                 document.endOffset = cursor;
                 pendingDocuments_ ~= document;
-                hereDocuments[offset] = document;
+                hereDocuments[document.operatorOffset] = document;
                 return;
             }
             document.body ~= input_[begin .. cursor];
@@ -595,7 +619,7 @@ class Lexer {
         document.endOffset = document.bodyStart;
         document.body = null;
         pendingDocuments_ ~= document;
-        hereDocuments[offset] = document;
+        hereDocuments[document.operatorOffset] = document;
     }
 
     private bool extendedGlobWordMode() const {
