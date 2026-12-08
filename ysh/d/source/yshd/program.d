@@ -24,7 +24,8 @@ import yshd.io_stream : openNoclobberOutput;
 import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview,
     HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode;
-import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput;
+import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput,
+    ProcessSubstitutionScope;
 import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.trace : TraceScope, maybeShellQuote;
@@ -94,6 +95,10 @@ private bool isRedirectOperator(TokenKind kind) {
     return kind == TokenKind.greater || kind == TokenKind.clobber ||
         kind == TokenKind.shiftRight || kind == TokenKind.less ||
         kind == TokenKind.shiftLeft || kind == TokenKind.tripleLess;
+}
+
+private bool isProcessSubstitution(TokenKind kind) {
+    return kind == TokenKind.processSubIn || kind == TokenKind.processSubOut;
 }
 
 private size_t timeKeywordEnd(string source, Token token) {
@@ -268,6 +273,7 @@ package enum CommandFragmentKind { none, shell, expression, arithmetic }
 
 package CommandFragmentKind commandFragmentKind(Lexer lexer, Token token, string source,
         SpliceSyntax spliceSyntax, bool atomExpected) {
+    if (isProcessSubstitution(token.kind)) return CommandFragmentKind.shell;
     if (!opensExpressionCommandFragment(token, source)) return CommandFragmentKind.none;
     if (token.kind == TokenKind.dollar && token.offset + 2 < source.length && source[token.offset + 2] == '(')
         return CommandFragmentKind.arithmetic;
@@ -1095,6 +1101,9 @@ class ProgramParser {
             }
             bool firstCommand = !executedCommand_;
             executedCommand_ = true;
+            auto substitutions = new ProcessSubstitutionScope(mem);
+            scope (failure) substitutions.finish();
+            scope (success) finishProcessSubstitutions(substitutions, mem);
             CommandScanner statement;
             if (tryMultiline(mem)) { skipEndStatements(true); continue; }
             if (tryExecuteAsync(mem, statement)) { skipEndStatements(true); continue; }
@@ -1110,12 +1119,14 @@ class ProgramParser {
                 continue;
             }
             if (tryExecuteTopLevelPipeline(mem, statement)) {
+                finishProcessSubstitutions(substitutions, mem);
                 checkErrexit(mem);
                 skipEndStatements(true);
                 continue;
             }
             if (tryParseShellFunction(mem)) { skipEndStatements(true); continue; }
             if (tryExecuteTopLevelRedirect(mem, null, commandSubstitution && firstCommand, &statement)) {
+                finishProcessSubstitutions(substitutions, mem);
                 if (!redirectStatusChecked_) checkErrexit(mem);
                 skipEndStatements(true);
                 continue;
@@ -1131,12 +1142,14 @@ class ProgramParser {
             if (leafStatus) mem.traps.runDebug(mem);
             try {
                 if (tryBareDeclaration(mem) || tryRetainedAssignment(mem)) {
+                    finishProcessSubstitutions(substitutions, mem);
                     checkErrexit(mem);
                     skipEndStatements(true);
                     continue;
                 }
             } catch (WordExpansionFailure error) {
                 failWordExpansion(mem, error);
+                finishProcessSubstitutions(substitutions, mem);
                 checkErrexit(mem);
                 skipEndStatements(true);
                 continue;
@@ -1275,9 +1288,22 @@ class ProgramParser {
             }
 
             if (leafStatus) {
+                finishProcessSubstitutions(substitutions, mem);
                 checkErrexit(mem);
             }
             skipEndStatements(true);
+        }
+    }
+
+    private static void finishProcessSubstitutions(ProcessSubstitutionScope substitutions, Memory mem) {
+        auto statuses = substitutions.finish();
+        if (!statuses.length) return;
+        mem.processSubStatus = statuses;
+        if (mem.lastStatus == 0 && mem.options.get("process_sub_fail")) {
+            foreach_reverse (status; statuses) if (status != 0) {
+                mem.lastStatus = status;
+                break;
+            }
         }
     }
 
@@ -1711,7 +1737,7 @@ class ProgramParser {
     private bool pipelineStatementStart(TokenKind kind) const {
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace || kind == TokenKind.ifKeyword ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
-            isRedirectOperator(kind) ||
+            isRedirectOperator(kind) || isProcessSubstitution(kind) ||
             kind == TokenKind.trueKeyword || kind == TokenKind.falseKeyword ||
             kind == TokenKind.colon ||
             kind == TokenKind.stringValue || kind == TokenKind.doubleQuoted ||
@@ -1872,7 +1898,7 @@ class ProgramParser {
     private bool redirectableStatementStart(TokenKind kind) const {
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
-            isRedirectOperator(kind) ||
+            isRedirectOperator(kind) || isProcessSubstitution(kind) ||
             kind == TokenKind.trueKeyword || kind == TokenKind.falseKeyword ||
             kind == TokenKind.colon ||
             kind == TokenKind.stringValue || kind == TokenKind.doubleQuoted ||
@@ -2224,10 +2250,12 @@ class ProgramParser {
         if (hasCommand) {
             if (dispatch !is null) {
                 dispatch();
-                checkErrexit(mem);
+                if (!mem.processSubstitutions.hasChildren()) checkErrexit(mem);
             } else .executeProgram(commandSource, mem, attributeScope_, multiline_, frame, leadingRedirect, &spliceSyntax_,
                 false, hereDocumentPolicy_);
-            redirectStatusChecked_ = true;
+            // A process-substitution consumer must receive EOF after this
+            // frame restores the command's redirected descriptors.
+            redirectStatusChecked_ = !mem.processSubstitutions.hasChildren();
         } else if (captureInput) {
             import yshd.private_builtins : runPrivateBuiltin;
             mem.lastStatus = runPrivateBuiltin("cat", [], mem);
@@ -3499,7 +3527,11 @@ class ProgramParser {
                         hasArgumentZero = true;
                     }
                     if (start == words.length) {
-                        if (redirectionOwner_ !is null) redirectionOwner_.makePermanent();
+                        if (redirectionOwner_ !is null) {
+                            if (mem.processSubstitutions.hasChildren())
+                                throw new UsageError("exec without a command cannot retain a process substitution");
+                            redirectionOwner_.makePermanent();
+                        }
                         mem.lastStatus = 0;
                         return;
                     }
@@ -5698,6 +5730,10 @@ class ProgramParser {
                 tildeAllowed = assignment && assignmentTildeFollows(part.token, assignmentEquals, afterBareTilde);
                 afterBareTilde = false;
                 switch (part.token.kind) {
+                case TokenKind.processSubIn: case TokenKind.processSubOut:
+                    appendProcessSubstitution(part.token, mem, word);
+                    lastWordStatic_ = false;
+                    break;
                 case TokenKind.dollar:
                     auto substitution = new ProgramParser(part.source, false, returnMode_, true,
                         parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
@@ -5873,6 +5909,12 @@ class ProgramParser {
             } else if (current_.kind == TokenKind.doubleQuoted) {
                 if (preserveArrays) evaluateDoubleQuoted(current_.text, mem, QuoteContext.doubleQuoted, &result);
                 else result.append(evaluateDoubleQuoted(current_.text, mem), true);
+                end = lexer_.offset;
+                consumed = true;
+                advance();
+            } else if (isProcessSubstitution(current_.kind)) {
+                lastWordStatic_ = false;
+                appendProcessSubstitution(current_, mem, result);
                 end = lexer_.offset;
                 consumed = true;
                 advance();
@@ -7020,7 +7062,7 @@ class ProgramParser {
     }
 
     private static bool isCommandWordToken(TokenKind kind) {
-        return isLiteralWordToken(kind) || kind == TokenKind.equal ||
+        return isLiteralWordToken(kind) || isProcessSubstitution(kind) || kind == TokenKind.equal ||
             kind == TokenKind.leftBracket || kind == TokenKind.rightBracket ||
             kind == TokenKind.plusPlus ||
             kind == TokenKind.slashSlash || kind == TokenKind.bang ||
@@ -7093,13 +7135,38 @@ class ProgramParser {
         if (sourceEnd !is null) *sourceEnd = current_.offset + current_.text.length;
         auto value = Value.nullValue();
         if (!syntaxOnly_) {
-            auto cell = mem.getCell(current_.text);
-            if (cell is null) throw new YshError("Undefined splice variable '" ~ current_.text ~ "'");
-            value = cell.value;
+            if (current_.text == "_process_sub_status" || current_.text == "_pipeline_status")
+                value = mem.get(current_.text);
+            else {
+                auto cell = mem.getCell(current_.text);
+                if (cell is null) throw new YshError("Undefined splice variable '" ~ current_.text ~ "'");
+                value = cell.value;
+            }
         }
         advance();
         if (syntaxOnly_) return [""];
         return spliceArray(value);
+    }
+
+    private void appendProcessSubstitution(Token token, Memory mem, ref ShellWord word) {
+        auto source = token.text[2 .. $ - 1];
+        .parseProgram(source, ReturnMode.shell, parserOptions_, null, false, false, false,
+            &spliceSyntax_, null, HereDocumentPolicy.allowAtCaptureEnd, captureBoundaries_);
+        if (syntaxOnly_) {
+            word.append("", true);
+            return;
+        }
+        if (mem.processSubstitutions is null)
+            throw new FatalRuntimeError("Process substitution needs a command");
+        if (mem.errexitSuppression && mem.options.get("strict_errexit"))
+            throw new FatalRuntimeError("Process subs not allowed here because status wouldn't be checked (strict_errexit)");
+        auto path = mem.processSubstitutions.start(source, token.kind == TokenKind.processSubIn,
+            (string body, Memory child) {
+                .executeProgram(body, child, false, false, null, false, &spliceSyntax_,
+                    false, HereDocumentPolicy.allowAtCaptureEnd);
+                return child.lastStatus;
+            });
+        word.append(path, true);
     }
 
     private void appendScalarSubstitution(Memory mem, ref size_t endOffset, ref ShellWord word) {
@@ -7587,6 +7654,12 @@ class ProgramParser {
     private void advance() {
         readingToken_ = true;
         current_ = nextCommandToken(lexer_, spliceSyntax_, source_);
+        if (isProcessSubstitution(current_.kind)) {
+            auto close = commandFragmentClose(source_, current_.offset + 2, parserOptions_, &spliceSyntax_,
+                trackSyntaxCursor_ ? &scannedSyntax_ : null, documentPreview_, 0, hereDocumentPolicy_, captureBoundaries_);
+            lexer_.skipScalarExpansion(close + 1);
+            current_.text = source_[current_.offset .. close + 1];
+        }
         readingToken_ = false;
     }
 }
@@ -7783,6 +7856,7 @@ private string callPromptFunction(YshFunction hook, Memory mem) {
 
     auto status = mem.lastStatus;
     auto pipeline = mem.pipelineStatus;
+    auto processSubs = mem.processSubStatus;
     auto regex = mem.regexMatch;
     auto subEpoch = mem.commandSubEpoch;
     auto subStatus = mem.commandSubLastStatus;
@@ -7793,10 +7867,12 @@ private string callPromptFunction(YshFunction hook, Memory mem) {
     cells.set("_error", new Cell(Value.dict()));
     if (tryStatus !is null) cells.set("_status", new Cell(Value.integer(0)));
     mem.pipelineStatus = [];
+    mem.processSubStatus = [];
     mem.regexMatch = null;
     scope (exit) {
         mem.lastStatus = status;
         mem.pipelineStatus = pipeline;
+        mem.processSubStatus = processSubs;
         mem.regexMatch = regex;
         mem.commandSubEpoch = subEpoch;
         mem.commandSubLastStatus = subStatus;

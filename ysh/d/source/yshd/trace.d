@@ -49,6 +49,7 @@ class TraceState {
         auto ps4 = cell !is null && cell.value.kind == ValueKind.stringValue ? cell.value.stringValue : "";
         auto status = mem.lastStatus;
         auto pipeline = mem.pipelineStatus.dup;
+        auto processSubs = mem.processSubStatus;
         auto epoch = mem.commandSubEpoch;
         auto subStatus = mem.commandSubLastStatus;
         auto line = mem.currentLine;
@@ -63,6 +64,7 @@ class TraceState {
             mem.options.pop(numbers);
             mem.lastStatus = status;
             mem.pipelineStatus = pipeline;
+            mem.processSubStatus = processSubs;
             mem.commandSubEpoch = epoch;
             mem.commandSubLastStatus = subStatus;
             mem.currentLine = line;
@@ -73,6 +75,7 @@ class TraceState {
         mem.preserveLine = true;
         mem.regexMatch = null;
         mem.pipelineStatus = [];
+        mem.processSubStatus = [];
         mem.declareLocal("_error", Value.dict());
         mem.declareLocal("SHX_indent", Value.str(mem.options.get("xtrace_rich") ? "  ".replicate(depth) : ""));
         mem.declareLocal("SHX_punct", Value.str(punctuation));
