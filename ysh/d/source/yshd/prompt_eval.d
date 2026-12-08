@@ -151,17 +151,20 @@ string evaluatePrompt(string source, Memory mem, string delegate(string) parseAn
     activePrompts ~= ActivePrompt(mem, source);
     auto status = mem.lastStatus;
     auto pipeline = mem.pipelineStatus;
+    auto processSubs = mem.processSubStatus;
     auto epoch = mem.commandSubEpoch;
     auto subStatus = mem.commandSubLastStatus;
     auto checksSubStatus = mem.options.get("command_sub_errexit");
     auto regex = mem.regexMatch;
     mem.pipelineStatus = [];
+    mem.processSubStatus = [];
     mem.regexMatch = null;
     scope (exit) {
         activePrompts[$ - 1] = ActivePrompt.init;
         --activePrompts.length;
         mem.lastStatus = status;
         mem.pipelineStatus = pipeline;
+        mem.processSubStatus = processSubs;
         // The reference restores $? but still records that the word ran a
         // substitution. Assignment-only commands then use the restored status.
         if (!checksSubStatus && mem.commandSubEpoch != epoch) mem.commandSubLastStatus = status;

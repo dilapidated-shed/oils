@@ -333,6 +333,12 @@ jobs:
       - name: Qualify deep nested here-document captures
         run: python3 ysh/d/qualification/check-nested-here-doc.py ysh/d/.build/ysh-d
 
+      - name: Qualify process substitution in default YSH
+        run: >-
+          python3 ysh/d/qualification/run-inherited-spec.py
+          --focused process-substitution
+          --output-dir ysh/d/.build/qualification/process-substitution
+
       - name: Qualify unread here-documents at command capture boundaries
         run: >-
           python3 ysh/d/qualification/run-inherited-spec.py

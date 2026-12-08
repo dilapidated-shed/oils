@@ -10,6 +10,7 @@ import yshd.options : ShellOptions;
 import yshd.dirs : DirectoryStack;
 import yshd.traps : TrapState;
 import yshd.jobs : JobTable;
+import yshd.process : ProcessSubstitutionScope;
 import yshd.history : CommandHistory;
 import yshd.trace : TraceState;
 import yshd.command_lookup : SearchPath;
@@ -249,6 +250,8 @@ class Memory {
     size_t commandSubEpoch;
     int commandSubLastStatus;
     int[] pipelineStatus;
+    int[] processSubStatus;
+    ProcessSubstitutionScope processSubstitutions;
     size_t errTrapSuppression;
     size_t currentLine = 1;
     bool preserveLine;
@@ -801,9 +804,10 @@ class Memory {
             if (!sourceDirectories.length) throw new FatalRuntimeError("$_this_dir is not defined");
             return Value.str(sourceDirectories[$ - 1]);
         }
-        if (name == "_pipeline_status") {
+        if (name == "_pipeline_status" || name == "_process_sub_status") {
             Value[] statuses;
-            foreach (status; pipelineStatus) statuses ~= Value.integer(status);
+            foreach (status; name == "_pipeline_status" ? pipelineStatus : processSubStatus)
+                statuses ~= Value.integer(status);
             return Value.list(statuses);
         }
         Frame ignored;

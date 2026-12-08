@@ -9,7 +9,7 @@ import std.exception : ErrnoException;
 
 import yshd.state : Memory, ReturnMode;
 import yshd.func_proc : ProcReturn;
-import yshd.value : InterpreterFailure, YshError;
+import yshd.value : FatalRuntimeError, InterpreterFailure, YshError;
 import yshd.program : ShellExit, Errexit;
 import yshd.trace : TraceScope, TraceProcessKind;
 import yshd.jobs : Job, JobTable, ChildState, ForegroundChild;
@@ -21,6 +21,7 @@ version (Posix) {
     import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG;
     import core.sys.posix.unistd : fork, _exit, execve, dup2, close, read, write, setpgid,
         sysconf, _SC_OPEN_MAX, getpid;
+    import core.sys.posix.unistd : openPipe = pipe;
     import core.sys.posix.poll : poll, pollfd, POLLIN;
     import core.sys.posix.fcntl : fcntl, F_DUPFD;
     import core.sys.posix.signal : sigaction, sigaction_t, signal, SIGPIPE, SIG_DFL, SIG_IGN,
@@ -167,6 +168,131 @@ private int evaluateChild(string source, Memory mem,
     mem.outputFile.flush();
     mem.errorFile.flush();
     return status;
+}
+
+/// A command keeps the paths created during expansion alive until dispatch
+/// and redirection cleanup are complete. Then it closes every parent end
+/// before waiting for any of the children.
+class ProcessSubstitutionScope {
+    private struct Entry {
+        int descriptor;
+        ForegroundChild child;
+    }
+
+    private Memory mem;
+    private ProcessSubstitutionScope parent;
+    private JobTable jobs;
+    private Entry[] entries;
+    private bool finished;
+
+    this(Memory mem) {
+        this.mem = mem;
+        parent = mem.processSubstitutions;
+        jobs = mem.jobs;
+        mem.processSubstitutions = this;
+    }
+
+    bool hasChildren() { return entries.length != 0; }
+
+    private bool needsWaiter(JobTable owner) {
+        return (jobs is owner && hasChildren()) || (parent !is null && parent.needsWaiter(owner));
+    }
+
+    private void copyDescriptors(ref int[int] bindings) {
+        foreach (entry; entries)
+            if (!(entry.descriptor in bindings)) bindings[entry.descriptor] = entry.descriptor;
+        if (parent !is null) parent.copyDescriptors(bindings);
+    }
+
+    string start(string source, bool readsFromSubstitution,
+            int delegate(string, Memory) executeStage) {
+        assert(!finished && mem.processSubstitutions is this);
+        if (!mem.options.get("_allow_process_sub"))
+            throw new FatalRuntimeError("Process subs not allowed here because status wouldn't be checked (strict_errexit)");
+
+        version (Posix) {
+            int[2] endpoints;
+            if (openPipe(endpoints) < 0) throw new ErrnoException("process substitution pipe", errno);
+            scope (exit) foreach (descriptor; endpoints) if (descriptor >= 0) close(descriptor);
+            // The generated paths must survive redirection of standard streams.
+            foreach (ref descriptor; endpoints) if (descriptor < 3) {
+                auto replacement = fcntl(descriptor, F_DUPFD, 3);
+                if (replacement < 0) throw new ErrnoException("process substitution descriptor", errno);
+                close(descriptor);
+                descriptor = replacement;
+            }
+
+            auto output = mem.descriptorFile(1);
+            auto errors = mem.descriptorFile(2);
+            if (output.isOpen) output.flush();
+            if (errors.isOpen) errors.flush();
+            auto shellIndex = readsFromSubstitution ? 0 : 1;
+            auto childIndex = 1 - shellIndex;
+            bool controlled = jobs.terminal !is null;
+            auto child = fork();
+            if (child < 0) throw new ErrnoException("fork failed for process substitution", errno);
+            if (child == 0) {
+                close(endpoints[shellIndex]);
+                // Prior expansions can pass their paths into this child.
+                // The fork is before this entry is added, so the child never
+                // keeps a parent copy of its own endpoint or of a later one.
+                signal(SIGPIPE, SIG_DFL);
+                if (controlled && setpgid(0, 0) < 0) _exit(126);
+                prepareSubProgram(mem, controlled);
+                const target = readsFromSubstitution ? 1 : 0;
+                File stream;
+                try {
+                    // /dev/fd/0 and /dev/fd/1 address the OS descriptors directly.
+                    // Keep the File on the original endpoint so it owns a separate descriptor.
+                    int redirected;
+                    do { redirected = dup2(endpoints[childIndex], target); }
+                    while (redirected < 0 && errno == EINTR);
+                    if (redirected < 0)
+                        throw new ErrnoException("process substitution descriptor", errno);
+                    stream.fdopen(endpoints[childIndex], readsFromSubstitution ? "w" : "r");
+                } catch (ErrnoException error) {
+                    mem.diagnostic("ysh-d: " ~ error.msg);
+                    _exit(2);
+                }
+                mem.bindDescriptor(target, stream);
+                _exit(evaluateChild(source, mem, executeStage));
+            }
+
+            close(endpoints[childIndex]);
+            endpoints[childIndex] = -1;
+            auto descriptor = endpoints[shellIndex];
+            entries ~= Entry(descriptor, jobs.registerForeground(child));
+            endpoints[shellIndex] = -1;
+            mem.trace.processStart(child, TraceProcessKind.processSub, [], mem);
+            return "/dev/fd/" ~ to!string(descriptor);
+        } else {
+            throw new YshError("process substitutions require POSIX process support");
+        }
+    }
+
+    int[] finish() {
+        if (finished) return null;
+        assert(mem.processSubstitutions is this);
+        finished = true;
+        mem.processSubstitutions = parent;
+        foreach (entry; entries) close(entry.descriptor);
+        scope (failure) foreach (entry; entries) if (!entry.child.done) {
+            // A trap can interrupt the ordinary wait. Reap the other children
+            // before propagating that failure to the command owner.
+            try { jobs.waitForeground(entry.child); }
+            catch (YshError error) {}
+        }
+        int[] statuses;
+        foreach (entry; entries) statuses ~= jobs.waitForeground(entry.child, mem);
+        entries = null;
+        return statuses;
+    }
+}
+
+private int[int] descriptorsForExec(Memory mem) {
+    auto bindings = mem.extraDescriptors;
+    if (mem.processSubstitutions !is null) mem.processSubstitutions.copyDescriptors(bindings);
+    return bindings;
 }
 
 /// Background pipelines launch every stage as a direct child of this shell.
@@ -586,7 +712,8 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
         mem.writeDiagnostic("ysh-d: Command '" ~ argv[0] ~ "' not found (OILS-ERR-100)");
         return 127;
     }
-    auto replacing = mem.canReplaceProcess && !mem.traps.hasActions();
+    auto replacing = mem.canReplaceProcess && !mem.traps.hasActions() &&
+        (mem.processSubstitutions is null || !mem.processSubstitutions.needsWaiter(mem.jobs));
     if (replacing) mem.trace.exec(argv, mem);
     auto terminal = mem.jobs.terminal;
     auto controlled = terminal !is null && !replacing;
@@ -596,7 +723,7 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
     if (controlled) gate = ForegroundLaunch.open();
     scope (exit) if (controlled) gate.close();
     auto child = launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1),
-        mem.descriptorFile(2), environment, replacing, useDefaultPath, mem.extraDescriptors,
+        mem.descriptorFile(2), environment, replacing, useDefaultPath, descriptorsForExec(mem),
         false, "", false, path, terminal, controlled ? &gate : null, standalone);
     if (standalone) {
         auto job = mem.jobs.add([child], child, false, ["Simple"]);
@@ -628,7 +755,7 @@ void execExternal(string[] argv, Memory mem, bool hasArgumentZero = false, strin
     mem.trace.exec(tracedArguments, mem);
     if (mem.foregroundPipelineGroup) mem.jobs.terminal.reclaim();
     launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1), mem.descriptorFile(2),
-        environment, true, false, mem.extraDescriptors,
+        environment, true, false, descriptorsForExec(mem),
         hasArgumentZero, argumentZero, true, path);
     assert(0);
 }
@@ -664,7 +791,7 @@ int runPipeline(string[][] commands, Memory mem) {
         auto path = index + 1 == commands.length ? mem.searchPath.cachedLookup(command[0]) :
             mem.searchPath.lookupForSubprogram(command[0]);
         auto child = launchExternal(command, input, output, mem.errorFile,
-            environment, false, false, mem.extraDescriptors, false, "", false, path, mem.jobs.terminal);
+            environment, false, false, descriptorsForExec(mem), false, "", false, path, mem.jobs.terminal);
         children ~= mem.jobs.registerForeground(child);
     }
 

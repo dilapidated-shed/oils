@@ -93,6 +93,8 @@ enum TokenKind {
 
     less,
     greater,
+    processSubIn,
+    processSubOut,
     lessEqual,
     greaterEqual,
     tripleEqual,
@@ -771,6 +773,13 @@ class Lexer {
 
         auto start = position_;
         auto c = input_[position_];
+
+        if ((c == '<' || c == '>') && shellWordMode() &&
+                position_ + 1 < input_.length && input_[position_ + 1] == '(') {
+            position_ += 2;
+            return Token(c == '<' ? TokenKind.processSubIn : TokenKind.processSubOut,
+                input_[start .. position_], start);
+        }
 
         if (c == '$' && position_ + 1 < input_.length && input_[position_ + 1] == '\'') {
             if (options_ !is null && options_.get("no_parse_osh"))

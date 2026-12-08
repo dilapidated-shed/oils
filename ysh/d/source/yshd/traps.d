@@ -242,8 +242,14 @@ class TrapState {
             auto multiline = action.multiline;
             auto status = mem.lastStatus;
             auto pipeline = mem.pipelineStatus.dup;
+            auto processSubs = mem.processSubStatus;
             auto line = mem.currentLine;
-            scope (exit) { mem.lastStatus = status; mem.pipelineStatus = pipeline; mem.currentLine = line; }
+            scope (exit) {
+                mem.lastStatus = status;
+                mem.pipelineStatus = pipeline;
+                mem.processSubStatus = processSubs;
+                mem.currentLine = line;
+            }
             executeProgram(source, mem, false, multiline);
         }
         return interrupted;
@@ -256,10 +262,17 @@ class TrapState {
             auto multiline = action.multiline;
         auto status = mem.lastStatus;
         auto pipeline = mem.pipelineStatus.dup;
+        auto processSubs = mem.processSubStatus;
         auto savedLine = mem.preserveLine;
         mem.preserveLine = true;
         runningDebug = true;
-        scope (exit) { runningDebug = false; mem.lastStatus = status; mem.pipelineStatus = pipeline; mem.preserveLine = savedLine; }
+        scope (exit) {
+            runningDebug = false;
+            mem.lastStatus = status;
+            mem.pipelineStatus = pipeline;
+            mem.processSubStatus = processSubs;
+            mem.preserveLine = savedLine;
+        }
         executeProgram(source, mem, false, multiline);
     }
 
