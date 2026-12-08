@@ -527,6 +527,7 @@ class Lexer {
             const syntax = spliceSyntax !is null ? *spliceSyntax
                 : options_ is null ? SpliceSyntax.init : options_.spliceSyntax();
             bool atomExpected = true;
+            import yshd.arith : shellArithmeticEnd;
             import yshd.program : commandFragmentClose, commandFragmentKind, CommandFragmentKind,
                 expressionExpectsAtomAfter;
             try {
@@ -537,7 +538,10 @@ class Lexer {
                     // The child reader owns its newlines and any documents
                     // introduced inside the substitution.
                     auto fragment = commandFragmentKind(header, token, input_, syntax, atomExpected);
-                    if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
+                    if (fragment == CommandFragmentKind.arithmetic) {
+                        header.skipScalarExpansion(shellArithmeticEnd(input_, token.offset + 1));
+                        atomExpected = false;
+                    } else if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
                         auto policy = fragment == CommandFragmentKind.expression
                             ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
                         auto close = commandFragmentClose(input_, token.offset + 2, options_, &syntax,
@@ -563,12 +567,23 @@ class Lexer {
         document.operatorOffset = offset;
         auto cursor = position_;
         if (cursor < input_.length && input_[cursor] == '-') { document.stripTabs = true; ++cursor; }
-        while (cursor < input_.length && (input_[cursor] == ' ' || input_[cursor] == '\t')) ++cursor;
         string delimiter;
         bool sawWord;
         char quote = 0;
         while (cursor < input_.length) {
             auto ch = input_[cursor];
+            // An escaped newline disappears before delimiter quote removal.
+            // By itself it neither starts a word nor quotes the document.
+            if (ch == '\\' && quote != '\'' && cursor + 1 < input_.length &&
+                    input_[cursor + 1] == '\n') {
+                cursor += 2;
+                continue;
+            }
+            if (!sawWord && (ch == ' ' || ch == '\t')) {
+                ++cursor;
+                continue;
+            }
+            if (!sawWord && ch == '#') break; // A comment cannot supply the delimiter word.
             if (!quote && (ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' ||
                     ch == '|' || ch == '&' || ch == '<' || ch == '>')) break;
             sawWord = true;
@@ -576,14 +591,20 @@ class Lexer {
             if (ch == quote && quote) { quote = 0; document.quoted = true; }
             else if (!quote && (ch == '\'' || ch == '"')) { quote = ch; document.quoted = true; }
             else if (ch == '\\' && quote != '\'') {
-                if (cursor == input_.length) throw new LexError("unfinished here document delimiter");
+                if (cursor == input_.length) {
+                    position_ = cursor;
+                    throw new LexError("unfinished here document delimiter");
+                }
                 document.quoted = true;
                 auto escaped = input_[cursor++];
                 if (quote == '"' && escaped != '$' && escaped != '`' && escaped != '\\' && escaped != '"') delimiter ~= '\\';
                 delimiter ~= escaped;
             } else delimiter ~= ch;
         }
-        if (!sawWord || quote) throw new LexError("invalid here document delimiter");
+        if (!sawWord || quote) {
+            position_ = cursor;
+            throw new LexError("invalid here document delimiter");
+        }
         document.wordEnd = cursor;
         if (captureBoundaries !is null) {
             // The raw delimiter word can extend beyond an apparent ')'.

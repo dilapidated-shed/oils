@@ -322,3 +322,116 @@ prepost
 resumed
 ## END
 ## stderr-json: ""
+
+#### a continued delimiter keeps the quote rules of the surrounding word
+
+$[ENV.SH] <<'SOURCE'
+var value = 'expanded'
+cat <<EN\
+D
+$value
+END
+cat <<"EN\
+D"
+$value
+END
+cat <<\
+END
+$value
+END
+write -- resumed
+SOURCE
+
+## STDOUT:
+expanded
+$value
+expanded
+resumed
+## END
+## stderr-json: ""
+
+#### interactive input waits for a continued delimiter
+
+$[ENV.SH] --norc -i 2>diagnostic <<'SOURCE'
+var value = 'expanded'
+cat <<EN\
+D
+$value
+END
+write -- resumed
+exit
+SOURCE
+
+## STDOUT:
+expanded
+resumed
+## END
+## stderr-json: ""
+
+#### an arithmetic newline cannot start a queued here-document
+
+$[ENV.SH] +O no_parse_sh_arith <<'SOURCE'
+cat <<'END'; write -- $((1 <<
+2))
+outer
+END
+write -- "$(cat <<'END'; write -- $((1 <<
+2))
+inner
+END
+)"
+write -- resumed
+SOURCE
+
+## STDOUT:
+outer
+4
+inner
+4
+resumed
+## END
+## stderr-json: ""
+
+#### arithmetic in a redirected command preserves its pending document
+
+$[ENV.SH] +O no_parse_sh_arith <<'SOURCE'
+proc show (value) {
+  cat
+  write -- "$value"
+}
+show <<'END' $((1 <<
+2))
+body
+END
+write -- "$(show <<'IGNORED' $((1 <<
+2)))"
+write -- resumed
+SOURCE
+
+## STDOUT:
+body
+4
+4
+resumed
+## END
+## stderr-json: ""
+
+#### disabled arithmetic rejects a redirected command before it can print
+
+cat <<'END' $((1 <<
+2))
+body
+END
+
+## stdout-json: ""
+## status: 2
+
+#### a comment after a continued redirect cannot supply its delimiter
+
+cat <<\
+#END
+body
+#END
+
+## stdout-json: ""
+## status: 2

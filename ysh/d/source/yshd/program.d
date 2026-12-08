@@ -461,7 +461,9 @@ private class CommandScanner {
                 throw new ParseError("Shell arithmetic substitutions are disabled (no_parse_sh_arith)");
             auto end = shellArithmeticEnd(source, token.offset + 1);
             parseShellArithmetic(source[token.offset + 3 .. end - 2], options);
-            resetLexer(end);
+            // Arithmetic is part of the current command word, with the
+            // surrounding lexer's pending here-documents still in scope.
+            lexer.skipScalarExpansion(end);
             commandStart = false;
             atomExpected = false;
             return Token(TokenKind.name, source[token.offset .. end], token.offset);
@@ -2253,7 +2255,14 @@ class ProgramParser {
             adjustDepth(depth, token);
         }
         if (scanner.documents().length == 0) moveTo(end);
-        else while (current_.kind != TokenKind.eof && current_.offset < end) advance();
+        else while (current_.kind != TokenKind.eof && current_.offset < end) {
+            // Register redirects on the main lexer without letting an
+            // arithmetic newline drain its pending documents.
+            auto offset = current_.offset;
+            if (current_.kind == TokenKind.dollar && end - offset >= 3 && source_[offset .. offset + 3] == "$((")
+                lexer_.skipScalarExpansion(shellArithmeticEnd(source_, offset + 1));
+            advance();
+        }
     }
 
     private void parseDeclaration(Memory mem, bool readOnly) {
