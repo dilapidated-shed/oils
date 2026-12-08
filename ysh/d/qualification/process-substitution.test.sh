@@ -164,3 +164,14 @@ write -- released
 
 ## stdout: released
 ## stderr-json: ""
+
+#### physical standard descriptors follow the substitution's own pipes
+
+cat <(write -- abc > /dev/fd/1) | tr a-z A-Z
+printf '%s\n' different | $[ENV.SH] -c 'write -- abc > >(cat < /dev/fd/0)'
+
+## STDOUT:
+ABC
+abc
+## END
+## stderr-json: ""

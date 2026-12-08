@@ -194,8 +194,6 @@ class ProcessSubstitutionScope {
 
     bool hasChildren() { return entries.length != 0; }
 
-    bool hasActive() { return hasChildren() || (parent !is null && parent.hasActive()); }
-
     private bool needsWaiter(JobTable owner) {
         return (jobs is owner && hasChildren()) || (parent !is null && parent.needsWaiter(owner));
     }
@@ -241,14 +239,22 @@ class ProcessSubstitutionScope {
                 signal(SIGPIPE, SIG_DFL);
                 if (controlled && setpgid(0, 0) < 0) _exit(126);
                 prepareSubProgram(mem, controlled);
+                const target = readsFromSubstitution ? 1 : 0;
                 File stream;
                 try {
+                    // /dev/fd/0 and /dev/fd/1 address the OS descriptors directly.
+                    // Keep the File on the original endpoint so it owns a separate descriptor.
+                    int redirected;
+                    do { redirected = dup2(endpoints[childIndex], target); }
+                    while (redirected < 0 && errno == EINTR);
+                    if (redirected < 0)
+                        throw new ErrnoException("process substitution descriptor", errno);
                     stream.fdopen(endpoints[childIndex], readsFromSubstitution ? "w" : "r");
                 } catch (ErrnoException error) {
                     mem.diagnostic("ysh-d: " ~ error.msg);
                     _exit(2);
                 }
-                mem.bindDescriptor(readsFromSubstitution ? 1 : 0, stream);
+                mem.bindDescriptor(target, stream);
                 _exit(evaluateChild(source, mem, executeStage));
             }
 
