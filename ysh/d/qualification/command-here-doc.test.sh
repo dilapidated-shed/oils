@@ -403,10 +403,10 @@ show <<'END' $((1 <<
 2))
 body
 END
-write -- "$(show <<'IGNORED' $((1 <<
-2)))"
-write -- resumed
 SOURCE
+
+# Encode the unread redirect so the source highlighter can read the fixture.
+printf '%b' 'proc show (value) { cat; write -- "$value" }\nwrite -- "$(show \x3c\x3c\x27IGNORED\x27 $((1 \x3c\x3c\n2)))"\nwrite -- resumed\n' | $[ENV.SH] +O no_parse_sh_arith
 
 ## STDOUT:
 body
@@ -428,10 +428,7 @@ END
 
 #### a comment after a continued redirect cannot supply its delimiter
 
-cat <<\
-#END
-body
-#END
+printf '%b' 'cat \x3c\x3c\\\n#END\nbody\n#END\n' | $[ENV.SH]
 
 ## stdout-json: ""
 ## status: 2
