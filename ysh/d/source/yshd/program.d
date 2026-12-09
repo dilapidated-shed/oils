@@ -151,7 +151,7 @@ class YshCommand {
 }
 
 private enum ConditionKind { word, unary, binary, negate, conjunction, disjunction }
-private enum QuoteContext { doubleQuoted, hereDocument, plugin }
+private enum QuoteContext { doubleQuoted, parameter, hereDocument, plugin }
 private enum WordUse { argument, command, assignmentBuiltin }
 private enum TildeMode { leading, assignment, literal }
 
@@ -250,9 +250,10 @@ private Token nextCommandToken(Lexer lexer, SpliceSyntax spliceSyntax, string so
         // A parameter argument has its own lexical mode. Its literal pipes,
         // redirects and parentheses are not enclosing command operators.
         try {
-            auto close = ProgramParser.substitutionClose(source, token.offset + 1, '{', '}');
+            auto close = lexer.bracedParameterClose(token.offset + 1, false, &spliceSyntax);
             lexer.skipScalarExpansion(close + 1);
         }
+        catch (ExpressionHereDocumentError error) { throw error; }
         catch (YshError error) {
             lexer.previewParameterCapture(token.offset + 2, false, &spliceSyntax);
             lexer.skipScalarExpansion(source.length);
@@ -648,6 +649,135 @@ package size_t scanQuotedCommand(string source, size_t start, ShellOptions optio
         if (cursor.afterNewline) newlineErrorOffset = cursor.offset;
         throw error;
     }
+}
+
+// Simple operands can be scanned without constructing a word lexer. Hand
+// off as soon as a quote, escape, subscript, or parenthesized part can hide
+// a brace from this scan.
+private size_t plainParameterClose(string source, size_t position) {
+    int depth = 1;
+    for (; position < source.length; ++position) {
+        switch (source[position]) {
+        case '{': ++depth; break;
+        case '}':
+            if (--depth == 0) return position;
+            break;
+        case '(': case '[': case '"': case '\'': case '`': case '\\':
+            return size_t.max;
+        default: break;
+        }
+    }
+    return size_t.max;
+}
+
+// Braced parameters have their own word grammar. A command inside an
+// operand owns every byte up to its closing parenthesis.
+package size_t parameterExpansionClose(string source, size_t openOffset, bool quoted,
+        ShellOptions options, const SpliceSyntax* spliceSyntax, HereDocumentPolicy policy,
+        HereDocumentPreview preview, CaptureBoundaries captures = null,
+        size_t* newlineErrorOffset = null) {
+    auto operand = openOffset + 1;
+    const plainClose = plainParameterClose(source, operand);
+    if (plainClose != size_t.max) return plainClose;
+    if (operand + 1 < source.length && "!#".indexOf(source[operand]) >= 0 &&
+            source[operand + 1] != '}') ++operand;
+    if (operand < source.length && ProgramParser.asciiIdentifierContinue(source[operand])) {
+        do { ++operand; }
+        while (operand < source.length && ProgramParser.asciiIdentifierContinue(source[operand]));
+    } else if (operand < source.length && "@*?-$!#".indexOf(source[operand]) >= 0) ++operand;
+    if (operand < source.length && source[operand] == '[')
+        operand = ProgramParser.substitutionClose(source, operand, '[', ']') + 1;
+    auto test = ProgramParser.parameterTest(source[operand .. $]);
+    const transform = operand < source.length && "#%/".indexOf(source[operand]) >= 0;
+    if (!test.operation && !transform)
+        return ProgramParser.substitutionClose(source, openOffset, '{', '}');
+    if (transform) ++operand;
+    else operand += test.colon ? 2 : 1;
+
+    size_t commandEnd(size_t commandStart) {
+        SyntaxCursor cursor;
+        try return commandFragmentClose(source, commandStart, options, spliceSyntax,
+            newlineErrorOffset is null ? null : &cursor, preview, 0, policy, captures, null, true) + 1;
+        catch (ExpressionHereDocumentError error) {
+            if (newlineErrorOffset !is null && cursor.afterNewline) *newlineErrorOffset = cursor.offset;
+            throw error;
+        }
+    }
+
+    int depth = 1;
+    if (!quoted || transform) {
+        auto lexer = new Lexer(source, true, operand, false, options, [], 0, true,
+            ParameterWordMode.argument, preview, policy);
+        lexer.captureBoundaries = captures;
+        const syntax = spliceSyntax !is null ? *spliceSyntax : options is null ? SpliceSyntax.init : options.spliceSyntax();
+        for (;;) {
+            bool inArm = lexer.inExtendedGlobArm;
+            Token token;
+            try token = nextCommandToken(lexer, syntax, source);
+            catch (ExpressionHereDocumentError error) {
+                if (newlineErrorOffset !is null && lexer.newlineErrorOffset)
+                    *newlineErrorOffset = lexer.newlineErrorOffset;
+                throw error;
+            }
+            if (token.kind == TokenKind.eof) break;
+            if (isProcessSubstitution(token.kind)) {
+                lexer.skipScalarExpansion(commandEnd(token.offset + 2));
+            } else if (token.kind == TokenKind.dollar && lexer.offset == token.offset + 1 &&
+                    source[lexer.offset .. $].startsWith("(")) {
+                const open = lexer.offset;
+                lexer.skipScalarExpansion(source[open .. $].startsWith("((")
+                    ? shellArithmeticEnd(source, open) : commandEnd(open + 1));
+            } else if (token.kind == TokenKind.dollar && lexer.offset == token.offset + 1 &&
+                    source[lexer.offset .. $].startsWith("[")) {
+                lexer.skipScalarExpansion(ProgramParser.substitutionClose(source, lexer.offset, '[', ']') + 1);
+            } else if (token.kind == TokenKind.name && !inArm) {
+                foreach (i, ch; token.text) {
+                    if (ch == '{') ++depth;
+                    else if (ch == '}' && --depth == 0) return token.offset + i;
+                }
+            }
+        }
+    } else {
+        // A double-quoted test operand has no process substitution of its
+        // own, but a nested parameter can switch to an unquoted pattern.
+        for (auto position = operand; position < source.length;) {
+            auto ch = source[position];
+            if (ch == '\\') { position += 2; continue; }
+            if (ch == '$' && position + 1 < source.length) {
+                switch (source[position + 1]) {
+                case '{':
+                    position = parameterExpansionClose(source, position + 1, true, options,
+                        spliceSyntax, policy, preview, captures, newlineErrorOffset) + 1;
+                    continue;
+                case '(':
+                    position = source[position + 1 .. $].startsWith("((")
+                        ? shellArithmeticEnd(source, position + 1) : commandEnd(position + 2);
+                    continue;
+                case '[':
+                    position = ProgramParser.substitutionClose(source, position + 1, '[', ']') + 1;
+                    continue;
+                default: break;
+                }
+            }
+            if (ch == '"' || source[position .. $].startsWith("$'")) {
+                auto lexer = new Lexer(source, true, position, false, options, [], 0, true,
+                    ParameterWordMode.argument, preview, policy);
+                lexer.captureBoundaries = captures;
+                try lexer.next(spliceSyntax);
+                catch (ExpressionHereDocumentError error) {
+                    if (newlineErrorOffset !is null && lexer.newlineErrorOffset)
+                        *newlineErrorOffset = lexer.newlineErrorOffset;
+                    throw error;
+                }
+                position = lexer.offset;
+                continue;
+            }
+            if (ch == '{') ++depth;
+            else if (ch == '}' && --depth == 0) return position;
+            ++position;
+        }
+    }
+    throw new LexError("Unterminated braced parameter");
 }
 
 unittest {
@@ -6059,6 +6189,7 @@ class ProgramParser {
     private string evaluateDoubleQuoted(string content, Memory mem,
             QuoteContext context = QuoteContext.doubleQuoted, ShellWord* word = null) {
         bool plugin = context == QuoteContext.plugin;
+        bool parameterOperand = context == QuoteContext.parameter;
         string result;
         bool scalarPart, arrayPart;
         void appendArray(string[] elements) {
@@ -6068,6 +6199,12 @@ class ProgramParser {
             scalarPart = false;
             arrayPart = true;
         }
+        void appendFragments(ShellWord fragments) {
+            foreach (fragment; fragments.fragments) {
+                if (fragment.arrayPart) appendArray(fragment.elements);
+                else { scalarPart = true; result ~= fragment.text; }
+            }
+        }
         size_t position;
         while (position < content.length) {
             auto ch = content[position];
@@ -6076,7 +6213,8 @@ class ProgramParser {
                 if (next == '\n') { position += 2; continue; }
                 scalarPart = true;
                 if (next == '$' || next == '`' || next == '\\' ||
-                        (context == QuoteContext.doubleQuoted && next == '"')) {
+                        ((context == QuoteContext.doubleQuoted || parameterOperand) && next == '"') ||
+                        (parameterOperand && next == '}')) {
                     result ~= next;
                     position += 2;
                     continue;
@@ -6085,6 +6223,26 @@ class ProgramParser {
                     throw new ParseError("Invalid char escape in double quoted string");
                 result ~= ch;
                 ++position;
+                continue;
+            }
+
+            if (parameterOperand && (ch == '"' || content[position .. $].startsWith("$'"))) {
+                auto lexer = new Lexer(content, true, position, false, parserOptions_, [], 0, true,
+                    ParameterWordMode.argument, documentPreview_, hereDocumentPolicy_);
+                lexer.captureBoundaries = captureBoundaries_;
+                auto token = lexer.next(&spliceSyntax_);
+                if (token.kind == TokenKind.stringValue) {
+                    result ~= token.text;
+                    scalarPart = true;
+                } else if (word is null) {
+                    result ~= evaluateDoubleQuoted(token.text, mem);
+                    scalarPart = true;
+                } else {
+                    ShellWord nested;
+                    evaluateDoubleQuoted(token.text, mem, QuoteContext.doubleQuoted, &nested);
+                    appendFragments(nested);
+                }
+                position = lexer.offset;
                 continue;
             }
 
@@ -6120,7 +6278,9 @@ class ProgramParser {
             if (ch == '$' && position + 1 < content.length &&
                     content[position + 1] == '{') {
                 size_t close;
-                try close = substitutionClose(content, position + 1, '{', '}');
+                try close = parameterExpansionClose(content, position + 1, true, parserOptions_,
+                    &spliceSyntax_, hereDocumentPolicy_, documentPreview_, captureBoundaries_);
+                catch (ExpressionHereDocumentError error) { throw error; }
                 catch (YshError error) {
                     if (documentPreview_ !is null && hereDocumentPolicy_ == HereDocumentPolicy.disallow)
                         previewIncompleteParameter(content[position + 2 .. $], true, parserOptions_,
@@ -6135,10 +6295,7 @@ class ProgramParser {
                     auto text = evaluateBracedParameter(parameter, mem, true,
                         word is null ? null : &expansion);
                     if (expansion.selected && word !is null) {
-                        foreach (fragment; expansion.word.fragments) {
-                            if (fragment.arrayPart) appendArray(fragment.elements);
-                            else { scalarPart = true; result ~= fragment.text; }
-                        }
+                        appendFragments(expansion.word);
                     } else {
                         scalarPart = true;
                         result ~= text;
@@ -6629,7 +6786,7 @@ class ProgramParser {
             bool quoted, string name, ParameterDefault* expansion, void delegate(string) assignValue = null) {
         if (!quoted) readParameterDefault(test.argument, null, true);
         if (syntaxOnly_) {
-            if (quoted) evaluateDoubleQuoted(test.argument, null);
+            if (quoted) evaluateDoubleQuoted(test.argument, null, QuoteContext.parameter);
             return "";
         }
         bool useArgument = !operand.defined || (test.colon && !operand.text.length);
@@ -6649,7 +6806,7 @@ class ProgramParser {
         }
 
         ShellWord argument;
-        if (quoted) evaluateDoubleQuoted(test.argument, mem, QuoteContext.doubleQuoted, &argument);
+        if (quoted) evaluateDoubleQuoted(test.argument, mem, QuoteContext.parameter, &argument);
         else argument = readParameterDefault(test.argument, mem, false);
         // The reference evaluates all argument parts before refusing a glob.
         if (argument.hasExtendedGlob) throw new FatalRuntimeError("Extended glob not allowed in this word");

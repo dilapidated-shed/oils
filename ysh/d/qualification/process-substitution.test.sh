@@ -175,3 +175,97 @@ ABC
 abc
 ## END
 ## stderr-json: ""
+
+#### parameter defaults and alternates start only the selected substitutions
+
+var present = 'present'
+cat ${proc_sub_unused:-<(printf '%s\n' default)}
+cat ${present:+<(printf '%s\n' alternate)}
+write -- ${present:-<(touch unused-child)}
+write -- X${proc_sub_unused:+<(touch unused-child)}Y
+test ! -e unused-child
+
+## STDOUT:
+default
+alternate
+present
+XY
+## END
+## stderr-json: ""
+
+#### a parameter default can provide the path for an output redirection
+
+printf '%s\n' abc > ${proc_sub_unused:->(tr a-z A-Z)}
+
+## stdout: ABC
+## stderr-json: ""
+
+#### a parameter assignment keeps the path available to later substitutions
+
+proc load (unused, path) {
+  cat "$path"
+}
+load ${saved_descriptor:=<(printf '%s\n' shared)} <(cat "$saved_descriptor")
+
+## stdout: shared
+## stderr-json: ""
+
+#### double-quoted defaults and escaped openers preserve literal text
+
+write -- "${proc_sub_unused:-<(touch quoted-child)}"
+write -- "${proc_sub_unused:-<(printf 'x)}"
+write -- ${proc_sub_unused:-\<(escaped-child\)}
+test ! -e quoted-child
+
+## STDOUT:
+<(touch quoted-child)
+<(printf 'x)
+<(escaped-child)
+## END
+## stderr-json: ""
+
+#### pattern removal and replacement still expand process substitutions inside double quotes
+
+var selected = 'word'
+write -- "${selected#<(touch pattern-child)}"
+test -e pattern-child
+cat "${selected/word/<(printf '%s\n' replacement)}"
+
+## STDOUT:
+word
+replacement
+## END
+## stderr-json: ""
+
+#### parameter boundaries respect comments and here-documents in substituted commands
+
+cat ${proc_sub_unused:-<(cat <<'PROC_EOF' # } )
+} )
+PROC_EOF
+)}
+var selected = 'word'
+cat "${selected/word/<(cat <<'PROC_EOF'
+quoted } )
+PROC_EOF
+)}"
+cat "${proc_sub_unused:-"${selected/word/<(cat <<'PROC_EOF'
+nested " } )
+PROC_EOF
+)}"}"
+
+## STDOUT:
+} )
+quoted } )
+nested " } )
+## END
+## stderr-json: ""
+
+#### malformed unselected process substitutions fail parsing without side effects
+
+shopt --unset errexit
+$[ENV.SH] -c 'var found = "found"; write -- ${found:-<(touch malformed-marker; var bad = )}' 2>/dev/null
+write -- status=$?
+test ! -e malformed-marker
+
+## stdout: status=2
+## stderr-json: ""
