@@ -26,6 +26,22 @@ version (unittest) {
     import yshd.value : YshError;
 
     unittest {
+        import yshd.value : FatalRuntimeError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        enum source = "readonly first=(one 'two words') no_value second=([3]=three)\n" ~
+            "builtin readonly -A mapping=([key-with-!]=named)\n" ~
+            "export shown=(visible)\n";
+        parseProgram(source, mem.returnMode, mem.options);
+        executeProgram(source, mem);
+        auto first = mem.getCell("first");
+        assert(first.readOnly && first.value.shellContainer.find("1").stringValue == "two words");
+        assert(mem.getCell("second").value.shellContainer.find("3").stringValue == "three");
+        assert(mem.getCell("mapping").value.shellContainer.find("key-with-!").stringValue == "named");
+        assert(mem.getCell("shown").exported && mem.getCell("shown").value.shellContainer.find("0").stringValue == "visible");
+        assertThrown!FatalRuntimeError(executeProgram("no_value=changed", mem));
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         mem.options.set("ysh:all", true);
         executeProgram(`

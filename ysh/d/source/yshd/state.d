@@ -1,7 +1,6 @@
 module yshd.state;
 
 import std.format : format;
-import std.process : environment;
 import std.stdio : File, stderr, stdin, stdout;
 
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, FatalRuntimeError, UnsetVariableError, YshPlace, StructuredError;
@@ -13,6 +12,7 @@ import yshd.jobs : JobTable;
 import yshd.process : ProcessSubstitutionScope;
 import yshd.history : CommandHistory;
 import yshd.trace : TraceState;
+import yshd.crash_dump : CrashDump;
 import yshd.command_lookup : SearchPath;
 import yshd.help : HelpBuiltin;
 import yshd.help_resources : EmbeddedResourceLoader;
@@ -22,6 +22,7 @@ import yshd.hay : HayState;
 
 enum ReturnMode { shell, functionValue, procValue }
 enum NameRefFlag { unchanged, set, clear }
+enum DeclarationScope { reading, local, global }
 
 public import yshd.value : RegexMatch;
 
@@ -32,6 +33,7 @@ struct SourcePosition {
     size_t column;
     size_t length = 1;
     bool pathLabel;
+    bool lineHasNewline;
 }
 
 /// A compressed span in a derived source. Positions after the replacement
@@ -213,6 +215,15 @@ class ShellArgumentFrame {
 
     BigInt count() { return BigInt(words.length) - shifted; }
 
+    Value crashSnapshot() const {
+        Value[] original;
+        foreach (word; words) original ~= Value.str(word);
+        auto result = new YshDict();
+        result.set("argv", Value.list(original));
+        result.set("num_shifted", Value.integer(cast(BigInt)shifted));
+        return Value.dictRef(result);
+    }
+
     int shift(BigInt amount) {
         auto next = shifted + amount;
         if (next > words.length) return 1;
@@ -250,7 +261,22 @@ class ShellArgumentFrame {
 class Memory {
     CompletionSpec[string] completionSpecs;
     CompletionOptions completionOptions;
-    HelpBuiltin helpBuiltin;
+    private HelpBuiltin helpBuiltin_;
+
+    @property HelpBuiltin helpBuiltin() { return helpBuiltin_; }
+    @property void helpBuiltin(HelpBuiltin value) {
+        helpBuiltin_ = value;
+        if (builtins !is null) installVersionVariables();
+    }
+
+    private void installVersionVariables() {
+        auto versionValue = Value.str(helpBuiltin_.originalVersion);
+        auto reflected = "__builtins__" in builtins.cells;
+        foreach (name; ["OIL_VERSION", "OILS_VERSION"]) {
+            builtins.cells[name] = new Cell(versionValue);
+            if (reflected !is null) (*reflected).value.objectValue.properties.set(name, versionValue);
+        }
+    }
     SearchPath searchPath;
     private YshDict environmentDefaults;
     private YshDict initialEnvironment;
@@ -376,6 +402,7 @@ class Memory {
         if (start) firstLinePrefix = "";
         auto end = offset;
         while (end < source.length && source[end] != '\n') ++end;
+        result.lineHasNewline = end < source.length;
         result.lineText = source[start .. end];
         if (firstLinePrefix.length) result.lineText = firstLinePrefix ~ result.lineText;
         result.column = firstLinePrefix.length + offset - start;
@@ -392,6 +419,7 @@ class Memory {
     YshDict[] contextStack;
     ShellOptions options;
     TraceState trace;
+    CrashDump crashDump;
     @property bool errexit() const { return options.get("errexit"); }
     @property void errexit(bool enabled) { options.set("errexit", enabled); }
     @property bool nounset() const { return options.get("nounset"); }
@@ -406,6 +434,51 @@ class Memory {
     string workingDirectory;
     DirectoryStack directoryStack;
     private ShellArgumentFrame currentShellArguments;
+    private ShellArgumentFrame[] argumentStack;
+
+    ShellArgumentFrame pushShellArguments(string[] arguments) {
+        auto previous = shellArgumentFrame;
+        if (crashDump !is null) argumentStack ~= previous;
+        currentShellArguments = new ShellArgumentFrame(arguments);
+        return previous;
+    }
+
+    void popShellArguments(ShellArgumentFrame previous) {
+        if (crashDump !is null) {
+            assert(argumentStack.length && argumentStack[$ - 1] is previous);
+            --argumentStack.length;
+        }
+        currentShellArguments = previous;
+    }
+
+    Value crashArguments() {
+        Value[] result;
+        foreach (frame; argumentStack) result ~= frame.crashSnapshot();
+        result ~= shellArgumentFrame.crashSnapshot();
+        return Value.list(result);
+    }
+
+    Value crashVariables() {
+        Value[] result;
+        foreach (index, frame; frameStack) {
+            if (index == 0) frame = globalFrame;
+            auto location = new YshDict();
+            foreach (name, cell; frame.cells) {
+                auto record = new YshDict();
+                string flags;
+                if (cell.exported) flags ~= 'x';
+                if (cell.readOnly) flags ~= 'r';
+                if (flags.length) record.set("flags", Value.str(flags));
+                if (cell.shellUndefined) record.set("val", Value.nullValue());
+                else if (cell.value.kind == ValueKind.stringValue || cell.value.kind == ValueKind.bashArrayValue ||
+                         cell.value.kind == ValueKind.bashAssocValue)
+                    record.set("val", cell.value);
+                location.set(name, Value.dictRef(record));
+            }
+            result ~= Value.dictRef(location);
+        }
+        return Value.list(result);
+    }
 
     @property ShellArgumentFrame shellArgumentFrame() {
         if (currentShellArguments is null) currentShellArguments = new ShellArgumentFrame([]);
@@ -632,8 +705,23 @@ class Memory {
         // The base properties supply shell configuration. Prefix bindings
         // create a new Obj whose prototype is the previous ENV.
         initialEnvironment = new YshDict();
-        foreach (name, value; environment.toAA()) {
-            initialEnvironment.set(name, Value.str(value));
+        version (Posix) {
+            import core.sys.posix.unistd : environ;
+            import std.string : fromStringz, indexOf;
+            // Preserve the order of the parent's environment vector, as
+            // the native reference does when it builds its initial dict.
+            const entries = environ;
+            for (size_t i; entries !is null && entries[i] !is null; ++i) {
+                auto pair = entries[i].fromStringz();
+                const equals = pair.indexOf('=');
+                if (equals < 0) continue;
+                auto copy = pair.idup;
+                initialEnvironment.set(copy[0 .. equals], Value.str(copy[equals + 1 .. $]));
+            }
+        } else {
+            import std.process : environment;
+            foreach (name, value; environment.toAA())
+                initialEnvironment.set(name, Value.str(value));
         }
         activeEnvironment = new YshObject(null, initialEnvironment);
         environmentCell = new Cell(Value.object(activeEnvironment));
@@ -648,6 +736,7 @@ class Memory {
         globalFrame.cells.set("INFINITY", new Cell(Value.floating(double.infinity)));
         import yshd.expr : builtinNamespaces, builtinFunctionNames, builtinFunctionValue;
         builtins = new BuiltinRegistry();
+        installVersionVariables();
         builtins.cells["__defaults__"] = new Cell(Value.dictRef(environmentDefaults));
         builtins.cells["LIB_OSH"] = new Cell(Value.str("///osh"));
         builtins.cells["LIB_YSH"] = new Cell(Value.str("///ysh"));
@@ -866,9 +955,11 @@ class Memory {
         }
     }
 
-    string[string] childEnvironment() {
-        string[string] result;
-        auto set = (string name, string value) { result[name] = value; };
+    YshDict childEnvironment() {
+        // In GetEnv, later overlays replace values at their first insertion
+        // position. Keep that position all the way to the execve vector.
+        auto result = new YshDict;
+        auto set = (string name, string value) { result.set(name, Value.str(value)); };
         const useEnvObject = options.get("env_obj");
         if (!shellEnvironmentInitialized) visitEnvironmentStrings(baseEnvironment, set);
         visitExportedStrings(set);
@@ -1014,6 +1105,8 @@ class Memory {
         auto cell = getShellCell(name);
         if (cell !is null) {
             if (cell.value.kind == ValueKind.bashArrayValue || cell.value.kind == ValueKind.bashAssocValue) {
+                if (options.get("strict_array"))
+                    throw new FatalRuntimeError("Array '" ~ name ~ "' can't be referred to as a scalar (without @ or *)");
                 if (auto first = cell.value.shellContainer.find("0")) return first.stringValue;
                 if (nounset) throw new UnsetVariableError("Undefined shell array element 0");
                 return "";
@@ -1112,8 +1205,8 @@ class Memory {
         cell.store(value);
     }
 
-    Cell getShellDeclarationCell(string name, NameRefFlag flag) {
-        auto frame = currentFrame;
+    Cell getShellDeclarationCell(string name, NameRefFlag flag, bool globalScope = false) {
+        auto frame = globalScope ? globalFrame : currentFrame;
         return resolveShellDeclaration(name, frame, flag);
     }
 
@@ -1124,8 +1217,8 @@ class Memory {
     }
 
     void declareShellLocal(string name, scope Value* value, NameRefFlag flag,
-            bool readOnly, bool exported) {
-        auto frame = currentFrame;
+            char readOnly, char exported, bool globalScope = false) {
+        auto frame = globalScope ? globalFrame : currentFrame;
         auto target = name;
         auto cell = resolveShellDeclaration(target, frame, flag);
         bool newCell = cell is null;
@@ -1139,9 +1232,36 @@ class Memory {
         else if (nameRef && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue)
             throw new FatalRuntimeError("nameref must be a string");
         cell.nameRef = nameRef;
-        cell.readOnly |= readOnly;
-        cell.exported |= exported;
+        if (readOnly) cell.readOnly = readOnly == '-';
+        if (exported) cell.exported = exported == '-';
         if (newCell) frame.cells.set(target, cell);
+    }
+
+    private Frame[] declarationFrames(DeclarationScope scope_) {
+        final switch (scope_) {
+        case DeclarationScope.reading:
+            if (options.get("dynamic_scope")) return frameStack;
+            return atTopLevel() ? frameStack : [globalFrame, currentFrame];
+        case DeclarationScope.local:
+            return frameStack[$ - 1 .. $];
+        case DeclarationScope.global:
+            return frameStack[0 .. 1];
+        }
+    }
+
+    Cell printableDeclaration(string name, DeclarationScope scope_) {
+        foreach_reverse (frame; declarationFrames(scope_)) {
+            Frame found;
+            if (auto cell = lookupFrame(frame, name, false, found)) return cell;
+        }
+        return null;
+    }
+
+    Cell[string] printableDeclarations(DeclarationScope scope_) {
+        Cell[string] cells;
+        foreach (frame; declarationFrames(scope_))
+            foreach (name, cell; frame.cells) cells[name] = cell;
+        return cells;
     }
 
     Cell getShellAssignmentCell(string name) {
@@ -1321,7 +1441,7 @@ class Memory {
 
 unittest {
     auto mem = new Memory();
-    mem.declareShellLocal("alias_name", null, NameRefFlag.set, false, false);
+    mem.declareShellLocal("alias_name", null, NameRefFlag.set, '\0', '\0');
     auto holder = mem.rawCell("alias_name");
     bool rejected;
     try {
@@ -1334,8 +1454,8 @@ unittest {
     mem.setShellVar("alias_name", Value.str("created"));
     assert(mem.getGlobal("target").stringValue == "created");
 
-    mem.declareShellLocal("bare", null, NameRefFlag.set, false, false);
-    mem.declareShellLocal("bare", null, NameRefFlag.clear, false, false);
+    mem.declareShellLocal("bare", null, NameRefFlag.set, '\0', '\0');
+    mem.declareShellLocal("bare", null, NameRefFlag.clear, '\0', '\0');
     mem.setGlobal("bare", Value.str("initialized by setglobal"));
     assert(mem.wordVariable("bare") == "initialized by setglobal");
 }

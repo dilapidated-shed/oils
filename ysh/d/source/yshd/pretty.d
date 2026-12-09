@@ -224,13 +224,14 @@ private class ValueEncoder {
             return shellArray(value);
         case ValueKind.eggexValue:
             return text(format("<Eggex 0x%x>", cast(size_t)cast(void*)value.regexValue));
+        case ValueKind.expressionValue:
+        case ValueKind.commandValue:
+            return text(format("<%s 0x%x>", kindName(value), cast(size_t)cast(void*)value.callableValue));
         case ValueKind.sliceValue:
         case ValueKind.functionValue:
         case ValueKind.procValue:
         case ValueKind.placeValue:
         case ValueKind.matchValue:
-        case ValueKind.expressionValue:
-        case ValueKind.commandValue:
         case ValueKind.builtinFunctionValue:
         case ValueKind.builtinProcValue:
         case ValueKind.boundFunctionValue:

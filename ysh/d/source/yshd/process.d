@@ -9,7 +9,7 @@ import std.exception : ErrnoException;
 
 import yshd.state : Memory, ReturnMode;
 import yshd.func_proc : ProcReturn;
-import yshd.value : FatalRuntimeError, InterpreterFailure, YshError;
+import yshd.value : FatalRuntimeError, InterpreterFailure, YshError, YshDict;
 import yshd.program : ShellExit, Errexit;
 import yshd.trace : TraceScope, TraceProcessKind;
 import yshd.jobs : Job, JobTable, ChildState, ForegroundChild;
@@ -43,6 +43,7 @@ void reportChildSignal(int rawStatus, Memory mem) {
 /// Root $$ remains the original shell PID, independently of the OS child PID.
 private void prepareSubProgram(Memory mem, bool separateGroup = false) {
     mem.trace.newProcess(getpid());
+    if (mem.crashDump !is null) mem.crashDump.reset();
     auto ownsAllChildren = mem.jobs.ownsAllChildren;
     auto terminal = mem.jobs.terminal;
     mem.jobs = new JobTable();
@@ -168,6 +169,7 @@ private int evaluateChild(string source, Memory mem,
     mem.outputFile.flush();
     mem.errorFile.flush();
     mem.trace.writeProcessMetrics(mem);
+    if (mem.crashDump !is null) mem.crashDump.write(mem, status);
     return status;
 }
 
@@ -582,6 +584,7 @@ SourceCapture captureSource(string source, Memory mem,
             mem.outputFile.flush();
             mem.errorFile.flush();
             mem.trace.writeProcessMetrics(mem);
+            if (mem.crashDump !is null) mem.crashDump.write(mem, status);
             _exit(status);
         }
         auto tracked = mem.jobs.registerForeground(child);
@@ -641,7 +644,7 @@ string captureSourceOutput(string source, Memory mem,
 }
 
 private int launchExternal(string[] argv, File input, File output,
-        File errors, string[string] childEnvironment, bool replaceProcess = false,
+        File errors, YshDict childEnvironment, bool replaceProcess = false,
         bool useDefaultPath = false, int[int] extraDescriptors = null,
         bool hasArgumentZero = false, string argumentZero = "", bool explicitExec = false,
         string resolvedPath = "", JobTerminal terminal = null, ForegroundLaunch* gate = null,
@@ -658,8 +661,9 @@ private int launchExternal(string[] argv, File input, File output,
             arguments ~= toStringz(index == 0 && hasArgumentZero ? argumentZero : word);
         arguments ~= null;
         const(char)*[] environment;
+        environment.reserve(childEnvironment.length + 1);
         foreach (name, value; childEnvironment)
-            environment ~= toStringz(name ~ "=" ~ value);
+            environment ~= toStringz(name ~ "=" ~ value.stringValue);
         environment ~= null;
         string[] paths = [resolvedPath];
         if (output.isOpen) output.flush();

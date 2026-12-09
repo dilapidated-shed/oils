@@ -8,8 +8,13 @@ import yshd.options : SpliceSyntax;
 import yshd.program : executeProcedureBody;
 import yshd.trace : TraceScope;
 import yshd.debug_frame : DebugScope;
-import yshd.state : Frame, Memory, ReturnMode, BuiltinRegistry;
-import yshd.value : Value, ValueKind, YshDict, YshError, YshTypeError;
+import yshd.state : Frame, Memory, ReturnMode, BuiltinRegistry, SourcePosition;
+import yshd.value : Value, ValueKind, YshDict, YshError, YshTypeError, FatalRuntimeError;
+
+private void requireProcedureStatus(Memory mem) {
+    if (mem.errexitSuppression && mem.options.get("strict_errexit"))
+        throw new FatalRuntimeError("Can't run functions or procs while errexit is disabled (OILS-ERR-301)");
+}
 
 /// value.BuiltinProc has command arguments and status, distinct from Func.
 abstract class YshBuiltinProc {
@@ -31,6 +36,7 @@ bool invokeProcedure(Value callable, string[] words, Memory mem,
     if (invokedName.length) mem.trace.commandArgv = [invokedName] ~ words;
     scope (exit) mem.trace.commandArgv = savedArgv;
     if (callable.kind == ValueKind.builtinProcValue) {
+        requireProcedureStatus(mem);
         (cast(YshBuiltinProc)callable.callableValue).invoke(words, mem, arguments, self);
         return true;
     }
@@ -264,6 +270,8 @@ struct ProcDocumentation {
 class YshProc {
     string name;
     ProcDocumentation documentation;
+    string shellFunctionSource;
+    SourcePosition shellFunctionSite;
     private string definitionLabel;
     bool shellCompatible;
     Frame moduleFrame;
@@ -286,6 +294,11 @@ class YshProc {
     bool[] namedHasDefaults;
     Value blockDefault;
     bool hasBlockDefault;
+
+    string renderShellFunction() const {
+        return shellFunctionSource.length ? shellFunctionSource :
+            name ~ "() { : \"function body not available\"; }";
+    }
 
     this(string name, string bodySource, Memory definitionMemory,
             bool openSignature = true,
@@ -351,6 +364,7 @@ class YshProc {
     Value invoke(string[] words, Memory callerMemory = null,
             EvaluatedArguments arguments = EvaluatedArguments.init) {
         auto memory = callerMemory is null ? new Memory() : callerMemory;
+        requireProcedureStatus(memory);
         auto debugSite = DebugScope(memory, memory.currentCommandLocation, name, definitionLabel);
         if (shellCompatible) {
             if (arguments.positional.length || (arguments.named !is null && arguments.named.length) || arguments.hasBlock)
@@ -464,10 +478,8 @@ class YshProc {
         assert(memory !is null);
         auto previousGlobal = memory.setActiveGlobalFrame(moduleFrame);
         auto previousBuiltins = memory.builtins;
-        auto previousArguments = memory.shellArgumentFrame;
         auto previousMode = memory.returnMode;
-        import yshd.state : ShellArgumentFrame;
-        memory.shellArgumentFrame = new ShellArgumentFrame(words);
+        auto previousArguments = memory.pushShellArguments(words);
         memory.builtins = builtins;
         memory.returnMode = ReturnMode.procValue;
         import yshd.options : ShellOptions;
@@ -479,7 +491,7 @@ class YshProc {
             memory.popFrame();
             memory.setActiveGlobalFrame(previousGlobal);
             memory.builtins = previousBuiltins;
-            memory.shellArgumentFrame = previousArguments;
+            memory.popShellArguments(previousArguments);
             memory.returnMode = previousMode;
         }
         try { executeProcedureBody(bodySource, memory, attributeScope, multiline, &spliceSyntax_, hereDocumentPolicy_); }

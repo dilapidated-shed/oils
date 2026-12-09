@@ -28,11 +28,12 @@ import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumen
 import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput,
     ProcessSubstitutionScope;
 import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag,
-    SourceGap, SourcePosition, isDebugShellArray;
+    DeclarationScope, SourceGap, SourcePosition, isDebugShellArray;
 import yshd.source_report : formatSourceDiagnostic;
+import yshd.crash_dump : recordCrash;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.trace : TraceScope, maybeShellQuote;
-import yshd.completion : CompletionSpec, CompletionRequest, CompletionOptions;
+import yshd.completion : CompletionSpec, CompletionRequest, CompletionOptions, CompletionAction;
 import yshd.var_check : VariableChecker, DefinitionKind;
 import yshd.eval_scope : EvalOptions, withEvalBindings;
 import yshd.dirs : setDirectory, popDirectory, physicalDirectory, runDirectoryBuiltin;
@@ -59,6 +60,8 @@ private struct ShellFunctionDefinition {
     string body;
     ProcDocumentation documentation;
     size_t endOffset;
+    size_t nameOffset;
+    string reflectionSource;
     HereDocument[] pendingDocuments;
 }
 
@@ -104,6 +107,26 @@ private bool isRedirectOperator(TokenKind kind) {
 
 private bool isProcessSubstitution(TokenKind kind) {
     return kind == TokenKind.processSubIn || kind == TokenKind.processSubOut;
+}
+
+private enum commandSubOption = ShellOptions.number("_allow_command_sub");
+private enum processSubOption = ShellOptions.number("_allow_process_sub");
+
+// core/state.py:ctx_AssignBuiltin masks captures only while an assignment
+// builtin's RHS is expanded, independent of the ordinary command status.
+private struct AssignmentCaptureScope {
+    private Memory mem;
+    private size_t[2] options = [commandSubOption, processSubOption];
+
+    this(Memory mem) {
+        if (mem is null || !mem.options.get("strict_errexit")) return;
+        this.mem = mem;
+        mem.options.push(options[], false);
+    }
+
+    ~this() {
+        if (mem !is null) mem.options.pop(options[]);
+    }
 }
 
 // Adjacent opening parentheses are arithmetic only when the matching
@@ -1145,7 +1168,17 @@ class ProgramParser {
         bool hasTyped;
         HistoryWordSpan[] historyWords;
         while (!isEndStatement(current_.kind)) {
-            if (atTypedArguments()) {
+            if (auto initializer = shellArrayInitializerOpen()) {
+                if (hasTyped) throw new ParseError("Unexpected words after typed arguments");
+                auto start = current_.offset;
+                moveTo(initializer);
+                size_t end;
+                // The assignment builtin chooses the index grammar after
+                // its flags and the existing variable type are known.
+                readShellArrayElements(null, false, new YshDict(), 0, &end, false);
+                if (historyTrail_ !is null) historyWords ~= historyWordSpan(start, end);
+                firstWord = false;
+            } else if (atTypedArguments()) {
                 if (hasTyped) throw new ParseError("Unexpected second typed argument list");
                 hasTyped = true;
                 parseCommandArguments();
@@ -1609,18 +1642,31 @@ class ProgramParser {
         if (command.length == 0) throw new YshError("! requires a command");
         parseProgram(command);
         if (syntaxOnly_) return;
+        executeShellCondition(command, mem);
+        mem.lastStatus = mem.lastStatus == 0 ? 1 : 0;
+    }
+
+    // A disabled-errexit construct has its own option view. A permanent
+    // `set -e` or `set +e` inside it still takes effect after this view ends.
+    private void executeShellCondition(string command, Memory mem, bool commandList = false) {
         if (mem.errexit && mem.options.get("strict_errexit")) {
             auto conditional = new ProgramParser(command, true, returnMode_, false,
                 parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
-            auto kind = conditional.manyStatusCommandKind();
+            auto kind = conditional.manyStatusCommandKind(commandList);
             if (kind.length)
                 throw new FatalRuntimeError("Command conditionals should only have one status, not " ~
                     kind ~ " (strict_errexit, OILS-ERR-300)");
         }
+        enum failureOption = ShellOptions.number("errexit");
+        size_t[3] masked = [failureOption, commandSubOption, processSubOption];
+        auto options = mem.options.get("strict_errexit") ? masked[] : masked[0 .. 1];
+        mem.options.push(options, false);
         ++mem.errexitSuppression;
-        scope (exit) --mem.errexitSuppression;
+        scope (exit) {
+            --mem.errexitSuppression;
+            mem.options.pop(options);
+        }
         executeProgram(command, mem);
-        mem.lastStatus = mem.lastStatus == 0 ? 1 : 0;
     }
 
     /// Negation owns shell source, not an expression RHS. In particular, a
@@ -1648,7 +1694,7 @@ class ProgramParser {
     /// pipelines, and accepts Simple, DBracket and DParen commands. Reuse
     /// structural command scanning so pipes in words, substitutions and
     /// compound bodies do not become pipeline stages here.
-    private string manyStatusCommandKind() {
+    private string manyStatusCommandKind(bool commandList = false) {
         auto start = current_.offset;
         auto scanner = commandScannerAt(start);
         Token[] andOr;
@@ -1664,6 +1710,13 @@ class ProgramParser {
             if (!depth && token.kind == TokenKind.pipe) pipeline = true;
             if (!depth && (token.kind == TokenKind.andIf || token.kind == TokenKind.orIf)) andOr ~= token;
             adjustDepth(depth, token);
+        }
+        if (commandList) {
+            Token trailing;
+            do { trailing = scanner.next(); }
+            while (trailing.kind == TokenKind.newline || trailing.kind == TokenKind.semicolon);
+            if (trailing.kind != TokenKind.eof)
+                throw new FatalRuntimeError("strict_errexit only allows a single command. Hint: use 'try'.");
         }
         if (andOr.length) {
             size_t begin;
@@ -1892,10 +1945,8 @@ class ProgramParser {
                     if (previous == TokenKind.andIf && mem.lastStatus != 0) continue;
                     if (previous == TokenKind.orIf && mem.lastStatus == 0) continue;
                 }
-                bool suppress = index + 1 < clauses.length;
-                if (suppress) ++mem.errexitSuppression;
-                scope (exit) { if (suppress) --mem.errexitSuppression; }
-                executeProgram(clause, mem);
+                if (index + 1 < clauses.length) executeShellCondition(clause, mem);
+                else executeProgram(clause, mem);
             }
         }
         consumeStatement();
@@ -2775,6 +2826,8 @@ class ProgramParser {
         auto body = collectBlock();
         auto bodyEnd = lastBlockEnd_;
         definition.documentation = blockDocumentation(source_[bodyStart + 1 .. bodyEnd - 1]);
+        definition.nameOffset = start;
+        if (!isRedirectOperator(current_.kind)) definition.reflectionSource = source_[0 .. bodyEnd];
         if (isRedirectOperator(current_.kind)) {
             auto suffixStart = current_.offset;
             auto scanner = new CommandScanner(source_[suffixStart .. $], returnMode_, parserOptions_, multiline_, false, 0,
@@ -2820,6 +2873,8 @@ class ProgramParser {
             auto functionProc = new YshProc(definition.name, definition.body, mem, true, [], "", ProcSignature.init,
                 true, attributeScope_, multiline_, &spliceSyntax_, hereDocumentPolicy_);
             functionProc.documentation = definition.documentation;
+            functionProc.shellFunctionSource = definition.reflectionSource;
+            functionProc.shellFunctionSite = mem.sourcePosition(source_, start + definition.nameOffset);
             mem.builtins.shellFunctions.set(definition.name, Value.proc(functionProc));
             mem.lastStatus = 0;
         }
@@ -3120,27 +3175,36 @@ class ProgramParser {
     }
 
     private struct ShellDeclarationFlags {
-        ValueKind arrayKind;
-        bool readOnly;
-        bool exported;
+        bool indexed, associative, globalScope;
+        bool printVariables, printFunctionSource, printFunctionNames;
+        char readOnly = '\0';
+        char exported = '\0';
         NameRefFlag nameRef;
 
+        @property ValueKind arrayKind() const {
+            return associative ? ValueKind.bashAssocValue : indexed ? ValueKind.bashArrayValue : ValueKind.nullValue;
+        }
+
+        @property bool queries() const { return printVariables || printFunctionSource || printFunctionNames; }
+
+        @property bool writesGlobal(string command) const { return globalScope && command != "local"; }
+
         bool consume(string word) {
-            if (word == "+n") {
-                nameRef = NameRefFlag.clear;
-                return true;
-            }
-            if (word.length < 2 || word[0] != '-') return false;
+            if (word.length < 2 || (word[0] != '-' && word[0] != '+')) return false;
+            const sign = word[0];
             auto updated = this;
             foreach (flag; word[1 .. $]) {
+                if (sign == '+' && "nrx".indexOf(flag) < 0) return false;
                 switch (flag) {
-                case 'a':
-                    if (updated.arrayKind != ValueKind.bashAssocValue) updated.arrayKind = ValueKind.bashArrayValue;
-                    break;
-                case 'A': updated.arrayKind = ValueKind.bashAssocValue; break;
-                case 'r': updated.readOnly = true; break;
-                case 'x': updated.exported = true; break;
-                case 'n': updated.nameRef = NameRefFlag.set; break;
+                case 'a': updated.indexed = true; break;
+                case 'A': updated.associative = true; break;
+                case 'g': updated.globalScope = true; break;
+                case 'p': updated.printVariables = true; break;
+                case 'f': updated.printFunctionSource = true; break;
+                case 'F': updated.printFunctionNames = true; break;
+                case 'r': updated.readOnly = sign; break;
+                case 'x': updated.exported = sign; break;
+                case 'n': updated.nameRef = sign == '-' ? NameRefFlag.set : NameRefFlag.clear; break;
                 default: return false;
                 }
             }
@@ -3149,11 +3213,12 @@ class ProgramParser {
         }
 
         void applyTo(Memory mem, string name, scope Value* value = null) const {
-            mem.declareShellLocal(name, value, nameRef, readOnly, exported);
+            mem.declareShellLocal(name, value, nameRef, readOnly, exported, globalScope);
         }
     }
 
     private void parseShellDeclare(Memory mem) {
+        auto command = current_.text;
         HistoryWordSpan[] historyWords;
         if (historyTrail_ !is null) historyWords ~= historyWordSpan(current_.offset, lexer_.offset);
         advance();
@@ -3179,7 +3244,9 @@ class ProgramParser {
         }
         auto start = current_.offset;
         size_t end;
-        if (tryRetainedAssignment(mem, &flags, historyTrail_ is null ? null : &end)) {
+        auto assignmentFlags = flags;
+        assignmentFlags.globalScope = flags.writesGlobal(command);
+        if (!flags.queries && tryRetainedAssignment(mem, &assignmentFlags, historyTrail_ is null ? null : &end)) {
             if (historyTrail_ !is null) historyTrail_.words = historyWords ~ historyWordSpan(start, end);
             return;
         }
@@ -3191,7 +3258,7 @@ class ProgramParser {
         }
         if (historyTrail_ !is null) historyTrail_.words = historyWords;
         rejectAssignmentBlock();
-        if (!syntaxOnly_) runShellDeclarations(words, mem, flags, options);
+        if (!syntaxOnly_) runShellDeclarations(command, words, mem, flags, options);
     }
 
     private void rejectAssignmentBlock() {
@@ -3201,7 +3268,95 @@ class ProgramParser {
         if (!syntaxOnly_) throw new FatalRuntimeError("ShAssignment builtins don't accept blocks");
     }
 
-    private void runShellDeclarations(string[] words, Memory mem,
+    private static int printDeclaredFunctions(string command, string[] names, bool printSource, Memory mem) {
+        if (!names.length) {
+            if (printSource) throw new UsageError("'" ~ command ~ "' with -f expects function names");
+            names = mem.builtins.shellFunctions.keys;
+            sort(names);
+            foreach (name; names) mem.outputFile.writeln("declare -f ", name);
+            return 0;
+        }
+        int status;
+        foreach (name; names) {
+            const value = mem.builtins.shellFunctions.find(name);
+            if (value is null || value.kind != ValueKind.procValue) { status = 1; continue; }
+            auto proc = cast(YshProc)value.callableValue;
+            if (mem.options.get("extdebug")) {
+                const site = proc.shellFunctionSite;
+                const file = site.pathLabel ? site.label :
+                    site.label == "[ stdin ]" || site.label == "[ -c flag ]" ? "main" : "?";
+                mem.outputFile.writeln(name, " ", site.line, " ", file);
+            } else mem.outputFile.writeln(printSource ? proc.renderShellFunction() : name);
+        }
+        return status;
+    }
+
+    private static int printDeclaredVariables(string command, string[] names,
+            ShellDeclarationFlags flags, Memory mem) {
+        import yshd.traps : shellQuote;
+        import yshd.value : shellArrayKeys;
+        auto scope_ = DeclarationScope.reading;
+        if (command == "local") {
+            if (flags.globalScope && !mem.atTopLevel()) return 1;
+            scope_ = DeclarationScope.local;
+        } else if (flags.globalScope) scope_ = DeclarationScope.global;
+        bool printAll = !names.length;
+        Cell[string] cells;
+        if (printAll) {
+            cells = mem.printableDeclarations(scope_);
+            names = cells.keys;
+            sort(names);
+        }
+        size_t count;
+        foreach (name; names) {
+            auto cell = printAll ? cells[name] : mem.printableDeclaration(name, scope_);
+            if (cell is null) {
+                mem.writeDiagnostic(formatSourceDiagnostic(mem.currentCommandLocation,
+                    "osh: " ~ command ~ ": " ~ shellQuote(name) ~ " is not defined"));
+                continue;
+            }
+            if (cell.shellUndefined ||
+                    (flags.readOnly && cell.readOnly != (flags.readOnly == '-')) ||
+                    (flags.exported && cell.exported != (flags.exported == '-')) ||
+                    (flags.nameRef != NameRefFlag.unchanged && cell.nameRef != (flags.nameRef == NameRefFlag.set)))
+                continue;
+            const array = cell.value.kind == ValueKind.bashArrayValue;
+            const assoc = cell.value.kind == ValueKind.bashAssocValue;
+            if ((flags.indexed && !array) || (flags.associative && !assoc)) continue;
+            string rhs;
+            if (cell.value.kind == ValueKind.stringValue) rhs = maybeShellQuote(cell.value.stringValue);
+            else if (array || assoc) {
+                auto keys = shellArrayKeys(cell.value);
+                if (assoc) sort(keys);
+                bool sparse;
+                if (array) foreach (index, key; keys) if (key != to!string(index)) {
+                    sparse = true;
+                    break;
+                }
+                string[] elements;
+                foreach (key; keys) {
+                    auto prefix = assoc ? "[" ~ shellQuote(key) ~ "]=" : sparse ? "[" ~ key ~ "]=" : "";
+                    elements ~= prefix ~ maybeShellQuote(cell.value.shellContainer.find(key).stringValue);
+                }
+                rhs = "(" ~ elements.join(" ") ~ ")";
+            } else continue;
+
+            if (flags.printVariables) {
+                string attrs;
+                if (cell.nameRef) attrs ~= 'n';
+                if (cell.readOnly) attrs ~= 'r';
+                if (cell.exported) attrs ~= 'x';
+                if (array) attrs ~= 'a';
+                if (assoc) attrs ~= 'A';
+                mem.outputFile.write("declare -", attrs.length ? attrs : "-", " ");
+            }
+            mem.outputFile.writeln(name, "=", rhs);
+            ++count;
+        }
+        return printAll || count == names.length ? 0 : 1;
+    }
+
+    private void runShellDeclarations(string command, string[] words, Memory mem,
             ShellDeclarationFlags flags = ShellDeclarationFlags.init, bool options = true) {
         if (options) {
             size_t index;
@@ -3209,7 +3364,15 @@ class ProgramParser {
             if (index < words.length && words[index] == "--") ++index;
             words = words[index .. $];
         }
-        if (!words.length) throw new UsageError("Declaration requires an operand");
+        if (flags.printFunctionSource || flags.printFunctionNames) {
+            mem.lastStatus = printDeclaredFunctions(command, words, flags.printFunctionSource, mem);
+            return;
+        }
+        if (flags.printVariables || !words.length) {
+            mem.lastStatus = printDeclaredVariables(command, words, flags, mem);
+            return;
+        }
+        flags.globalScope = flags.writesGlobal(command);
         foreach (word; words) {
             string name, text;
             if (splitTempBinding(word, name, text)) {
@@ -3222,7 +3385,7 @@ class ProgramParser {
                 if (!isShellVariableName(name))
                     throw new UsageError("Invalid shell declaration operand " ~ word);
                 if (flags.arrayKind != ValueKind.nullValue) {
-                    auto cell = mem.getShellDeclarationCell(name, flags.nameRef);
+                    auto cell = mem.getShellDeclarationCell(name, flags.nameRef, flags.globalScope);
                     if (cell is null || cell.value.kind != flags.arrayKind) {
                         auto array = Value.shellArray(new YshDict(), flags.arrayKind == ValueKind.bashAssocValue);
                         flags.applyTo(mem, name, &array);
@@ -3262,7 +3425,7 @@ class ProgramParser {
         import yshd.state : Cell;
         Cell cell;
         if (!syntaxOnly_) {
-            cell = declaration !is null ? mem.getShellDeclarationCell(name, declaration.nameRef)
+            cell = declaration !is null ? mem.getShellDeclarationCell(name, declaration.nameRef, declaration.globalScope)
                 : mem.getShellAssignmentCell(name);
         }
         if (!syntaxOnly_ && append && !indexed && !compound && cell !is null &&
@@ -3282,51 +3445,15 @@ class ProgramParser {
         if (!syntaxOnly_ && append && cell !is null &&
                 (cell.value.kind == ValueKind.bashArrayValue || cell.value.kind == ValueKind.bashAssocValue))
             elements = cell.value.shellContainer.shallowCopy();
+        auto captures = AssignmentCaptureScope(!syntaxOnly_ && declaration !is null ? mem : null);
         moveTo(offset);
         if (compound) {
-            advance(); // (
             long nextIndex;
             if (append && !isAssociative) foreach (key, unused; elements) {
                 auto index = to!long(key);
                 if (index >= nextIndex) nextIndex = index + 1;
             }
-            while (current_.kind != TokenKind.rightParen) {
-                if (current_.kind == TokenKind.eof) throw new ParseError("Unterminated shell array literal");
-                if (current_.kind == TokenKind.newline) { advance(); continue; }
-                string key;
-                if (atInitializerKey()) {
-                    auto keySource = collectBracketedExpression("shell array index");
-                    auto valueOffset = current_.offset + 1;
-                    require(TokenKind.equal, "=");
-                    if (isAssociative) {
-                        auto keyParser = new ProgramParser(keySource, syntaxOnly_, returnMode_, true, parserOptions_,
-                            null, false, false, &spliceSyntax_, true, ParameterWordMode.none, false, null,
-                            hereDocumentPolicy_);
-                        key = keyParser.readAssociativeKey(mem);
-                    } else {
-                        auto arithmetic = parseShellArithmetic(keySource, parserOptions_);
-                        if (!syntaxOnly_) {
-                            import std.bigint : toDecimalString;
-                            nextIndex = to!long(toDecimalString(arithmetic.evaluate(mem)));
-                            if (nextIndex < 0) throw new FatalRuntimeError("Invalid shell array index");
-                        }
-                    }
-                    if (!isAssociative) key = to!string(nextIndex++);
-                    string value;
-                    if (valueOffset < source_.length && !isCommandWhitespace(source_[valueOffset]) &&
-                            current_.kind != TokenKind.rightParen && !isEndStatement(current_.kind))
-                        value = readScalarWord(mem, false, false, false, null, false, null,
-                            isAssociative ? TildeMode.assignment : TildeMode.leading)
-                            .text(syntaxOnly_);
-                    elements.set(key, Value.str(value));
-                } else {
-                    if (isAssociative) throw new ParseError("Associative literal requires [key]=value entries");
-                    auto words = readCommandWord(mem);
-                    if (!syntaxOnly_) foreach (word; words) elements.set(to!string(nextIndex++), Value.str(word));
-                }
-            }
-            if (sourceEnd !is null) *sourceEnd = lexer_.offset;
-            advance(); // )
+            readShellArrayElements(mem, isAssociative, elements, nextIndex, sourceEnd);
             if (declaration !is null) rejectAssignmentBlock();
             if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after array literal");
             if (!syntaxOnly_) assignRetained(Value.shellArray(elements, isAssociative));
@@ -3367,6 +3494,54 @@ class ProgramParser {
         }
         if (!syntaxOnly_) mem.lastStatus = declaration is null && mem.commandSubEpoch != subEpoch ? mem.commandSubLastStatus : 0;
         return true;
+    }
+
+    private void readShellArrayElements(Memory mem, bool isAssociative, YshDict elements,
+            long nextIndex = 0, size_t* sourceEnd = null, bool validateIndex = true) {
+        require(TokenKind.leftParen, "(");
+        while (current_.kind != TokenKind.rightParen) {
+            if (current_.kind == TokenKind.eof) throw new ParseError("Unterminated shell array literal");
+            if (current_.kind == TokenKind.newline) { advance(); continue; }
+            string key;
+            if (atInitializerKey()) {
+                auto keySource = collectBracketedExpression("shell array index");
+                auto valueOffset = current_.offset + 1;
+                require(TokenKind.equal, "=");
+                if (isAssociative) {
+                    auto keyParser = new ProgramParser(keySource, syntaxOnly_, returnMode_, true, parserOptions_,
+                        null, false, false, &spliceSyntax_, true, ParameterWordMode.none, false, null,
+                        hereDocumentPolicy_);
+                    key = keyParser.readAssociativeKey(mem);
+                } else if (validateIndex) {
+                    auto arithmetic = parseShellArithmetic(keySource, parserOptions_);
+                    if (!syntaxOnly_) {
+                        import std.bigint : toDecimalString;
+                        nextIndex = to!long(toDecimalString(arithmetic.evaluate(mem)));
+                        if (nextIndex < 0) throw new FatalRuntimeError("Invalid shell array index");
+                    }
+                }
+                if (!isAssociative) key = to!string(nextIndex++);
+                string value;
+                if (valueOffset < source_.length && !isCommandWhitespace(source_[valueOffset]) &&
+                        current_.kind != TokenKind.rightParen && !isEndStatement(current_.kind))
+                    value = readScalarWord(mem, false, false, false, null, false, null,
+                        isAssociative ? TildeMode.assignment : TildeMode.leading)
+                        .text(syntaxOnly_);
+                elements.set(key, Value.str(value));
+            } else {
+                if (isAssociative) throw new ParseError("Associative literal requires [key]=value entries");
+                auto words = readCommandWord(mem);
+                if (!syntaxOnly_) foreach (word; words) elements.set(to!string(nextIndex++), Value.str(word));
+            }
+        }
+        if (sourceEnd !is null) *sourceEnd = lexer_.offset;
+        advance(); // )
+    }
+
+    private size_t shellArrayInitializerOpen() const {
+        if (current_.kind != TokenKind.name || !isShellVariableName(current_.text)) return 0;
+        auto end = current_.offset + current_.text.length;
+        return source_[end .. $].startsWith("=(") ? end + 1 : 0;
     }
 
     private bool atInitializerKey() {
@@ -3554,10 +3729,14 @@ class ProgramParser {
         };
     }
 
-    private static bool assignmentBuiltinInvocation(string[] argv) {
+    private static size_t assignmentBuiltinIndex(string[] argv) {
         size_t index;
         while (index < argv.length && (argv[index] == "builtin" || argv[index] == "command")) ++index;
-        return index < argv.length && builtinKind(argv[index]) == BuiltinKind.assignment;
+        return index < argv.length && builtinKind(argv[index]) == BuiltinKind.assignment ? index : size_t.max;
+    }
+
+    private static bool assignmentBuiltinInvocation(string[] argv) {
+        return assignmentBuiltinIndex(argv) != size_t.max;
     }
 
     /// A simple command owns one expanded argv and one typed-value packet.
@@ -3596,8 +3775,10 @@ class ProgramParser {
 
         string[][] pipeline;
         string[] argv = commandNameParts;
+        Value[size_t] arrayValues;
         import yshd.expr : ParsedArguments, EvaluatedArguments;
         ParsedArguments typedArguments;
+        size_t typedOffset;
         string blockSource;
         size_t blockOpen, blockClose;
         bool hasBlock;
@@ -3605,6 +3786,28 @@ class ProgramParser {
         bool hasOperand;
 
         while (!isEndStatement(current_.kind)) {
+            if (auto initializer = shellArrayInitializerOpen()) {
+                auto builtinIndex = assignmentBuiltinIndex(argv);
+                if (builtinIndex == size_t.max)
+                    throw new FatalRuntimeError("Unexpected associative array literal");
+                if (argv[builtinIndex] != "readonly" && argv[builtinIndex] != "export")
+                    throw new UsageError("Array initializer needs a supported declaration or assignment builtin");
+                auto name = current_.text;
+                auto cell = mem.getShellAssignmentCell(name);
+                bool associative = cell !is null && cell.value.kind == ValueKind.bashAssocValue;
+                if (argv[builtinIndex] == "readonly") {
+                    import yshd.assignment_builtins : readonlyArrayKind;
+                    auto kind = readonlyArrayKind(argv[builtinIndex + 1 .. $]);
+                    if (kind != ValueKind.nullValue) associative = kind == ValueKind.bashAssocValue;
+                }
+                moveTo(initializer);
+                auto elements = new YshDict();
+                auto captures = AssignmentCaptureScope(mem);
+                readShellArrayElements(mem, associative, elements);
+                arrayValues[argv.length] = Value.shellArray(elements, associative);
+                argv ~= name ~ "=";
+                continue;
+            }
             if (current_.kind == TokenKind.leftBrace) {
                 hasBlock = true;
                 blockOpen = current_.offset;
@@ -3617,6 +3820,7 @@ class ProgramParser {
             if (atTypedArguments()) {
                 if (typedArguments !is null || pipeline.length)
                     throw new ParseError("Unexpected typed argument list");
+                typedOffset = current_.offset;
                 typedArguments = parseCommandArguments();
                 if (current_.kind == TokenKind.leftBrace) continue;
                 if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after typed arguments");
@@ -3650,6 +3854,7 @@ class ProgramParser {
         }
 
         bool assignmentBuiltin = assignmentBuiltinInvocation(argv);
+        const preparedArgc = argv.length;
         if (assignmentBuiltin && hasBlock)
             throw new FatalRuntimeError("ShAssignment builtins don't accept blocks");
         auto arguments = typedArguments is null ? EvaluatedArguments.init : typedArguments.eval(mem);
@@ -3908,6 +4113,10 @@ class ProgramParser {
             try {
                 auto words = argv[1 .. $];
                 switch (commandName) {
+                case "pp":
+                    auto location = typedArguments is null ? SourcePosition.init : mem.sourcePosition(source_, typedOffset);
+                    runPrettyPrint(words, evalArguments(), location, mem);
+                    return;
                 case "hash":
                     evalArguments();
                     if (typedArguments !is null || hasBlock) throw new UsageError("got unexpected typed args");
@@ -3947,6 +4156,10 @@ class ProgramParser {
                 case "compopt":
                     evalArguments();
                     mem.lastStatus = setCompletionOptions(words, mem);
+                    return;
+                case "compadjust":
+                    evalArguments();
+                    mem.lastStatus = adjustCompletion(words, mem);
                     return;
                 case "shift":
                     // The retained special builtin ignores supplied typed
@@ -4011,12 +4224,13 @@ class ProgramParser {
                     return;
                 case "declare": case "typeset": case "local":
                     if (typedArguments !is null || hasBlock) throw new UsageError("got unexpected typed args");
-                    runShellDeclarations(words, mem);
+                    runShellDeclarations(commandName, words, mem);
                     return;
                 case "export": case "readonly": case "unset":
                     if (typedArguments !is null || hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
                     import yshd.assignment_builtins : runAssignmentBuiltin;
-                    mem.lastStatus = runAssignmentBuiltin(commandName, words, mem);
+                    mem.lastStatus = runAssignmentBuiltin(commandName, words, mem, arrayValues,
+                        preparedArgc - words.length);
                     return;
                 case "printf":
                     if (typedArguments !is null || hasBlock) throw new UsageError("printf does not accept typed arguments");
@@ -4360,15 +4574,16 @@ class ProgramParser {
         };
     }
 
-    private enum CompletionAction { file, directory, variable, exported }
-
     private static CompletionAction compgenAction(string name) {
         switch (name) {
+        case "builtin": return CompletionAction.builtins;
+        case "command": return CompletionAction.command;
         case "file": return CompletionAction.file;
         case "directory": return CompletionAction.directory;
         case "variable": return CompletionAction.variable;
         case "export": return CompletionAction.exported;
-        case "alias", "binding", "builtin", "command", "function", "helptopic", "job",
+        case "function": return CompletionAction.procedure;
+        case "alias", "binding", "helptopic", "job",
                 "keyword", "setopt", "shopt", "signal", "stopped", "user":
             throw new YshError("Untranslated compgen action: " ~ name);
         default: throw new UsageError("compgen: invalid action " ~ name);
@@ -4377,7 +4592,7 @@ class ProgramParser {
 
     // builtin/completion_osh.py:CompGen and core/completion.py:UserSpec.
     private int runCompgen(string[] args, Memory mem) {
-        import yshd.completion_files : completionPaths;
+        import yshd.completion : completionActionCandidates;
         string wordSource, prefix, suffix;
         CompletionAction[] actions;
         bool hasWordSource, defaultFiles, fallbackDirectories, extraDirectories;
@@ -4412,11 +4627,13 @@ class ProgramParser {
                     if (++index >= args.length) throw new UsageError("compgen: expected argument to -A");
                     actions ~= compgenAction(args[index]);
                     break;
+                case 'b': actions ~= CompletionAction.builtins; break;
+                case 'c': actions ~= CompletionAction.command; break;
                 case 'd': actions ~= CompletionAction.directory; break;
                 case 'e': actions ~= CompletionAction.exported; break;
                 case 'f': actions ~= CompletionAction.file; break;
                 case 'v': actions ~= CompletionAction.variable; break;
-                case 'F', 'C', 'X', 'a', 'b', 'c', 'j', 'k', 'u':
+                case 'F', 'C', 'X', 'a', 'j', 'k', 'u':
                     throw new YshError("Untranslated compgen flag: -" ~ flag);
                 default: throw new UsageError("compgen: invalid flag -" ~ flag);
                 }
@@ -4437,25 +4654,22 @@ class ProgramParser {
         }
 
         bool matched;
-        void emit(string[] candidates, bool decorate) {
-            foreach (candidate; candidates) {
-                if (!candidate.startsWith(toComplete)) continue;
-                if (decorate) mem.outputFile.writeln(prefix, candidate, suffix);
-                else mem.outputFile.writeln(candidate);
-                matched = true;
-            }
+        void emit(string candidate, bool decorate) {
+            if (!candidate.startsWith(toComplete)) return;
+            if (decorate) mem.outputFile.writeln(prefix, candidate, suffix);
+            else mem.outputFile.writeln(candidate);
+            matched = true;
         }
-        foreach (action; actions) {
-            final switch (action) {
-            case CompletionAction.file: emit(completionPaths(toComplete, false), true); break;
-            case CompletionAction.directory: emit(completionPaths(toComplete, true), true); break;
-            case CompletionAction.variable: emit(mem.completionVariableNames(), true); break;
-            case CompletionAction.exported: emit(mem.completionExportNames(), true); break;
-            }
+        void emitAction(CompletionAction action, bool decorate) {
+            foreach (candidate; completionActionCandidates(action, toComplete, mem))
+                emit(candidate.name, decorate);
         }
+        foreach (action; actions) emitAction(action, true);
         // The -W action runs after named/short actions, even if it was specified first.
         if (hasWordSource) {
-            try { emit(compgenWords(wordSource, mem), true); }
+            try {
+                foreach (candidate; compgenWords(wordSource, mem)) emit(candidate, true);
+            }
             catch (FatalRuntimeError error) {
                 mem.writeDiagnostic("ysh-d: compgen: " ~ error.msg);
                 return 1;
@@ -4466,9 +4680,9 @@ class ProgramParser {
         }
         // Extra and fallback path actions are emitted without -P/-S.
         const useFallback = !matched;
-        if (extraDirectories) emit(completionPaths(toComplete, true), false);
-        if (useFallback && defaultFiles) emit(completionPaths(toComplete, false), false);
-        if (useFallback && fallbackDirectories) emit(completionPaths(toComplete, true), false);
+        if (extraDirectories) emitAction(CompletionAction.directory, false);
+        if (useFallback && defaultFiles) emitAction(CompletionAction.file, false);
+        if (useFallback && fallbackDirectories) emitAction(CompletionAction.directory, false);
         return matched ? 0 : 1;
     }
 
@@ -4529,7 +4743,72 @@ class ProgramParser {
         return Value.shellArray(array);
     }
 
-    private string[] runCompletionFunction(YshProc proc, string[] argv, string line, size_t cursor, Memory mem) {
+    private static int adjustCompletion(string[] args, Memory mem) {
+        import yshd.completion : completionLegacyWords;
+        bool splitOptions;
+        string omit;
+        size_t i;
+        while (i < args.length) {
+            auto flag = args[i];
+            if (flag == "-" || flag == "--") { ++i; break; }
+            if (!flag.startsWith("-")) break;
+            ++i;
+            foreach (char ch; flag[1 .. $]) {
+                switch (ch) {
+                case 'n':
+                    if (i == args.length) throw new UsageError("compadjust: expected an argument to -n");
+                    omit = args[i++];
+                    break;
+                case 's': splitOptions = true; break;
+                default: throw new UsageError("compadjust: invalid flag -" ~ ch);
+                }
+            }
+        }
+        const outputs = args[i .. $];
+        foreach (name; outputs) {
+            if (name != "cur" && name != "prev" && name != "words" && name != "cword")
+                throw new UsageError("compadjust: invalid output variable " ~ name);
+        }
+        auto input = mem.getShellCell("COMP_ARGV");
+        if (input is null || input.value.kind != ValueKind.bashArrayValue)
+            throw new UsageError("COMP_ARGV should be an array");
+        string breaks;
+        if (omit.indexOf(':') < 0) breaks ~= ':';
+        if (!splitOptions && omit.indexOf('=') < 0) breaks ~= '=';
+        auto adjusted = completionLegacyWords(shellArrayValues(input.value), breaks);
+        auto current = adjusted.length ? adjusted[$ - 1] : "";
+        auto previous = adjusted.length >= 2 ? adjusted[$ - 2] : "";
+        if (splitOptions) {
+            const equals = current.startsWith("--") ? current.indexOf('=') : -1;
+            if (equals >= 0) {
+                previous = current[0 .. equals];
+                current = current[equals + 1 .. $];
+            }
+            mem.setShellVar("split", Value.str(equals >= 0 ? "true" : "false"));
+        }
+        import std.algorithm : canFind;
+        if (outputs.canFind("words")) mem.setShellVar("words", completionArray(adjusted));
+        if (outputs.canFind("cur")) mem.setShellVar("cur", Value.str(current));
+        if (outputs.canFind("prev")) mem.setShellVar("prev", Value.str(previous));
+        if (outputs.canFind("cword"))
+            mem.setShellVar("cword", Value.str(to!string(cast(ptrdiff_t)adjusted.length - 1)));
+        return 0;
+    }
+
+    private static string completionBaseName(string command) {
+        import std.string : lastIndexOf;
+        return command[cast(size_t)(command.lastIndexOf('/') + 1) .. $];
+    }
+
+    private static CompletionSpec completionSpecFor(string[] argv, Memory mem) {
+        if (argv.length == 1) return mem.completionSpecs.get("__first", null);
+        auto spec = mem.completionSpecs.get(argv[0], null);
+        if (spec is null) spec = mem.completionSpecs.get(completionBaseName(argv[0]), null);
+        return spec is null ? mem.completionSpecs.get("__fallback", null) : spec;
+    }
+
+    private string[] runCompletionFunction(YshProc proc, string[] argv, string line, size_t cursor, Memory mem,
+            out bool retry) {
         import yshd.completion : completionLegacyWords;
         auto legacyWords = completionLegacyWords(argv);
         mem.setGlobal("COMPREPLY", completionArray(null));
@@ -4539,9 +4818,14 @@ class ProgramParser {
         mem.setGlobal("COMP_CWORD", Value.str(to!string(legacyWords.length - 1)));
         mem.setGlobal("COMP_POINT", Value.str(to!string(cursor)));
 
+        auto command = completionBaseName(argv[0]);
+        auto before = mem.completionSpecs.get(command, null);
         try {
             auto result = proc.invoke([argv[0], argv[$ - 1], argv.length > 1 ? argv[$ - 2] : ""], mem);
-            if (result.integerValue == 124) return [];
+            if (result.integerValue == 124) {
+                retry = mem.completionSpecs.get(command, null) !is before;
+                return [];
+            }
         } catch (Errexit error) {
             error.report(mem);
         } catch (ShellExit error) {
@@ -4563,7 +4847,7 @@ class ProgramParser {
     }
 
     private auto registeredCompletion(CompletionSpec spec, string[] argv, CompletionRequest request,
-            Memory mem, out CompletionOptions options) {
+            Memory mem, out CompletionOptions options, out bool retry) {
         import yshd.completion : CompletionAction, CompletionCandidate, completionActionCandidates;
         import yshd.pattern : matchesFnmatchPattern;
         options = new CompletionOptions;
@@ -4584,7 +4868,9 @@ class ProgramParser {
             auto previous = mem.completionOptions;
             mem.completionOptions = options;
             scope (exit) mem.completionOptions = previous;
-            foreach (word; runCompletionFunction(spec.callback, argv, request.line, request.end, mem))
+            auto words = runCompletionFunction(spec.callback, argv, request.line, request.end, mem, retry);
+            if (retry) return matches;
+            foreach (word; words)
                 append(CompletionCandidate(word, false, true));
         }
         // Upstream's -C action itself is a stub.
@@ -4650,19 +4936,20 @@ class ProgramParser {
                     string[] argv;
                     foreach (word; trail.words)
                         argv ~= completionWord(line[word.start .. word.end < line.length ? word.end : line.length], mem);
-                    auto spec = mem.completionSpecs.get(argv.length == 1 ? "__first" : argv[0], null);
-                    if (spec is null && argv.length > 1) {
-                        spec = mem.completionSpecs.get(argv[0][cast(size_t)(argv[0].lastIndexOf('/') + 1) .. $], null);
-                        if (spec is null) spec = mem.completionSpecs.get("__fallback", null);
-                    }
                     CompletionOptions options;
                     CompletionCandidate[] candidates;
-                    if (spec !is null) candidates = registeredCompletion(spec, argv, request, mem, options);
-                    else {
-                        options = new CompletionOptions;
-                        candidates = argv.length == 1 ? completionCommands(argv[0], mem) :
-                            completionActionCandidates(CompletionAction.file, argv[$ - 1], mem);
-                    }
+                    bool retry;
+                    do {
+                        auto spec = completionSpecFor(argv, mem);
+                        if (spec !is null)
+                            candidates = registeredCompletion(spec, argv, request, mem, options, retry);
+                        else {
+                            retry = false;
+                            options = new CompletionOptions;
+                            candidates = argv.length == 1 ? completionCommands(argv[0], mem) :
+                                completionActionCandidates(CompletionAction.file, argv[$ - 1], mem);
+                        }
+                    } while (retry);
                     foreach (candidate; candidates) {
                         if ((candidate.path || options.filenames) && completionIsDirectory(candidate.name))
                             matches ~= head ~ quoteCompletion(candidate.name) ~ "/";
@@ -4848,18 +5135,17 @@ class ProgramParser {
         }
         auto traceScope = TraceScope(mem, "source", ["source"] ~ words);
         import yshd.debug_frame : DebugScope;
-        auto debugSite = DebugScope(mem, mem.currentCommandLocation, "source", path);
+        auto debugSite = DebugScope(mem, mem.currentCommandLocation, "source", path, true);
         auto savedMode = mem.returnMode;
         auto savedMain = mem.isMain;
-        auto savedArguments = mem.shellArgumentFrame;
         mem.returnMode = ReturnMode.shell;
         mem.isMain = false;
-        if (words.length > 1) mem.shellArgumentFrame = new ShellArgumentFrame(words[1 .. $]);
+        auto savedArguments = words.length > 1 ? mem.pushShellArguments(words[1 .. $]) : null;
         mem.pushSourceDirectory(embedded ? "stdlib/" ~ path : path);
         scope (exit) {
             mem.returnMode = savedMode;
             mem.isMain = savedMain;
-            if (words.length > 1) mem.shellArgumentFrame = savedArguments;
+            if (savedArguments !is null) mem.popShellArguments(savedArguments);
             --mem.sourceDirectories.length;
         }
         try {
@@ -5289,9 +5575,7 @@ class ProgramParser {
             if (command.expressionCondition) {
                 selected = toBool(evaluate(command.conditionSource, mem));
             } else {
-                ++mem.errexitSuppression;
-                scope (exit) --mem.errexitSuppression;
-                executeProgram(command.conditionSource, mem);
+                executeShellCondition(command.conditionSource, mem, true);
                 selected = mem.lastStatus == 0;
             }
             if (selected) {
@@ -5636,9 +5920,7 @@ class ProgramParser {
             if (expressionCondition) {
                 selected = toBool(evaluate(conditionSource, mem));
             } else {
-                ++mem.errexitSuppression;
-                scope (exit) --mem.errexitSuppression;
-                executeProgram(conditionSource, mem);
+                executeShellCondition(conditionSource, mem, true);
                 selected = mem.lastStatus == 0;
             }
             if (command.negated) selected = !selected;
@@ -5970,52 +6252,93 @@ class ProgramParser {
     private void delegate() preparePrettyPrint(Memory mem) {
         advance(); // pp
         string[] words;
-        while (!isEndStatement(current_.kind) && current_.kind != TokenKind.leftParen)
+        while (!isEndStatement(current_.kind) && !atTypedArguments())
             words ~= readCommandWord(mem);
-        auto parsed = current_.kind == TokenKind.leftParen
-            ? parseTypedArguments("(" ~ collectParenthesizedExpression(true) ~ ")", true)
-            : parseTypedArguments("()", true);
+        SourcePosition location;
+        ParsedArguments parsed;
+        if (atTypedArguments()) {
+            location = mem.sourcePosition(source_, current_.offset);
+            parsed = parseCommandArguments();
+        }
         if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after pp typed arguments");
-        auto values = parsed.eval(mem);
-        return () {
-        runParsedBuiltin(mem, "pp", {
-            if (words.length && words[0] == "--") words = words[1 .. $];
-            if (!words.length) throw new UsageError("pp: expected an action");
-            auto action = words[0];
-            if (action == "frame_vars_") {
-                string[] names;
-                foreach (name, cell; mem.currentFrame.cells) names ~= name;
-                mem.outputFile.writeln("    [frame_vars_] ", names.join(" "));
-                mem.lastStatus = 0;
-                return;
-            }
-            if (action == "cell_") {
-                mem.lastStatus = 0;
-                foreach (name; words[1 .. $]) {
-                    if (!name.length || !asciiIdentifierStart(name[0])) throw new UsageError("pp cell_: invalid variable name");
-                    foreach (ch; name) if (!asciiIdentifierContinue(ch)) throw new UsageError("pp cell_: invalid variable name");
-                    auto cell = mem.getCell(name);
-                    if (cell is null) {
-                        mem.writeDiagnostic("pp: Couldn't find a variable named " ~ name);
-                        mem.lastStatus = 1;
-                    } else mem.outputFile.writeln(prettyCell(name, cell));
-                }
-                return;
-            }
-            if (action != "value" && action != "test_" && action != "asdl_") throw new UsageError("pp: invalid action " ~ action);
-            if (words.length != 1) throw new UsageError("pp: unexpected word arguments");
-            if (values.positional.length != 1 || values.named.length || values.hasBlock)
+        auto values = parsed !is null ? parsed.eval(mem) : EvaluatedArguments.init;
+        return () { runParsedBuiltin(mem, "pp", { runPrettyPrint(words, values, location, mem); }); };
+    }
+
+    private void runPrettyPrint(string[] words, EvaluatedArguments values, SourcePosition location, Memory mem) {
+        if (words.length && words[0] == "--") words = words[1 .. $];
+        if (!words.length) {
+            if (values.positional.length != 1 ||
+                    (values.named !is null && values.named.length) || values.hasBlock)
                 throw new YshTypeError("pp expects one typed argument");
-            auto value = values.positional[0];
-            if (action == "value") mem.outputFile.writeln(prettyValue(value, terminalWidth(mem.outputFile.fileno())));
-            else if (action == "asdl_") mem.outputFile.writeln(asdlValue(value, terminalWidth(mem.outputFile.fileno())));
-            else {
-                if (value.kind <= ValueKind.dict || value.kind == ValueKind.objectValue) mem.outputFile.write("(", kindName(value), ")   ");
-                mem.outputFile.writeln(encodeDataValue(value, WriteEncoding.j8, -1, false, true));
+            import yshd.source_report : formatSourceExcerpt, formatSourcePrefix;
+            mem.outputFile.writeln("\n", formatSourceExcerpt(location),
+                prettyValue(values.positional[0], terminalWidth(mem.outputFile.fileno()),
+                    formatSourcePrefix(location)));
+            mem.lastStatus = 0;
+            return;
+        }
+        auto action = words[0];
+        if (action == "frame_vars_") {
+            string[] names;
+            foreach (name, cell; mem.currentFrame.cells) names ~= name;
+            mem.outputFile.writeln("    [frame_vars_] ", names.join(" "));
+            mem.lastStatus = 0;
+            return;
+        }
+        if (action == "cell_") {
+            mem.lastStatus = 0;
+            foreach (name; words[1 .. $]) {
+                if (!name.length || !asciiIdentifierStart(name[0])) throw new UsageError("pp cell_: invalid variable name");
+                foreach (ch; name) if (!asciiIdentifierContinue(ch)) throw new UsageError("pp cell_: invalid variable name");
+                auto cell = mem.getCell(name);
+                if (cell is null) {
+                    mem.writeDiagnostic("pp: Couldn't find a variable named " ~ name);
+                    mem.lastStatus = 1;
+                } else mem.outputFile.writeln(prettyCell(name, cell));
+            }
+            return;
+        }
+        if (action == "proc") {
+            import yshd.command_lookup : reflectedProcedure;
+            import yshd.completion : completionProcedureNames;
+            import yshd.io_ysh : encodeJ8String;
+            import yshd.trace : canOmitJ8Quotes;
+            auto names = words.length > 1 ? words[1 .. $] : completionProcedureNames(mem);
+            Value[] procedures;
+            foreach (name; names) {
+                auto procedure = reflectedProcedure(name, mem);
+                if (procedure.kind == ValueKind.nullValue && words.length > 1) {
+                    import yshd.traps : shellQuote;
+                    mem.writeDiagnostic("Invalid proc " ~ shellQuote(name));
+                    mem.lastStatus = 1;
+                    return;
+                }
+                procedures ~= procedure;
+            }
+            mem.outputFile.writeln("proc_name\tdoc_comment");
+            string field(string value) { return canOmitJ8Quotes(value) ? value : encodeJ8String(value); }
+            foreach (index, procedure; procedures) {
+                if (procedure.kind != ValueKind.procValue) continue;
+                auto proc = cast(YshProc)procedure.callableValue;
+                mem.outputFile.writeln(field(names[index]), "\t", field(proc.documentation.text));
             }
             mem.lastStatus = 0;
-        });
-        };
+            return;
+        }
+        if (action != "value" && action != "test_" && action != "asdl_") throw new UsageError("pp: invalid action " ~ action);
+        if (words.length != 1) throw new UsageError("pp: unexpected word arguments");
+        if (values.positional.length != 1 ||
+                (values.named !is null && values.named.length) || values.hasBlock)
+            throw new YshTypeError("pp expects one typed argument");
+        auto value = values.positional[0];
+        if (action == "value") mem.outputFile.writeln(prettyValue(value, terminalWidth(mem.outputFile.fileno())));
+        else if (action == "asdl_") mem.outputFile.writeln(asdlValue(value, terminalWidth(mem.outputFile.fileno())));
+        else {
+            if (value.kind <= ValueKind.dict || value.kind == ValueKind.objectValue) mem.outputFile.write("(", kindName(value), ")   ");
+            mem.outputFile.writeln(encodeDataValue(value, WriteEncoding.j8, -1, false, true));
+        }
+        mem.lastStatus = 0;
     }
 
     private void runRead(string[] words, EvaluatedArguments arguments, bool hasTyped, bool hasBlock, Memory mem) {
@@ -6294,8 +6617,7 @@ class ProgramParser {
                     printResolution(resolution, mem);
                     if (resolution.kind == "function") {
                         auto functionValue = mem.builtins.shellFunctions.get(name);
-                        auto functionBody = (cast(YshProc)functionValue.callableValue).bodySource;
-                        mem.outputFile.writeln(name, " () \n{\n", functionBody, "\n}");
+                        mem.outputFile.writeln((cast(YshProc)functionValue.callableValue).renderShellFunction());
                     }
                 }
             }
@@ -6351,6 +6673,7 @@ class ProgramParser {
             if (end < source_.length && source_[end] == '=') assignmentEquals = end;
         }
         auto assignment = assignmentEquals != size_t.max;
+        auto captures = AssignmentCaptureScope(!syntaxOnly_ && assignmentBuiltin && assignment ? mem : null);
         string[] expanded;
         if (!syntaxOnly_ && (!assignment || assignmentBuiltin) && braceExpansion &&
                 readBraceWord(mem, expanded, use, assignmentEquals))
@@ -7899,8 +8222,6 @@ class ProgramParser {
         }
         if (mem.processSubstitutions is null)
             throw new FatalRuntimeError("Process substitution needs a command");
-        if (mem.errexitSuppression && mem.options.get("strict_errexit"))
-            throw new FatalRuntimeError("Process subs not allowed here because status wouldn't be checked (strict_errexit)");
         auto path = mem.processSubstitutions.start(source, token.kind == TokenKind.processSubIn,
             (string body, Memory child) {
                 .executeProgram(body, child, false, false, null, false, &spliceSyntax_,
@@ -8011,8 +8332,11 @@ class ProgramParser {
             if (syntaxOnly_) return "";
         }
         mem.requireImpure("Command subs");
-        if (!mem.options.get("_allow_command_sub"))
-            throw new FatalRuntimeError("Command substitution is disabled in recursive arithmetic (eval_unsafe_arith)");
+        if (!mem.options.get("_allow_command_sub")) {
+            auto reason = mem.options.get("_allow_process_sub") ? "eval_unsafe_arith is off"
+                : "status wouldn't be checked (strict_errexit)";
+            throw new FatalRuntimeError("Command subs not allowed here because " ~ reason);
+        }
         auto result = captureSourceOutput(command, mem,
             (string source, Memory childMemory) {
                 .executeProgram(source, childMemory, false, false, null, false, &spliceSyntax_, true, documentPolicy);
@@ -8440,7 +8764,11 @@ string evaluateDoubleQuotedExpression(string content, Memory mem, const SpliceSy
         HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
     auto parser = new ProgramParser("", false, ReturnMode.shell, false, mem.options, null, false, false,
         spliceSyntax, true, ParameterWordMode.none, false, null, hereDocumentPolicy);
-    return parser.evaluateDoubleQuoted(content, mem);
+    ShellWord word;
+    parser.evaluateDoubleQuoted(content, mem, QuoteContext.doubleQuoted, &word);
+    if (word.hasArray && mem.options.get("strict_array"))
+        throw new FatalRuntimeError("Illegal array word part (strict_array)");
+    return word.text();
 }
 
 string evaluateCommandSubstitution(string command, Memory mem, const SpliceSyntax* spliceSyntax = null,
@@ -8479,9 +8807,15 @@ private bool evaluateProgramSource(string source, Memory mem, bool attributeScop
         parser.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword;
         parser.execute(mem, commandSubstitution);
         return parser.executedCommand_;
+    } catch (Errexit control) {
+        if (mem.crashDump !is null)
+            mem.crashDump.record(mem, control.diagnostic.length ? control.diagnostic :
+                format("Command failed with status %s", control.status), control.location);
+        throw control;
     } catch (YshError error) {
         if (cast(ParseError)error !is null || cast(LexError)error !is null)
             error.locate(source, parser is null ? 0 : parser.current_.offset);
+        recordCrash(mem, error);
         throw error;
     }
 }

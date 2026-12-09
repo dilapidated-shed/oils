@@ -911,7 +911,7 @@ class ParsedArguments {
 enum builtinFunctionNames = [
     "identity", "len", "abs", "max", "min", "get", "getVar", "shvarGet", "setVar", "type",
     "int", "float", "str", "bool", "glob", "list", "keys", "values",
-    "join", "floatsEqual", "strcmp", "_group", "_start", "_end", "toJson",
+    "join", "floatsEqual", "strcmp", "_group", "_match", "_start", "_end", "toJson",
     "toJson8", "fromJson", "fromJson8", "parseCommand", "split", "shSplit",
     "maybe", "Object", "prototype", "propView", "dict", "first", "rest", "eval", "evalExpr",
     "bindFrame", "_hay", "parseHay", "evalHay"
@@ -1056,13 +1056,14 @@ private Value callBuiltinFunction(string name, Value[] arguments,
         } catch (DataEncodeError error) {
             throw new StructuredError(4, error.msg, new YshDict());
         }
+    case "_match":
     case "_group":
     case "_start":
     case "_end":
         if (arguments.length != 1) throw new YshTypeError(name ~ "() expects one argument");
         auto match = mem.regexMatch;
         if (match is null) throw new YshError("No regex capture groups");
-        return match.capture(arguments[0], name[1 .. $]);
+        return match.capture(arguments[0], name == "_match" ? "group" : name[1 .. $]);
     case "identity":
         if (arguments.length != 1) {
             throw new YshTypeError("identity() expects one argument");
@@ -2810,9 +2811,7 @@ private class Parser {
             advance();
             if (current_.kind == TokenKind.leftBracket) {
                 advance();
-                auto expression = parseTest();
-                require(TokenKind.rightBracket, "]");
-                return new ExpressionClosureExpr(expression);
+                return new ExpressionClosureExpr(parseGroupedExpression(TokenKind.rightBracket, "]"));
             }
             if (current_.kind == TokenKind.doubleQuoted)
                 return new ExpressionClosureExpr(parseAtom());
@@ -2953,23 +2952,7 @@ private class Parser {
                 advance();
                 return new ListExpr([]);
             }
-
-            Expr first = parseTest();
-            if (current_.kind != TokenKind.comma) {
-                require(TokenKind.rightParen, ")");
-                return first;
-            }
-
-            Expr[] items = [first];
-            while (current_.kind == TokenKind.comma) {
-                advance();
-                if (current_.kind == TokenKind.rightParen) {
-                    break;
-                }
-                items ~= parseTest();
-            }
-            require(TokenKind.rightParen, ")");
-            return new ListExpr(items);
+            return parseGroupedExpression(TokenKind.rightParen, ")");
         case TokenKind.leftBracket:
             return parseList();
         case TokenKind.percent:
@@ -3021,6 +3004,25 @@ private class Parser {
             advance();
         }
         throw new ParseError("unterminated shell array");
+    }
+
+    private Expr parseGroupedExpression(TokenKind end, string delimiter) {
+        auto first = parseTest();
+        if (current_.kind != TokenKind.comma) {
+            require(end, delimiter);
+            return first;
+        }
+        Expr[] items = [first];
+        while (current_.kind == TokenKind.comma) {
+            advance();
+            if (current_.kind == end) {
+                if (items.length == 1) throw new ParseError("Invalid trailing comma");
+                break;
+            }
+            items ~= parseTest();
+        }
+        require(end, delimiter);
+        return new ListExpr(items);
     }
 
     private Expr parseList() {

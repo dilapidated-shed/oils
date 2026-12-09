@@ -1,13 +1,13 @@
 module yshd.completion;
 
-import std.algorithm : min;
+import std.algorithm : min, sort;
 import std.conv : to;
 import std.string : indexOf, split, startsWith;
 
-import yshd.command_lookup : completionBuiltinNames, hasProcedure;
+import yshd.command_lookup : completionBuiltinNames, invokableObject;
 import yshd.completion_files : completionPaths;
 import yshd.func_proc : YshProc;
-import yshd.state : Memory;
+import yshd.state : Frame, Memory;
 import yshd.value : UsageError, ValueKind;
 
 struct CompletionRequest {
@@ -182,14 +182,15 @@ CompletionCandidate[] completionActionCandidates(CompletionAction action, string
     return matching;
 }
 
-// COMP_WORDS keeps each run of ':' and '=' as a separate shell word.
-string[] completionLegacyWords(string[] argv) {
+// The reference's AdjustArg keeps each run of break characters in a
+// separate word, including the literal break characters themselves.
+string[] completionLegacyWords(string[] argv, string breaks = ":=") {
     string[] words;
     foreach (arg; argv) {
         size_t begin;
         foreach (i, ch; arg) {
             if (!i) continue;
-            if ((":=".indexOf(arg[i - 1]) >= 0) != (":=".indexOf(ch) >= 0)) {
+            if ((breaks.indexOf(arg[i - 1]) >= 0) != (breaks.indexOf(ch) >= 0)) {
                 words ~= arg[begin .. i];
                 begin = i;
             }
@@ -215,15 +216,20 @@ string quoteCompletion(string candidate) {
 }
 
 string[] completionProcedureNames(Memory mem) {
-    auto names = mem.builtins.shellFunctions.keys;
     bool[string] seen;
-    foreach (name; names) seen[name] = true;
-    foreach (name; mem.completionVariableNames()) {
-        if (!(name in seen) && hasProcedure(name, mem)) {
-            names ~= name;
-            seen[name] = true;
+    foreach (name; mem.builtins.shellFunctions.keys) seen[name] = true;
+    void addFrame(Frame frame) {
+        foreach (name, cell; frame.cells) {
+            if (cell.value.kind == ValueKind.procValue || invokableObject(cell.value))
+                seen[name] = true;
         }
     }
+    // Completion considers the current and global variable namespaces even
+    // when a definition is shadowed or an enclosing caller is still active.
+    addFrame(mem.currentFrame);
+    if (mem.globalFrame !is mem.currentFrame) addFrame(mem.globalFrame);
+    auto names = seen.keys;
+    sort(names);
     return names;
 }
 
@@ -243,4 +249,28 @@ CompletionCandidate[] completionCommands(string prefix, Memory mem) {
         }
     }
     return matching;
+}
+
+version (Posix) unittest {
+    import std.stdio : File;
+    import yshd.program : executeProgram;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram(`
+        load() { complete -F suggest pick; return 124; }
+        suggest() {
+            local cur prev
+            compadjust -s cur prev
+            COMPREPLY=("found:$prev:$cur")
+        }
+        unchanged() { COMPREPLY=(ignored); return 124; }
+        complete -F load pick
+        compexport -c 'pick --choose=green'
+        complete -F unchanged -W 'stay' pick
+        compexport -c 'pick '
+    `, mem);
+    output.rewind();
+    assert(output.readln() == "\"pick found:--choose:green \"\n");
+    assert(output.readln() == "\"pick stay \"\n");
+    assert(output.readln() == "");
 }

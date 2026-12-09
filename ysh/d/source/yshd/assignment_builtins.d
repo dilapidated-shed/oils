@@ -1,7 +1,7 @@
 module yshd.assignment_builtins;
 
 import yshd.state : Memory;
-import yshd.value : Value, ValueKind, UsageError, YshError;
+import yshd.value : Value, ValueKind, FatalRuntimeError, UsageError, YshError;
 import std.string : indexOf;
 
 private bool identifier(string name) {
@@ -11,11 +11,27 @@ private bool identifier(string name) {
     return true;
 }
 
-int runAssignmentBuiltin(string command, string[] words, Memory mem) {
+package ValueKind readonlyArrayKind(string[] words) {
+    ValueKind kind;
+    foreach (word; words) {
+        if (word.length < 2 || word[0] != '-' || word == "--") break;
+        foreach (flag; word[1 .. $]) {
+            if (flag == 'A') kind = ValueKind.bashAssocValue;
+            else if (flag == 'a') return ValueKind.bashArrayValue;
+        }
+    }
+    return kind;
+}
+
+int runAssignmentBuiltin(string command, string[] words, Memory mem,
+        Value[size_t] arrayValues = null, size_t firstWord = 0) {
     if (command == "export" && mem.options.get("no_exported")) {
         mem.errorFile.writeln("YSH doesn't have export; use setglobal ENV"); return 1;
     }
+    if (command == "readonly" && mem.options.get("no_osh_builtins"))
+        throw new FatalRuntimeError("The readonly builtin isn't part of YSH (no_osh_builtins)");
     bool unexport, listing, functions, variables;
+    auto arrayKind = command == "readonly" ? readonlyArrayKind(words) : ValueKind.nullValue;
     size_t index;
     for (; index < words.length; ++index) {
         auto word = words[index];
@@ -24,6 +40,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem) {
         foreach (flag; word[1 .. $]) {
             if (flag == 'n' && command == "export") unexport = true;
             else if (flag == 'p' && command != "unset") listing = true;
+            else if ((flag == 'a' || flag == 'A') && command == "readonly") continue;
             else if (flag == 'f' && command == "unset") functions = true;
             else if (flag == 'v' && command == "unset") variables = true;
             else throw new UsageError(command ~ ": invalid flag " ~ word);
@@ -44,7 +61,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem) {
         }
         return 0;
     }
-    foreach (word; words[index .. $]) {
+    foreach (offset, word; words[index .. $]) {
         if (command == "unset") {
             if (functions) { mem.builtins.shellFunctions.erase(word); continue; }
             try {
@@ -75,7 +92,17 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem) {
         if (!identifier(name)) throw new UsageError(command ~ ": invalid variable name");
         if (unexport && equal >= 0) throw new UsageError("export -n does not accept a value");
         auto cell = mem.getShellAssignmentCell(name);
-        if (equal >= 0) {
+        if (auto array = (firstWord + index + offset) in arrayValues) {
+            mem.setShellVar(name, *array);
+            cell = mem.getShellAssignmentCell(name);
+        } else if (arrayKind != ValueKind.nullValue) {
+            if (equal >= 0) throw new UsageError("readonly expects an array initializer");
+            if (cell is null || cell.value.kind != arrayKind) {
+                import yshd.value : YshDict;
+                mem.setShellVar(name, Value.shellArray(new YshDict(), arrayKind == ValueKind.bashAssocValue));
+                cell = mem.getShellAssignmentCell(name);
+            }
+        } else if (equal >= 0) {
             mem.setShellVar(name, Value.str(word[equal + 1 .. $]));
             cell = mem.getShellAssignmentCell(name);
         } else if (cell is null && !unexport) {

@@ -11,6 +11,7 @@ struct DebugSite {
     // Only proc and source entries contribute to the retained shell arrays.
     string shellName;
     string definitionLabel;
+    bool sourceFrame;
 }
 
 final class DebugFrame {
@@ -36,10 +37,11 @@ struct DebugScope {
     private Memory mem;
     @disable this(this);
 
-    this(Memory mem, SourcePosition position, string shellName = null, string definitionLabel = null) {
+    this(Memory mem, SourcePosition position, string shellName = null, string definitionLabel = null,
+            bool sourceFrame = false) {
         if (!position.lineText.length) return;
         this.mem = mem;
-        mem.debugStack ~= DebugSite(position, shellName, definitionLabel);
+        mem.debugStack ~= DebugSite(position, shellName, definitionLabel, sourceFrame);
     }
 
     ~this() {

@@ -2,7 +2,7 @@ module yshd.command_lookup;
 
 import std.string : split;
 import yshd.state : Memory;
-import yshd.value : ValueKind;
+import yshd.value : Value, ValueKind;
 
 private void checkPath(string path) {
     import std.string : indexOf;
@@ -135,13 +135,31 @@ BuiltinKind builtinKind(string name) {
     return BuiltinKind.none;
 }
 
+private Value* invokableMethod(Value value) {
+    if (value.kind != ValueKind.objectValue || value.objectValue.prototype is null) return null;
+    auto method = value.objectValue.prototype.properties.find("__invoke__");
+    return method !is null && (method.kind == ValueKind.procValue || method.kind == ValueKind.builtinProcValue)
+        ? method : null;
+}
+
+bool invokableObject(Value value) { return invokableMethod(value) !is null; }
+
+Value reflectedProcedure(string name, Memory mem) {
+    if (auto cell = mem.getCell(name)) {
+        if (cell.value.kind == ValueKind.procValue) return cell.value;
+        if (auto method = invokableMethod(cell.value)) return *method;
+    }
+    if (auto fn = mem.builtins.shellFunctions.find(name))
+        if (fn.kind == ValueKind.procValue) return *fn;
+    return Value.nullValue();
+}
+
 bool hasProcedure(string name, Memory mem) {
     auto cell = mem.getCell(name);
     if (cell is null) return false;
     auto value = cell.value;
     if (value.kind == ValueKind.procValue || value.kind == ValueKind.builtinProcValue) return true;
-    if (value.kind != ValueKind.objectValue || value.objectValue.prototype is null) return false;
-    return value.objectValue.prototype.find("__invoke__") !is null;
+    return invokableObject(value);
 }
 
 struct CommandResolution {
@@ -175,9 +193,11 @@ CommandResolution[] resolveCommand(string name, Memory mem, bool all,
     auto builtin = builtinKind(name);
     if (builtin == BuiltinKind.special) result ~= CommandResolution(name, "builtin", "special");
     if (includeProcedures) {
-        if (hasProcedure(name, mem)) {
-            auto value = mem.getCell(name).value;
-            result ~= CommandResolution(name, "proc", value.kind == ValueKind.objectValue ? "invokable" : "");
+        if (auto cell = mem.getCell(name)) {
+            if (cell.value.kind == ValueKind.procValue)
+                result ~= CommandResolution(name, "proc", "");
+            else if (invokableObject(cell.value))
+                result ~= CommandResolution(name, "proc", "invokable");
         }
         if (mem.builtins.shellFunctions.find(name) !is null) result ~= CommandResolution(name, "function", "");
     }
@@ -193,8 +213,11 @@ void printResolution(CommandResolution resolution, Memory mem) {
     with (resolution) {
         if (kind == "alias") mem.outputFile.writeln(name, " is an alias for \"", detail, "\"");
         else if (kind == "keyword") mem.outputFile.writeln(name, " is a shell keyword");
-        else if (kind == "builtin") mem.outputFile.writeln(name, " is a shell builtin");
+        else if (kind == "builtin")
+            mem.outputFile.writeln(name, " is a ", detail.length ? detail ~ " " : "", "shell builtin");
         else if (kind == "file") mem.outputFile.writeln(name, " is ", detail);
+        else if (kind == "proc") mem.outputFile.writeln(name, " is a YSH ", detail.length ? detail : "proc");
+        else if (kind == "function") mem.outputFile.writeln(name, " is a shell function");
         else mem.outputFile.writeln(name, " is a ", kind);
     }
 }

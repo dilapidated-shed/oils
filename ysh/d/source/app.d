@@ -20,6 +20,7 @@ import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
 import yshd.source_report : formatSourceDiagnostic;
+import yshd.crash_dump : CrashDump;
 import yshd.help : HelpBuiltin, printHelpFlag;
 import yshd.help_resources : ResourceError, ResourceLoader, defaultResourceLoader, resourcePathRepr;
 import yshd.help_data : canonicalTopicMetadata;
@@ -128,6 +129,8 @@ private Memory shellMemory(string executablePath, string argumentZero, string[] 
     mem.initializeDirectory();
     mem.initializeArguments(argumentZero, arguments);
     mem.trace.configureMetrics(mem.getEnv("OILS_TRACE_DIR"));
+    auto crashDirectory = mem.getEnv("OILS_CRASH_DUMP_DIR");
+    if (crashDirectory.length) mem.crashDump = new CrashDump(crashDirectory);
     return mem;
 }
 
@@ -388,7 +391,10 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
         mem.diagnostic("ysh-d: internal interpreter failure: " ~ error.msg);
         return 1;
     }
-    catch (YshError error) { reportBatchError(mem, error); status = mem.lastStatus = error.status; }
+    catch (YshError error) {
+        reportBatchError(mem, error);
+        status = mem.lastStatus = error.status;
+    }
     catch (FileException error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 1; }
     // bin/oils_for_unix.py:main treats raw, unhandled I/O failures as2.
     // Ordinary builtin I/O failures have already returned their own status.
@@ -399,6 +405,7 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
     status = mem.traps.finish(mem, status);
     if (rc.interactive) mem.history.save(mem.historyPath());
     mem.trace.writeProcessMetrics(mem);
+    if (mem.crashDump !is null) mem.crashDump.write(mem, status);
     return status;
 }
 
