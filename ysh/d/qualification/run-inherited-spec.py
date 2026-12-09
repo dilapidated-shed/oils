@@ -713,10 +713,11 @@ write $answer $[6 * 7] @[['x', 'y']]; echo s=$answer; echo "value=$answer"; echo
 for i, item in red green blue { echo "$i:$item" }; echo hello world; echo -n joined;
 write one two; write --sep '_' --end ' END' -- alpha beta; write -n x; write y"""],
          b"a b\nc d\n42\n42\nx\ny\ns=42\nvalue=42\npre42-post\n0:red\n1:green\n2:blue\n"
-         b"hello world\njoinedone\ntwo\nalpha_beta ENDxy\n", 0, b""),
+         b"hello world\n-n joined\none\ntwo\nalpha_beta ENDxy\n", 0, b""),
         ("encodings", ["-c", r"write --json u'\u{3bc}' x; write --j8 b'\yfe\yff' y"],
          '"μ"\n"x"\nb\'\\yfe\\yff\'\n"y"\n'.encode("utf-8"), 0, b""),
-        ("echo", ["-c", r"echo -en 'abc\ndef\n'; echo -e xy 'ab\cde' zzz"], b"abc\ndef\nxy ab", 0, b""),
+        ("echo", ["-c", r"shopt --unset simple_echo; echo -en 'abc\ndef\n'; echo -e xy 'ab\cde' zzz"],
+         b"abc\ndef\nxy ab", 0, b""),
         ("printf", ["-c", r"shopt -s ysh:upgrade; printf '<%s>\n' alpha beta"], b"<alpha>\n<beta>\n", 0, b""),
         ("environment", ["-c", r"""setglobal ENV.YSH_D_PROBE = 'from-d'; sh -c 'printf "%s\n" "$YSH_D_PROBE"'"""],
          b"from-d\n", 0, b""),
