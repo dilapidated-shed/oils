@@ -651,6 +651,25 @@ package size_t scanQuotedCommand(string source, size_t start, ShellOptions optio
     }
 }
 
+// Simple operands can be scanned without constructing a word lexer. Hand
+// off as soon as a quote, escape, subscript, or parenthesized part can hide
+// a brace from this scan.
+private size_t plainParameterClose(string source, size_t position) {
+    int depth = 1;
+    for (; position < source.length; ++position) {
+        switch (source[position]) {
+        case '{': ++depth; break;
+        case '}':
+            if (--depth == 0) return position;
+            break;
+        case '(': case '[': case '"': case '\'': case '`': case '\\':
+            return size_t.max;
+        default: break;
+        }
+    }
+    return size_t.max;
+}
+
 // Braced parameters have their own word grammar. A command inside an
 // operand owns every byte up to its closing parenthesis.
 package size_t parameterExpansionClose(string source, size_t openOffset, bool quoted,
@@ -658,6 +677,8 @@ package size_t parameterExpansionClose(string source, size_t openOffset, bool qu
         HereDocumentPreview preview, CaptureBoundaries captures = null,
         size_t* newlineErrorOffset = null) {
     auto operand = openOffset + 1;
+    const plainClose = plainParameterClose(source, operand);
+    if (plainClose != size_t.max) return plainClose;
     if (operand + 1 < source.length && "!#".indexOf(source[operand]) >= 0 &&
             source[operand + 1] != '}') ++operand;
     if (operand < source.length && ProgramParser.asciiIdentifierContinue(source[operand])) {
