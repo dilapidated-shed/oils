@@ -504,7 +504,7 @@ YSH_REGRESSIONS = {
     "interactive-parameter-here-doc": 3,
     "nested-command-lexer": 4,
     "noclobber": 5,
-    "process-substitution": 13,
+    "process-substitution": 20,
     "tilde-expansion": 5,
     "wait-all": 5,
 }

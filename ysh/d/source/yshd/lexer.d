@@ -290,6 +290,15 @@ class Lexer {
         previewIncompleteParameter(input_[start .. $], quoted, options_, spliceSyntax, documentPreview_);
     }
 
+    package size_t bracedParameterClose(size_t openOffset, bool quoted, const SpliceSyntax* spliceSyntax = null) {
+        import yshd.program : parameterExpansionClose;
+        if (captureBoundaries !is null) captureReadEnd = input_.length;
+        const policy = expressionMode || previewsExpressionCapture
+            ? HereDocumentPolicy.disallow : hereDocumentPolicy_;
+        return parameterExpansionClose(input_, openOffset, quoted, options_, spliceSyntax, policy,
+            documentPreview_, captureBoundaries, &newlineErrorOffset_);
+    }
+
     @property bool inExtendedGlobArm() const {
         return boundaries_.length != 0 && boundaries_[$ - 1].extendedGlob;
     }
@@ -540,7 +549,11 @@ class Lexer {
                     // The child reader owns its newlines and any documents
                     // introduced inside the substitution.
                     auto fragment = commandFragmentKind(header, token, input_, syntax, atomExpected);
-                    if (fragment == CommandFragmentKind.arithmetic) {
+                    if (token.kind == TokenKind.dollar && header.startsWith("{")) {
+                        auto close = header.bracedParameterClose(token.offset + 1, false, &syntax);
+                        header.skipScalarExpansion(close + 1);
+                        atomExpected = false;
+                    } else if (fragment == CommandFragmentKind.arithmetic) {
                         header.skipScalarExpansion(shellArithmeticEnd(input_, token.offset + 1));
                         atomExpected = false;
                     } else if (fragment == CommandFragmentKind.shell || fragment == CommandFragmentKind.expression) {
@@ -708,6 +721,17 @@ class Lexer {
         return Token(TokenKind.extendedGlobOpen, input_[start .. position_], start);
     }
 
+    private bool beginsProcessSubstitution() const {
+        return startsWith("<(") || startsWith(">(");
+    }
+
+    private Token readProcessSubstitutionOpen() {
+        auto start = position_;
+        position_ += 2;
+        auto kind = input_[start] == '<' ? TokenKind.processSubIn : TokenKind.processSubOut;
+        return Token(kind, input_[start .. position_], start);
+    }
+
     private static bool parameterLiteralStop(char ch) {
         return "$`~/}\"'\0\\#%<>@!?+*".indexOf(ch) >= 0;
     }
@@ -724,6 +748,7 @@ class Lexer {
             return Token(TokenKind.eof, "", start);
         }
         auto ch = input_[start];
+        if (!arm && beginsProcessSubstitution()) return readProcessSubstitutionOpen();
         if (beginsExtendedGlob()) return readExtendedGlobOpen();
         if (previousToken_.offset + 1 == start &&
                 ((previousToken_.kind == TokenKind.dollar && "{[(".indexOf(ch) >= 0) ||
@@ -774,12 +799,8 @@ class Lexer {
         auto start = position_;
         auto c = input_[position_];
 
-        if ((c == '<' || c == '>') && shellWordMode() &&
-                position_ + 1 < input_.length && input_[position_ + 1] == '(') {
-            position_ += 2;
-            return Token(c == '<' ? TokenKind.processSubIn : TokenKind.processSubOut,
-                input_[start .. position_], start);
-        }
+        if ((c == '<' || c == '>') && shellWordMode() && beginsProcessSubstitution())
+            return readProcessSubstitutionOpen();
 
         if (c == '$' && position_ + 1 < input_.length && input_[position_ + 1] == '\'') {
             if (options_ !is null && options_.get("no_parse_osh"))
@@ -1753,6 +1774,18 @@ class Lexer {
                     position_ + 1 < input_.length &&
                     "[({".indexOf(input_[position_ + 1]) >= 0) {
                 auto open = input_[position_ + 1];
+                if (open == '{') {
+                    auto substitutionStart = position_;
+                    try position_ = bracedParameterClose(position_ + 1, true) + 1;
+                    catch (ExpressionHereDocumentError error) { throw error; }
+                    catch (YshError error) {
+                        previewParameterCapture(substitutionStart + 2, true);
+                        position_ = input_.length;
+                        throw error;
+                    }
+                    if (triple) commands ~= QuotedCommandSpan(substitutionStart - contentStart, position_ - contentStart);
+                    continue;
+                }
                 if (open == '(' && !startsWith("$((")) {
                     // Here-document bytes can contain unmatched quotes and
                     // parentheses that do not close the command or the word.
@@ -1770,13 +1803,8 @@ class Lexer {
                     }
                 }
                 if (captureBoundaries !is null) captureReadEnd = input_.length;
-                auto close = open == '[' ? ']' : open == '(' ? ')' : '}';
-                auto substitutionStart = position_;
-                try skipDollarDelimited(open, close, substitutionStart);
-                catch (LexError error) {
-                    if (open == '{') previewParameterCapture(substitutionStart + 2, true);
-                    throw error;
-                }
+                auto close = open == '[' ? ']' : ')';
+                skipDollarDelimited(open, close, position_);
                 continue;
             }
             if (input_[position_] == '"' && (!triple ||
