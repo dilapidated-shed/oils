@@ -17,6 +17,8 @@ import yshd.state : Memory, ReturnMode, Frame, SourcePosition;
 import yshd.debug_frame : DebugFrame, DebugScope;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
+import yshd.braces : BraceWordPart;
+import yshd.syntax_tree : SyntaxNode, SyntaxField, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -2448,6 +2450,8 @@ private class Parser {
     private bool validateNested_;
     private size_t lastConsumedEnd_;
     private ShellOptions options_;
+    private bool retainSyntaxAtoms_;
+    private BraceWordPart[Expr] syntaxAtoms_;
 
     private SpliceSyntax spliceSyntax_;
 
@@ -2467,6 +2471,12 @@ private class Parser {
             throw new ParseError(format("unexpected '%s' at byte %s", current_.text, current_.offset));
         }
         return result;
+    }
+
+    private Expr rememberAtom(Expr expression, Token token) {
+        if (retainSyntaxAtoms_)
+            syntaxAtoms_[expression] = BraceWordPart(token, source_[token.offset .. lastConsumedEnd_]);
+        return expression;
     }
 
     private void advance() {
@@ -2833,13 +2843,13 @@ private class Parser {
             return new PlaceExpr(name);
         case TokenKind.nullKeyword:
             advance();
-            return new LiteralExpr(Value.nullValue());
+            return rememberAtom(new LiteralExpr(Value.nullValue()), token);
         case TokenKind.trueKeyword:
             advance();
-            return new LiteralExpr(Value.boolean(true));
+            return rememberAtom(new LiteralExpr(Value.boolean(true)), token);
         case TokenKind.falseKeyword:
             advance();
-            return new LiteralExpr(Value.boolean(false));
+            return rememberAtom(new LiteralExpr(Value.boolean(false)), token);
         case TokenKind.integer:
             advance();
             auto digits = token.text.replace("_", "");
@@ -2860,21 +2870,21 @@ private class Parser {
                 integer = integer * radix + value;
             }
             if (integer > BigInt(long.max)) throw new ParseError("integer constant is too large");
-            return new LiteralExpr(Value.integer(integer));
+            return rememberAtom(new LiteralExpr(Value.integer(integer)), token);
         case TokenKind.floating:
             advance();
-            return new LiteralExpr(Value.floating(parseFloating(token.text.replace("_", ""))));
+            return rememberAtom(new LiteralExpr(Value.floating(parseFloating(token.text.replace("_", "")))), token);
         case TokenKind.doubleQuoted:
             advance();
             if (validateNested_) {
                 import yshd.program : validateDoubleQuoted;
                 validateDoubleQuoted(token.text, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
             }
-            return new DoubleQuotedExpr(token.text, spliceSyntax_);
+            return rememberAtom(new DoubleQuotedExpr(token.text, spliceSyntax_), token);
         case TokenKind.stringValue:
         case TokenKind.charValue:
             advance();
-            return new LiteralExpr(Value.str(token.text));
+            return rememberAtom(new LiteralExpr(Value.str(token.text)), token);
         case TokenKind.name:
             advance();
             return new VariableExpr(token.text);
@@ -3260,6 +3270,75 @@ void augmentPlace(string target, string op, string rhs, Memory mem,
 /// Build the expression tree without looking up names or evaluating it.
 void validateExpression(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null) {
     (new Parser(source, true, options, spliceSyntax)).parse();
+}
+
+private SyntaxNode syntaxOperator(string spelling) {
+    string id;
+    switch (spelling) {
+    case "+": id = "Arith_Plus"; break;
+    case "-": id = "Arith_Minus"; break;
+    case "*": id = "Arith_Star"; break;
+    case "/": id = "Arith_Slash"; break;
+    case "//": id = "Expr_DSlash"; break;
+    case "%": id = "Arith_Percent"; break;
+    case "**": id = "Arith_DStar"; break;
+    case "&": id = "Arith_Amp"; break;
+    case "|": id = "Arith_Pipe"; break;
+    case "^": id = "Arith_Caret"; break;
+    case "~": id = "Arith_Tilde"; break;
+    case "<<": id = "Arith_DLess"; break;
+    case ">>": id = "Arith_DGreat"; break;
+    case "++": id = "Arith_DPlus"; break;
+    case "and": id = "Expr_And"; break;
+    case "or": id = "Expr_Or"; break;
+    case "not": id = "Expr_Not"; break;
+    default: return null;
+    }
+    return SyntaxNode.token(id, spelling);
+}
+
+private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
+    if (auto atom = expr in atoms) {
+        string id;
+        switch (atom.token.kind) {
+        case TokenKind.nullKeyword: id = "Expr_Null"; break;
+        case TokenKind.trueKeyword: id = "Expr_True"; break;
+        case TokenKind.falseKeyword: id = "Expr_False"; break;
+        case TokenKind.integer:
+            auto spelling = atom.token.text;
+            id = spelling.startsWith("0x") ? "Expr_HexInt" : spelling.startsWith("0o") ? "Expr_OctInt" :
+                spelling.startsWith("0b") ? "Expr_BinInt" : "Expr_DecInt";
+            break;
+        case TokenKind.floating: id = "Expr_Float"; break;
+        default:
+            auto word = syntaxWord([*atom]);
+            return word is null ? null : word.fields[0].value;
+        }
+        return SyntaxNode.group("Const", [SyntaxNode.leaf(id), SyntaxNode.leaf("_")]);
+    }
+    if (auto variable = cast(VariableExpr)expr)
+        return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
+    if (auto unary = cast(UnaryExpr)expr) {
+        auto op = syntaxOperator(unary.op_);
+        auto operand = syntaxExpressionNode(unary.child_, atoms);
+        if (op is null || operand is null) return null;
+        return SyntaxNode.record("expr.Unary", [SyntaxField("op", op), SyntaxField("child", operand)]);
+    }
+    if (auto binary = cast(BinaryExpr)expr) {
+        auto op = syntaxOperator(binary.op_);
+        auto left = syntaxExpressionNode(binary.left_, atoms);
+        auto right = syntaxExpressionNode(binary.right_, atoms);
+        if (op is null || left is null || right is null) return null;
+        return SyntaxNode.record("expr.Binary", [SyntaxField("op", op), SyntaxField("left", left),
+            SyntaxField("right", right)]);
+    }
+    return null;
+}
+
+package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax) {
+    auto parser = new Parser(source, true, options, spliceSyntax);
+    parser.retainSyntaxAtoms_ = true;
+    return syntaxExpressionNode(parser.parse(), parser.syntaxAtoms_);
 }
 
 /// Command collectors use the actual expression atom parser for constructs

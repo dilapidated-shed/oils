@@ -3,7 +3,7 @@ module app;
 import std.file : FileException, exists, read;
 import std.exception : ErrnoException;
 import std.stdio : File, stderr, stdin, stdout, writeln;
-import std.string : fromStringz, indexOf, join;
+import std.string : fromStringz, indexOf, join, startsWith;
 import std.path : baseName, buildPath;
 import core.stdc.errno : ENOENT;
 import core.stdc.locale : setlocale, LC_CTYPE, LC_COLLATE;
@@ -13,7 +13,7 @@ import core.sys.posix.unistd : getuid, isatty;
 import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
 import yshd.program : Errexit, InteractiveInputLine, ShellExit, executeInteractiveCommand, executeProgram, executeStartupProgram,
-    parseProgram, renderInteractivePrompt;
+    parseProgram, renderInteractivePrompt, syntaxTreeText;
 import yshd.func_proc : ProcReturn;
 import yshd.glob : globPaths;
 import yshd.job_terminal : JobTerminal;
@@ -204,6 +204,8 @@ private struct MainLocation {
     size_t firstLine = 1;
 }
 
+private enum SyntaxTreeMode { disabled, abbreviated, validationOnly }
+
 private size_t locationLine(string argument) {
     import std.conv : to, ConvException;
     try { return to!size_t(argument); }
@@ -336,7 +338,8 @@ private int runInteractiveStdin(Memory mem) {
 }
 
 private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate() loadMain,
-        string mainPath = null, StartupRc rc = StartupRc.init, MainLocation location = MainLocation.init) {
+        string mainPath = null, StartupRc rc = StartupRc.init, MainLocation location = MainLocation.init,
+        SyntaxTreeMode syntaxTree = SyntaxTreeMode.disabled) {
     mem.jobs.ownsAllChildren = true;
     if (mainPath !is null) mem.mainDebugSource = mainPath;
     JobTerminal terminal;
@@ -369,8 +372,14 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
     mem.registerSource(source, location.firstLine, label, pathLabel);
     if (rc.interactive) mem.history.load(mem.historyPath());
     try {
-        if (!rc.interactive && mem.options.get("noexec")) {
+        if (syntaxTree == SyntaxTreeMode.abbreviated) {
+            import yshd.pretty : terminalWidth;
+            mem.outputFile.writeln(syntaxTreeText(source, mem.options, terminalWidth(mem.outputFile.fileno())));
+            return 0;
+        } else if (syntaxTree == SyntaxTreeMode.validationOnly ||
+                (!rc.interactive && mem.options.get("noexec"))) {
             parseProgram(source, ReturnMode.shell, mem.options);
+            if (syntaxTree == SyntaxTreeMode.validationOnly) mem.errorFile.writeln("AST not printed.");
             return 0;
         } else if (loadMain is null) {
             // Forced-interactive command strings and redirected input have no
@@ -436,6 +445,8 @@ int main(string[] args) {
         bool versionRequested;
         bool helpRequested;
         bool catEmRequested;
+        bool syntaxTreeRequested;
+        string astFormat;
         bool showShellOptions;
         bool xtraceToDebugFile;
         string debugPath;
@@ -484,21 +495,22 @@ int main(string[] args) {
             } else if (option == "--tool") {
                 ++sourceIndex;
                 if (sourceIndex == args.length) throw new UsageError("--tool requires a tool name");
-                if (args[sourceIndex] != "cat-em")
-                    throw new UsageError("untranslated shell tool: " ~ args[sourceIndex]);
-                catEmRequested = true;
-                ++sourceIndex;
+                auto requested = args[sourceIndex++];
+                catEmRequested = requested == "cat-em";
+                syntaxTreeRequested = requested == "syntax-tree";
+                if (!catEmRequested && !syntaxTreeRequested)
+                    throw new UsageError("untranslated shell tool: " ~ requested);
             } else if (option == "-n") {
                 options.setOld("noexec", true);
                 ++sourceIndex;
-            } else if (option == "--ast-format" || option == "--ast-format=none") {
+            } else if (option == "--ast-format" || option.startsWith("--ast-format=")) {
                 if (option == "--ast-format") {
                     ++sourceIndex;
-                    if (sourceIndex == args.length || args[sourceIndex] != "none") {
-                        stderr.writeln("ysh-d: --ast-format currently requires none");
-                        return 2;
-                    }
-                }
+                    if (sourceIndex == args.length) throw new UsageError("--ast-format requires a format");
+                    astFormat = args[sourceIndex];
+                } else astFormat = option["--ast-format=".length .. $];
+                if (astFormat != "none" && astFormat != "abbrev-text")
+                    throw new UsageError("Untranslated AST format: " ~ astFormat);
                 ++sourceIndex;
             } else if (option == "--") {
                 ++sourceIndex;
@@ -557,6 +569,11 @@ int main(string[] args) {
             return 0;
         }
 
+        auto syntaxTree = SyntaxTreeMode.disabled;
+        if (syntaxTreeRequested || (options.get("noexec") && astFormat == "abbrev-text")) {
+            syntaxTree = astFormat == "none" ? SyntaxTreeMode.validationOnly : SyntaxTreeMode.abbreviated;
+            rc.interactive = false;
+        }
         if (debugPath is null) {
             import core.stdc.stdlib : getenv;
             import core.sys.posix.unistd : getpid;
@@ -571,7 +588,8 @@ int main(string[] args) {
             return mem;
         }
         if (location.label is null) location.firstLine = 1;
-        if (!commandString && sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
+        if (syntaxTree == SyntaxTreeMode.disabled && !commandString &&
+                sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
         if (rc.interactive && !commandString) {
             auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
             auto mem = configuredMemory(argumentZero, args[sourceIndex .. $]);
@@ -582,7 +600,7 @@ int main(string[] args) {
             // test case on stdin. Batch stdin is therefore a first-class YSH
             // entry path rather than an error case.
             auto mem = configuredMemory(args[0], args[sourceIndex < args.length ? sourceIndex + 1 : sourceIndex .. $]);
-            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc, location);
+            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc, location, syntaxTree);
         }
 
         if (commandString) {
@@ -594,14 +612,15 @@ int main(string[] args) {
             auto mem = configuredMemory(argumentZero, arguments);
             if (args.length > sourceIndex + 1) mem.mainDebugSource = argumentZero;
             if (location.label is null) location.label = "[ -c flag ]";
-            return runBatch(mem, evalPaths, () => source, null, rc, location);
+            return runBatch(mem, evalPaths, () => source, null, rc, location, syntaxTree);
         }
 
         if (evalPaths.length || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
+                syntaxTree != SyntaxTreeMode.disabled ||
                 exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
             auto path = args[sourceIndex];
             auto mem = configuredMemory(path, args[sourceIndex + 1 .. $]);
-            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc, location);
+            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc, location, syntaxTree);
         }
 
         auto source = args[sourceIndex .. $].join(" ");

@@ -10,6 +10,7 @@ import std.utf : toUTF32;
 import yshd.io_ysh : encodeBString, encodeJ8String, utf8ScalarLength;
 import yshd.libc_text : wchar_t, wcswidth, winsize, ioctl, TIOCGWINSZ;
 import yshd.state : Cell;
+import yshd.syntax_tree : SyntaxNode, SyntaxNodeKind;
 import yshd.traps : shellQuote;
 import yshd.value : Value, ValueKind, kindName, shellArrayKeys, stringify;
 
@@ -89,17 +90,17 @@ private Doc surrounded(string left, Doc child, string right, string spacing = ""
         wrap(DocKind.indent, concat([lineBreak(spacing), child]), indentation),
         lineBreak(""), text(right)]));
 }
-private Doc tabular(Doc[] items) {
+private Doc tabular(Doc[] items, string separator = ",") {
     if (!items.length) return text("");
     size_t maximum;
     foreach (item; items) maximum = max(maximum, item.measure.flat);
-    auto singleColumn = joined(items);
-    if (maximum + 2 > 22) return singleColumn;
+    auto singleColumn = joined(items, separator);
+    if (maximum + separator.length + 1 > 22) return singleColumn;
     Doc[] table;
     foreach (index, item; items) {
         table ~= wrap(DocKind.flat, item);
         if (index + 1 < items.length)
-            table ~= [text(","), wrap(DocKind.group, lineBreak(" ".replicate(maximum - item.measure.flat + 1)))];
+            table ~= [text(separator), wrap(DocKind.group, lineBreak(" ".replicate(maximum - item.measure.flat + 1)))];
     }
     return wrap(DocKind.group, ifFlat(singleColumn, concat(table)));
 }
@@ -272,18 +273,34 @@ private Doc asdlRecord(string name, Doc[] fields) {
     return surrounded("(" ~ name, joined(fields, ""), ")", " ", 2);
 }
 
+private Doc asdlLeaf(string value) {
+    import yshd.trace : canOmitJ8Quotes;
+    auto encoded = canOmitJ8Quotes(value) ? value : encodeJ8String(value);
+    auto doc = text(encoded);
+    // HNodeEncoder treats its encoded leaves as byte-width text.
+    doc.measure.flat = encoded.length;
+    return doc;
+}
+
+private Doc syntaxDoc(SyntaxNode node) {
+    if (node.kind == SyntaxNodeKind.leaf) return asdlLeaf(node.label);
+    Doc[] children;
+    foreach (field; node.fields) {
+        auto child = syntaxDoc(field.value);
+        children ~= field.name is null ? child : concat([text(field.name ~ ":"), child]);
+    }
+    if (node.kind == SyntaxNodeKind.array)
+        return children.length ? surrounded("[", tabular(children, ""), "]", "", 2) : text("[]");
+    if (!children.length) return text(node.left ~ node.label ~ node.right);
+    return surrounded(node.left ~ node.label, joined(children, ""), node.right,
+        node.label.length ? " " : "", 2);
+}
+
+package string formatSyntaxTree(SyntaxNode root, size_t width) { return render(syntaxDoc(root), width); }
+
 private class AsdlEncoder {
     bool[Object] active;
-    private Doc leaf(string value) {
-        bool plain = value.length != 0 && value != "true" && value != "false" && value != "null";
-        foreach (ch; value) if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '/' || ch == '-')) plain = false;
-        auto encoded = plain ? value : encodeJ8String(value);
-        auto doc = text(encoded);
-        // HNodeEncoder treats its encoded leaves as byte-width text.
-        doc.measure.flat = encoded.length;
-        return doc;
-    }
+    alias leaf = asdlLeaf;
     private Doc record(string name, Doc[] fields) {
         return asdlRecord(name, fields);
     }
