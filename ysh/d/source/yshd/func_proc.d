@@ -7,6 +7,7 @@ import yshd.lexer : HereDocumentPolicy;
 import yshd.options : SpliceSyntax;
 import yshd.program : executeProcedureBody;
 import yshd.trace : TraceScope;
+import yshd.debug_frame : DebugScope;
 import yshd.state : Frame, Memory, ReturnMode, BuiltinRegistry;
 import yshd.value : Value, ValueKind, YshDict, YshError, YshTypeError;
 
@@ -250,6 +251,11 @@ class YshFunction {
 }
 
 
+struct ProcDocumentation {
+    string text;
+    bool present;
+}
+
 /// User-defined proc word-argument binding from ysh/func_proc.py.
 ///
 /// An open proc (no signature) receives its command words in ARGV. A closed
@@ -257,6 +263,8 @@ class YshFunction {
 /// block proc argument groups are layered separately by the command parser.
 class YshProc {
     string name;
+    ProcDocumentation documentation;
+    private string definitionLabel;
     bool shellCompatible;
     Frame moduleFrame;
     bool openSignature;
@@ -292,6 +300,7 @@ class YshProc {
         this.wordParameters = wordParameters;
         this.restWordName = restWordName;
         this.bodySource = bodySource;
+        definitionLabel = definitionMemory.sourcePosition(bodySource, 0).label;
         this.attributeScope = attributeScope;
         this.multiline = multiline;
         spliceSyntax_ = spliceSyntax is null ? definitionMemory.options.spliceSyntax() : *spliceSyntax;
@@ -341,14 +350,14 @@ class YshProc {
 
     Value invoke(string[] words, Memory callerMemory = null,
             EvaluatedArguments arguments = EvaluatedArguments.init) {
+        auto memory = callerMemory is null ? new Memory() : callerMemory;
+        auto debugSite = DebugScope(memory, memory.currentCommandLocation, name, definitionLabel);
         if (shellCompatible) {
             if (arguments.positional.length || (arguments.named !is null && arguments.named.length) || arguments.hasBlock)
                 throw new YshTypeError("Shell functions do not accept typed arguments");
-            auto memory = callerMemory is null ? new Memory() : callerMemory;
             auto traceScope = TraceScope(memory, "proc", [name] ~ words);
             return invokeShell(words, memory);
         }
-        auto memory = callerMemory is null ? new Memory() : callerMemory;
         auto previousGlobal = memory.setActiveGlobalFrame(moduleFrame);
         auto previousBuiltins = memory.builtins;
         auto previousMode = memory.returnMode;
@@ -465,8 +474,7 @@ class YshProc {
         auto scopeOptions = [ShellOptions.number("dynamic_scope")];
         memory.options.push(scopeOptions, memory.options.get("dynamic_scope"));
         scope (exit) memory.options.pop(scopeOptions);
-        auto shellFrame = memory.pushEnclosed(null);
-        shellFrame.shellFunctionName = name;
+        memory.pushEnclosed(null);
         scope (exit) {
             memory.popFrame();
             memory.setActiveGlobalFrame(previousGlobal);

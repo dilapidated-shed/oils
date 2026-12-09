@@ -87,8 +87,9 @@ echo normal-after
         }
         // Parse-only validates continuation syntax without running any word,
         // substitution, branch, procedure or effect.
+        mem.options.set("parse_brace", true);
         parseProgram("... echo\n $(exit 94)\n $undefined\n ;\n... while true { exit 95; }\n;",
-            ReturnMode.shell, new ShellOptions());
+            ReturnMode.shell, mem.options);
     }
 
     unittest {

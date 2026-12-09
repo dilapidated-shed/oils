@@ -10,6 +10,7 @@ import yshd.value : ValueKind, YshDict, StructuredError;
 /// osh/glob_.py:Globber.DoShellGlob / DoLibcGlob. libc owns filesystem glob
 /// traversal; D owns option/global filtering and structured error conversion.
 string[] globPaths(string pattern, Memory mem, bool shellFilters = true) {
+    mem.requireImpure("File globs");
     string[] ignored;
     bool hasIgnore;
     if (shellFilters) {

@@ -91,10 +91,20 @@ class ShellOptions {
     }
 
     void setOld(string name, bool enabled) {
-        if (isGroup(name)) { set(name, enabled); return; }
         auto index = number(name);
         if (spec(index).builtin != "set") throw new UsageError("invalid set option: " ~ name);
         set(index, enabled);
+    }
+
+    string renderSetOptions() const {
+        import std.array : appender;
+        auto output = appender!string();
+        foreach (number; visible(true)) {
+            output.put(get(number) ? "set -o " : "set +o ");
+            output.put(spec(number).name);
+            output.put('\n');
+        }
+        return output.data;
     }
 
     // CLI initialization owns the read-only interactive option.

@@ -196,6 +196,7 @@ version (unittest) {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         mem.options.set("ysh:all", true);
+        mem.options.set("no_parse_dbracket", false);
         executeProgram(`
             var count = 0
             while [[ $count -lt 2 ]]; do

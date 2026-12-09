@@ -18,11 +18,13 @@ bool tildeUserByte(char ch) {
 string evaluateTilde(string user, Memory mem) {
     passwd* account;
     if (user.length) {
+        mem.requireImpure("Account database lookups");
         account = getpwnam(user.toStringz());
     } else {
         bool defined;
         auto home = mem.promptHome(&defined);
         if (defined) return home;
+        mem.requireImpure("Account database lookups");
         account = getpwuid(getuid());
     }
 

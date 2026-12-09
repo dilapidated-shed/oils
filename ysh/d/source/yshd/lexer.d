@@ -39,6 +39,7 @@ enum TokenKind {
     floating,
     stringValue,
     doubleQuoted,
+    backtickSubstitution,
     charValue,
     name,
 
@@ -243,6 +244,7 @@ class Lexer {
     package bool readHereDocumentsAtNewline;
     package CaptureBoundaries captureBoundaries;
     package size_t captureReadEnd;
+    package bool retainedCasePattern;
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
             ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
@@ -443,9 +445,10 @@ class Lexer {
         bool conditional = boundary.conditional || (commandStart_ && token.kind == TokenKind.leftBracket &&
             token.offset + 1 < input_.length && input_[token.offset + 1] == '[');
         bool declarationBody = declarationHeader_ && !expressionDepth_ && token.kind == TokenKind.leftBrace;
-        if (emitNewlines_ && !expressionCommand_ && !expressionDepth_ && !boundary.expression && !boundary.parameter &&
-                !substitution && !declarationBody && (token.kind == TokenKind.leftBrace || token.kind == TokenKind.rightBrace) &&
-                braceInWord(token.offset)) token.kind = TokenKind.name;
+        if ((token.kind == TokenKind.leftBrace || token.kind == TokenKind.rightBrace) &&
+                !boundary.expression && !boundary.parameter && !substitution &&
+                (retainedCasePattern || (emitNewlines_ && !expressionCommand_ && !expressionDepth_ &&
+                    !declarationBody && braceInWord(token.offset)))) token.kind = TokenKind.name;
         token.wordBracket = emitNewlines_ && options_ !is null && !options_.get("parse_bracket") &&
             !expressionCommand_ && !bracketArguments_ && !boundary.expression && !substitution && !conditional &&
             (token.kind == TokenKind.leftBracket || token.kind == TokenKind.rightBracket);
@@ -817,6 +820,11 @@ class Lexer {
 
         if (c == '\\') {
             return characterEscapeToken();
+        }
+
+        if (c == '`' && (shellWordMode() || atParameterWordTopLevel || inExtendedGlobArm)) {
+            checkBacktickOption();
+            return Token(TokenKind.backtickSubstitution, readBacktickCommand(input_, position_, false), start);
         }
 
         if (c == '"') {
@@ -1770,6 +1778,13 @@ class Lexer {
         auto contentStart = position_;
         QuotedCommandSpan[] commands;
         while (position_ < input_.length) {
+            if (input_[position_] == '`') {
+                checkBacktickOption();
+                auto commandStart = position_;
+                readBacktickCommand(input_, position_, true);
+                if (triple) commands ~= QuotedCommandSpan(commandStart - contentStart, position_ - contentStart);
+                continue;
+            }
             if (input_[position_] == '$' &&
                     position_ + 1 < input_.length &&
                     "[({".indexOf(input_[position_ + 1]) >= 0) {
@@ -1827,6 +1842,36 @@ class Lexer {
             "unterminated double-quoted string at byte %s", start));
     }
 
+    private void checkBacktickOption() {
+        if (expressionMode || (options_ !is null && options_.get("no_parse_backticks")))
+            throw new LexError("Backtick should be $(cmd) or \\` (no_parse_backticks, OILS-ERR-18)");
+    }
+
+}
+
+// The OSH Backtick mode removes only escapes for dollar, backtick, and
+// backslash, plus escaped double quotes inside a double-quoted word.
+package string readBacktickCommand(string source, ref size_t position, bool quoted) {
+    auto start = ++position;
+    string command;
+    while (position < source.length) {
+        auto ch = source[position];
+        if (ch == '`') {
+            auto tail = source[start .. position++];
+            return command.length ? command ~ tail : tail;
+        }
+        if (ch == '\\' && position + 1 < source.length) {
+            auto next = source[position + 1];
+            if ("$`\\".indexOf(next) >= 0 || (quoted && next == '"')) {
+                command ~= source[start .. position] ~ next;
+                position += 2;
+                start = position;
+                continue;
+            }
+        }
+        ++position;
+    }
+    throw new LexError("Unexpected EOF while looking for closing backtick");
 }
 
 unittest {

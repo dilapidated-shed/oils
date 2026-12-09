@@ -47,6 +47,8 @@ private string quotePromptData(string text) {
 
 private string promptSubstitution(char code, string argument, Memory mem, string language) {
     enum versionText = sourceVersionBytes[0 .. sourceVersionBytes.indexOf('\n')];
+    if (mem.pureEvaluation && "$uhHAD".indexOf(code) >= 0)
+        mem.requireImpure("Host prompt lookups");
     switch (code) {
     case '$': return geteuid() == 0 ? "#" : "$";
     case 'u':

@@ -3,11 +3,18 @@ module yshd.completion_files;
 import core.stdc.errno : errno;
 import core.sys.posix.dirent : closedir, opendir, readdir;
 import core.sys.posix.sys.stat : S_ISDIR, stat, stat_t;
+import core.sys.posix.unistd : X_OK, access;
+import std.string : indexOf;
 import std.string : fromStringz, toStringz;
+
+bool completionIsDirectory(string path) {
+    stat_t details;
+    return path.indexOf('\0') < 0 && stat(path.toStringz(), &details) == 0 && S_ISDIR(details.st_mode);
+}
 
 /// core/completion.py:FileSystemAction with add_slash disabled. Candidate
 /// spelling follows os_path.split()/join() and is compared byte for byte.
-string[] completionPaths(string prefix, bool directoriesOnly) {
+string[] completionPaths(string prefix, bool directoriesOnly, bool executableOnly = false) {
     size_t slashEnd;
     foreach (index, character; prefix) {
         if (character == '\0') return null;
@@ -37,10 +44,8 @@ string[] completionPaths(string prefix, bool directoriesOnly) {
                 name.length < namePrefix.length || name[0 .. namePrefix.length] != namePrefix) continue;
 
         auto path = stem ~ name.idup;
-        if (directoriesOnly) {
-            stat_t details;
-            if (stat(path.toStringz(), &details) || !S_ISDIR(details.st_mode)) continue;
-        }
+        if (directoriesOnly && !completionIsDirectory(path)) continue;
+        if (executableOnly && access(path.toStringz(), X_OK)) continue;
         candidates ~= path;
     }
 }

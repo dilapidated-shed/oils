@@ -84,6 +84,22 @@ version (unittest) {
 
     unittest {
         auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`
+            name=AbC
+            names=(Aa Bb)
+            reference=name
+            printf '%s\n' "${name,}" "${name,,}" "${name^}" "${name^^}"
+            printf '%s\n' "${names[@],,}" "${!reference^^}"
+        `, mem);
+        output.rewind();
+        foreach (line; ["abC\n", "abc\n", "AbC\n", "ABC\n", "aa\n", "bb\n", "ABC\n"])
+            assert(output.readln() == line);
+        assert(output.readln() == "");
+    }
+
+    unittest {
+        auto output = File.tmpfile();
         auto error = File.tmpfile();
         auto mem = new Memory(File.tmpfile(), output, error);
         mem.initializeArguments("osh-d", ["printf", "unexpected output"]);

@@ -17,11 +17,33 @@ import yshd.command_lookup : SearchPath;
 import yshd.help : HelpBuiltin;
 import yshd.help_resources : EmbeddedResourceLoader;
 import yshd.help_data : canonicalTopicMetadata;
+import yshd.completion : CompletionSpec, CompletionOptions;
+import yshd.hay : HayState;
 
 enum ReturnMode { shell, functionValue, procValue }
 enum NameRefFlag { unchanged, set, clear }
 
 public import yshd.value : RegexMatch;
+
+struct SourcePosition {
+    string label = "[ stdin ]";
+    size_t line = 1;
+    string lineText;
+    size_t column;
+    size_t length = 1;
+    bool pathLabel;
+}
+
+/// A compressed span in a derived source. Positions after the replacement
+/// advance by the number of omitted bytes in the original source.
+struct SourceGap {
+    size_t offset;
+    size_t removed;
+}
+
+bool isDebugShellArray(string name) {
+    return name == "FUNCNAME" || name == "BASH_SOURCE" || name == "BASH_LINENO";
+}
 
 /// A YSH variable cell. The shape follows core/runtime.asdl's Cell closely
 /// enough for the D translation to preserve identity when a frame is enclosed.
@@ -84,7 +106,6 @@ class BuiltinRegistry {
 /// remain in Memory's active frame stack and are never captured by this link.
 class Frame {
     FrameCells cells;
-    string shellFunctionName;
 
     @property Frame enclosed() {
         auto cell = cells.find("__E__");
@@ -227,6 +248,8 @@ class ShellArgumentFrame {
 
 /// The translated lexical frames and shell registers of core/state.py:Mem.
 class Memory {
+    CompletionSpec[string] completionSpecs;
+    CompletionOptions completionOptions;
     HelpBuiltin helpBuiltin;
     SearchPath searchPath;
     private YshDict environmentDefaults;
@@ -241,9 +264,46 @@ class Memory {
     bool canReplaceProcess;
     // CLI -n applies to the main input after startup files have executed.
     bool evaluatingStartup;
+    // Inherited by called procs, functions, and even aliases of io->eval.
+    bool pureEvaluation;
+    private HayState hay_;
+
+    HayState hayState() {
+        if (hay_ is null) hay_ = new HayState();
+        return hay_;
+    }
+
+    bool resolvesHayNode(string name) {
+        return hay_ !is null && hay_.resolves(name);
+    }
+
+    @property bool collectingHayAttributes() const {
+        return hay_ !is null && hay_.collectingAttributes;
+    }
+
+    @property bool runningHay() {
+        enum option = ShellOptions.number("_running_hay");
+        return options.get(option);
+    }
+
+    void requireImpure(string operation) {
+        if (pureEvaluation)
+            throw new StructuredError(5, operation ~ " aren't allowed in pure mode (OILS-ERR-204)",
+                new YshDict());
+    }
+
+    int rejectPureCommand(string command) {
+        writeDiagnostic("ysh-d: Command '" ~ command ~ "' not found in pure mode (OILS-ERR-102)");
+        return 127;
+    }
+
     Frame globalFrame;
     Frame currentFrame;
     private Frame[] frameStack;
+    import yshd.debug_frame : DebugSite;
+    DebugSite[] debugStack;
+    size_t visibleDebugDepth = size_t.max;
+    string mainDebugSource;
     BuiltinRegistry builtins;
     private size_t loopDepth;
     int lastStatus;
@@ -254,41 +314,78 @@ class Memory {
     ProcessSubstitutionScope processSubstitutions;
     size_t errTrapSuppression;
     size_t currentLine = 1;
+    SourcePosition currentCommandLocation;
+    SourcePosition firstCommandOperandLocation;
     bool preserveLine;
-    private struct SourceRoot { string source; size_t firstLine; }
+    private struct SourceRoot {
+        string source;
+        size_t firstLine = 1;
+        string label = "[ stdin ]";
+        string firstLinePrefix;
+        bool pathLabel;
+        string original;
+        size_t originalOffset;
+        SourceGap[] gaps;
+    }
     private SourceRoot[] sourceRoots;
 
-    void registerSource(string source, size_t firstLine = 1) {
+    void registerSource(string source, size_t firstLine = 1, string label = "[ stdin ]", bool pathLabel = false) {
+        if (findSourceRoot(source) is null) sourceRoots ~= SourceRoot(source, firstLine, label, "", pathLabel);
+    }
+
+    void registerDerivedSource(string source, string original, size_t offset, SourceGap[] gaps = null) {
+        if (findSourceRoot(source) !is null) return;
+        auto origin = sourcePosition(original, offset);
+        sourceRoots ~= SourceRoot(source, origin.line, origin.label, origin.lineText[0 .. origin.column],
+            origin.pathLabel, original, offset, gaps);
+    }
+
+    private const(SourceRoot)* findSourceRoot(string source) const {
         auto address = cast(size_t)source.ptr;
-        foreach (root; sourceRoots) {
+        foreach (ref const root; sourceRoots) {
             auto base = cast(size_t)root.source.ptr;
-            if (address >= base && address + source.length <= base + root.source.length) return;
+            if (address >= base && address + source.length <= base + root.source.length) return &root;
         }
-        sourceRoots ~= SourceRoot(source, firstLine);
+        return null;
     }
 
-    void registerDerivedSource(string source, string original, size_t offset) {
-        auto saved = currentLine;
-        auto savedPreserve = preserveLine;
-        preserveLine = false;
-        setSourcePosition(original, offset);
-        sourceRoots ~= SourceRoot(source, currentLine);
-        currentLine = saved;
-        preserveLine = savedPreserve;
+    SourcePosition sourcePosition(string source, size_t offset, size_t length = 1) const {
+        SourcePosition result;
+        result.length = length;
+        string firstLinePrefix;
+        if (auto root = findSourceRoot(source)) {
+            offset += cast(size_t)source.ptr - cast(size_t)root.source.ptr;
+            if (root.gaps.length) {
+                auto originalOffset = root.originalOffset + offset;
+                foreach (gap; root.gaps) {
+                    if (gap.offset >= offset) break;
+                    originalOffset += gap.removed;
+                }
+                return sourcePosition(root.original, originalOffset, length);
+            }
+            source = root.source;
+            result.label = root.label;
+            result.line = root.firstLine;
+            result.pathLabel = root.pathLabel;
+            firstLinePrefix = root.firstLinePrefix;
+        }
+        size_t start;
+        foreach (i, char ch; source[0 .. offset]) {
+            if (ch == '\n') { ++result.line; start = i + 1; }
+        }
+        if (start) firstLinePrefix = "";
+        auto end = offset;
+        while (end < source.length && source[end] != '\n') ++end;
+        result.lineText = source[start .. end];
+        if (firstLinePrefix.length) result.lineText = firstLinePrefix ~ result.lineText;
+        result.column = firstLinePrefix.length + offset - start;
+        return result;
     }
 
-    void setSourcePosition(string source, size_t offset) {
+    void setSourcePosition(string source, size_t offset, size_t length = 1) {
         if (preserveLine) return;
-        auto address = cast(size_t)source.ptr;
-        foreach (root; sourceRoots) {
-            auto base = cast(size_t)root.source.ptr;
-            if (address < base || address + source.length > base + root.source.length) continue;
-            currentLine = root.firstLine;
-            foreach (ch; root.source[0 .. address - base + offset]) if (ch == '\n') ++currentLine;
-            return;
-        }
-        currentLine = 1;
-        foreach (ch; source[0 .. offset]) if (ch == '\n') ++currentLine;
+        currentCommandLocation = sourcePosition(source, offset, length);
+        currentLine = currentCommandLocation.line;
     }
     ReturnMode returnMode;
     RegexMatch regexMatch;
@@ -552,6 +649,8 @@ class Memory {
         import yshd.expr : builtinNamespaces, builtinFunctionNames, builtinFunctionValue;
         builtins = new BuiltinRegistry();
         builtins.cells["__defaults__"] = new Cell(Value.dictRef(environmentDefaults));
+        builtins.cells["LIB_OSH"] = new Cell(Value.str("///osh"));
+        builtins.cells["LIB_YSH"] = new Cell(Value.str("///ysh"));
         foreach (name, value; builtinNamespaces()) builtins.cells[name] = new Cell(value);
         foreach (name; builtinFunctionNames) builtins.cells[name] = new Cell(builtinFunctionValue(name));
         import yshd.module_ysh : moduleInvokeValue;
@@ -579,7 +678,9 @@ class Memory {
         shellEnvironmentInitialized = true;
         if (options.get("no_init_globals")) return;
         foreach (name, value; baseEnvironment) {
-            if (globalFrame.cells.find(name) !is null) continue;
+            // OSH inherits PS4. IFS, OPTIND and the state registers keep
+            // their shell-owned initialization.
+            if (name != "PS4" && globalFrame.cells.find(name) !is null) continue;
             auto cell = new Cell(value);
             cell.exported = true;
             globalFrame.cells.set(name, cell);
@@ -793,7 +894,15 @@ class Memory {
     }
 
     Value get(string name) {
-        if (name == "FUNCNAME") return shellFunctionNames();
+        return lookupVariableValue(name, false, false);
+    }
+
+    Value getVariableOrNull(string name, bool dynamic) {
+        return lookupVariableValue(name, dynamic, true);
+    }
+
+    private Value lookupVariableValue(string name, bool dynamic, bool allowUndefined) {
+        if (isDebugShellArray(name)) return debugShellArray(name);
         if (name == "PIPESTATUS") {
             auto values = new YshDict();
             import std.conv : to;
@@ -801,7 +910,10 @@ class Memory {
             return Value.shellArray(values);
         }
         if (name == "_this_dir") {
-            if (!sourceDirectories.length) throw new FatalRuntimeError("$_this_dir is not defined");
+            if (!sourceDirectories.length) {
+                if (allowUndefined) return Value.nullValue();
+                throw new FatalRuntimeError("$_this_dir is not defined");
+            }
             return Value.str(sourceDirectories[$ - 1]);
         }
         if (name == "_pipeline_status" || name == "_process_sub_status") {
@@ -810,8 +922,13 @@ class Memory {
                 statuses ~= Value.integer(status);
             return Value.list(statuses);
         }
-        Frame ignored;
-        auto cell = lookupLocalOrGlobal(name, ignored);
+        Frame frame;
+        auto cell = lookupLocalOrGlobal(name, frame, dynamic);
+        if (allowUndefined) {
+            if (name == "LINENO" || name == "BASHPID") return Value.str(wordVariable(name));
+            cell = resolveNameOrRef(name, frame, cell);
+            if (cell is null || cell.shellUndefined) return Value.nullValue();
+        }
         if (cell is null) {
             throw new FatalRuntimeError(format("Undefined variable '%s'", name));
         }
@@ -824,6 +941,7 @@ class Memory {
     }
 
     Cell getShellCell(string name) {
+        if (isDebugShellArray(name)) return new Cell(debugShellArray(name), true);
         Frame frame;
         auto cell = lookupLocalOrGlobal(name, frame, options.get("dynamic_scope"));
         cell = resolveNameOrRef(name, frame, cell);
@@ -880,10 +998,11 @@ class Memory {
         import yshd.value : stringify;
         if (name == "LINENO") { import std.conv : to; return to!string(currentLine); }
         if (name == "BASHPID") { import std.conv : to; import core.sys.posix.unistd : getpid; return to!string(getpid()); }
-        if (name == "FUNCNAME") {
-            foreach_reverse (frame; frameStack)
-                if (frame.shellFunctionName.length) return frame.shellFunctionName;
-            return "main";
+        if (isDebugShellArray(name)) {
+            auto array = debugShellArray(name);
+            if (auto first = array.shellContainer.find("0")) return first.stringValue;
+            if (nounset) throw new UnsetVariableError("Undefined variable '" ~ name ~ "'");
+            return "";
         }
         if (name == "_this_dir") {
             if (!sourceDirectories.length) {
@@ -1044,13 +1163,20 @@ class Memory {
         return resolveNameOrRef(targetName, targetFrame, cell);
     }
 
-    Value shellFunctionNames() {
+    private Value debugShellArray(string name) {
         auto values = new YshDict();
         import std.conv : to;
         size_t index;
-        foreach_reverse (frame; frameStack) if (frame.shellFunctionName.length)
-            values.set(to!string(index++), Value.str(frame.shellFunctionName));
-        values.set(to!string(index), Value.str("main"));
+        foreach_reverse (site; debugStack) {
+            if (!site.shellName.length) continue;
+            auto element = name == "FUNCNAME" ? site.shellName :
+                name == "BASH_SOURCE" ? site.definitionLabel : to!string(site.position.line);
+            values.set(to!string(index++), Value.str(element));
+        }
+        if (mainDebugSource.length) {
+            auto element = name == "FUNCNAME" ? "main" : name == "BASH_SOURCE" ? mainDebugSource : "0";
+            values.set(to!string(index), Value.str(element));
+        }
         return Value.shellArray(values);
     }
 

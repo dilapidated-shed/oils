@@ -33,6 +33,10 @@ class ModuleInvoke : YshBuiltinProc {
             if (value.kind == ValueKind.procValue || (value.kind == ValueKind.objectValue &&
                     value.objectValue.prototype !is null && value.objectValue.prototype.find("__invoke__") !is null)) {
                 auto traceScope = TraceScope(mem, "module-invoke", mem.trace.commandArgv);
+                auto savedLocation = mem.currentCommandLocation;
+                if (mem.firstCommandOperandLocation.lineText.length)
+                    mem.currentCommandLocation = mem.firstCommandOperandLocation;
+                scope (exit) mem.currentCommandLocation = savedLocation;
                 if (invokeProcedure(*value, words[1 .. $], mem, arguments, "", false)) return;
             }
         }
@@ -142,6 +146,8 @@ int useModule(string[] words, Memory mem) {
     int status;
     {
         auto traceScope = TraceScope(mem, "use", ["use"] ~ words);
+        import yshd.debug_frame : DebugScope;
+        auto debugSite = DebugScope(mem, mem.currentCommandLocation);
         auto previousFrame = mem.setActiveGlobalFrame(frame);
         auto previousMain = mem.isMain;
         auto previousMode = mem.returnMode;
@@ -155,6 +161,7 @@ int useModule(string[] words, Memory mem) {
             mem.setActiveGlobalFrame(previousFrame);
             exportNames(frame, properties, mem);
         }
+        mem.registerSource(source, 1, embedded ? "stdlib/" ~ key : path, true);
         try { executeProgram(source, mem); status = mem.lastStatus; }
         catch (ProcReturn returned) { status = returned.status; }
     }

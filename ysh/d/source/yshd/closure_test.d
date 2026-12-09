@@ -68,6 +68,18 @@ version (unittest) {
 
     unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        auto source = "proc remember (;;; block) { setglobal saved = block.sourceCode() }\n" ~
+            "remember 1>&1 {  echo first ; }\n";
+        mem.registerSource(source, 20, "original.grease", true);
+        executeProgram(source, mem);
+        auto reflected = mem.get("saved").dictValue;
+        assert(reflected.find("location_str").stringValue == "original.grease");
+        assert(reflected.find("location_start_line").integerValue == 21);
+        assert(reflected.find("code_str").stringValue == "                 echo first ; ");
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
         mem.initializeArguments("original", ["argument"]);
         executeProgram(`
             var name = 'original'

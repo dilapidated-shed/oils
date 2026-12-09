@@ -55,9 +55,15 @@ version (unittest) {
             }
             assert [record.first === 'global']
             assert [record.second === 42]
-            assert [record.repeated === 1]
             assert [record.deferred() === 43]
-            assert [keys(record) === ['first', 'second', 'index', 'repeated', 'deferred']]
+            assert [keys(record) === ['first', 'second', 'deferred']]
+            shopt --unset for_loop_frames {
+                Dict (&unframed) {
+                    for index in ([0, 1]) { repeated = index }
+                }
+                assert [unframed.repeated === 1]
+                assert [keys(unframed) === ['index', 'repeated']]
+            }
             'Dict' (&quoted) { value = 44 }
             assert [quoted.value === 44]
             proc lower (; out; ; block) {

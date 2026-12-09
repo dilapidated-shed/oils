@@ -236,6 +236,7 @@ private class ValueEncoder {
         case ValueKind.boundFunctionValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
+        case ValueKind.debugFrameValue:
             // IDs and terminal styles await the rest of the value/display model.
             return text("<" ~ kindName(value) ~ ">");
         case ValueKind.objectValue:
@@ -253,12 +254,13 @@ private class ValueEncoder {
     }
 }
 
-string prettyValue(Value value, size_t width = 80) {
+string prettyValue(Value value, size_t width = 80, string prefix = "") {
     auto doc = (new ValueEncoder()).encode(value);
     if (value.kind <= ValueKind.dict || value.kind == ValueKind.objectValue) {
         auto name = kindName(value);
         doc = concat([text("(" ~ name ~ ")"), lineBreak(" ".replicate(6 - name.length)), doc]);
     }
+    if (prefix.length) doc = concat([text(prefix), wrap(DocKind.indent, doc, 4)]);
     return render(doc, width);
 }
 
