@@ -159,35 +159,69 @@ private Cell lookupFrame(Frame frame, string name, bool declaration, ref Frame f
 /// core/process.py:FdState restores only a command's changed descriptors.
 /// Bare exec forgets that command's restoration frame, not an enclosing one.
 class DescriptorScope {
+    private enum Restore { binding, moved, namedMove }
+
     private struct Saved {
         int descriptor;
         bool present;
         File file;
+        Restore kind = Restore.binding;
+        bool closeMoved;
     }
     private Memory memory;
     private Saved[] saved;
     private bool permanent;
+    private bool orderedRestores;
 
     this(Memory memory) { this.memory = memory; }
 
-    void save(int descriptor) {
-        foreach (ref item; saved) if (item.descriptor == descriptor) return;
+    void useOrderedRestores() { orderedRestores = true; }
+
+    private bool isOpen(int descriptor) {
+        import core.sys.posix.fcntl : fcntl, F_GETFD;
+        auto physical = memory.physicalDescriptor(descriptor);
+        return physical >= 0 && fcntl(physical, F_GETFD) >= 0;
+    }
+
+    void save(int descriptor, bool moveDestination = false) {
+        if (!orderedRestores)
+            foreach (ref item; saved) if (item.descriptor == descriptor) return;
         saved ~= Saved(descriptor, descriptor < 3 || memory.hasExtraDescriptor(descriptor),
-            memory.descriptorFile(descriptor));
+            memory.descriptorFile(descriptor), Restore.binding, moveDestination && !isOpen(descriptor));
+    }
+
+    void moveFrom(int source, int destination, bool named) {
+        memory.bindDescriptor(source, File.init);
+        saved ~= Saved(destination, false, File.init, named ? Restore.namedMove : Restore.moved);
     }
 
     void makePermanent() { permanent = true; }
 
-    void finish() {
+    string finish() {
+        string issue;
         foreach_reverse (ref item; saved) {
             if (!permanent) {
-                if (item.present) memory.bindDescriptor(item.descriptor, item.file);
-                else memory.forgetExtraDescriptor(item.descriptor);
+                // Grease unwinds the destination move record before the
+                // preceding descriptor save. An unopened destination then
+                // has a second close, and a named destination has no fd to
+                // restore. Keep those errors while releasing D's bindings.
+                if (item.kind != Restore.binding) {
+                    if (!issue.length && (item.kind == Restore.namedMove || !isOpen(item.descriptor)))
+                        issue = format("dup2(%s, %s) error: Bad file descriptor", item.descriptor,
+                            item.kind == Restore.namedMove ? -1 : item.descriptor);
+                    if (item.kind == Restore.moved) memory.bindDescriptor(item.descriptor, File.init);
+                } else {
+                    if (!issue.length && item.closeMoved && !isOpen(item.descriptor))
+                        issue = format("Error closing descriptor %s: Bad file descriptor", item.descriptor);
+                    if (item.present) memory.bindDescriptor(item.descriptor, item.file);
+                    else memory.forgetExtraDescriptor(item.descriptor);
+                }
             }
             // Detach this reference rather than closing all aliases of a File.
             item.file = File.init;
         }
         saved = null;
+        return issue;
     }
 }
 
@@ -1188,15 +1222,15 @@ class Memory {
         currentFrame.cells.set(name, new Cell(value));
     }
 
-    void setShellVar(string name, Value value) {
+    void setShellVar(string name, Value value, bool markExported = false) {
         Frame targetFrame;
         string targetName;
         auto cell = getShellAssignmentCell(name, targetFrame, targetName);
         if (cell is null) {
-            targetFrame.cells.set(targetName, new Cell(value));
-            return;
-        }
-        assignShellCell(name, cell, value, cell.nameRef);
+            cell = new Cell(value);
+            targetFrame.cells.set(targetName, cell);
+        } else assignShellCell(name, cell, value, cell.nameRef);
+        if (markExported) setShellExport(cell, true);
     }
 
     private static void assignShellCell(string name, Cell cell, Value value, bool nameRef) {
@@ -1204,6 +1238,13 @@ class Memory {
         if (nameRef && value.kind != ValueKind.stringValue)
             throw new FatalRuntimeError("nameref must be a string");
         cell.store(value);
+    }
+
+    private void setShellExport(Cell cell, bool exported) {
+        cell.exported = exported;
+        if (exported && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue &&
+                options.get("strict_array"))
+            throw new FatalRuntimeError("Only strings can be exported (strict_array)");
     }
 
     Cell getShellDeclarationCell(string name, NameRefFlag flag, bool globalScope = false) {
@@ -1234,8 +1275,8 @@ class Memory {
             throw new FatalRuntimeError("nameref must be a string");
         cell.nameRef = nameRef;
         if (readOnly) cell.readOnly = readOnly == '-';
-        if (exported) cell.exported = exported == '-';
         if (newCell) frame.cells.set(target, cell);
+        if (exported) setShellExport(cell, exported == '-');
     }
 
     private Frame[] declarationFrames(DeclarationScope scope_) {

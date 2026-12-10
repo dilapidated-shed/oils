@@ -3511,13 +3511,20 @@ ParsedArguments parseTypedArguments(string source, bool validateNested = false, 
     return arguments;
 }
 
-string validateAssignmentTarget(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null) {
-    auto target = (new Parser(source, true, options, spliceSyntax)).parse();
-    if (auto variable = cast(VariableExpr)target) return variable.name_;
+string validateAssignmentTarget(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
+        SyntaxNode* syntax = null) {
+    auto parser = new Parser(source, true, options, spliceSyntax);
+    parser.retainSyntaxAtoms_ = syntax !is null;
+    auto target = parser.parse();
+    if (auto variable = cast(VariableExpr)target) {
+        if (syntax !is null) *syntax = SyntaxNode.token("Expr_Name", variable.name_);
+        return variable.name_;
+    }
     Expr object;
     if (auto subscript = cast(SubscriptExpr)target) object = subscript.object_;
     else if (auto attribute = cast(AttributeExpr)target) object = attribute.object_;
     else throw new ParseError("assignment target must be a variable, subscript, or attribute");
+    if (syntax !is null) *syntax = syntaxExpressionNode(target, parser.syntaxAtoms_);
     // Match the retained checker's immediate-base rule; complex container
     // targets receive runtime lookup rather than invented static inference.
     if (auto variable = cast(VariableExpr)object) return variable.name_;

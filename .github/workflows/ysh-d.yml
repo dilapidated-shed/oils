@@ -433,6 +433,12 @@ jobs:
       - name: Qualify headless control frames and descriptor-backed evaluation
         run: python3 ysh/d/qualification/check-headless.py ysh/d/.build/ysh-d
 
+      - name: Qualify static shell dependency reports
+        run: python3 ysh/d/qualification/check-dependencies.py ysh/d/.build/ysh-d
+
+      - name: Qualify interactive status reporting and login flags
+        run: python3 ysh/d/qualification/check-shell-status.py ysh/d/.build/ysh-d
+
       - name: Qualify retained hash and shared executable cache through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-hash.grease
 

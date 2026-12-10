@@ -8,6 +8,20 @@ import core.stdc.errno : errno, EINTR;
 import core.stdc.string : strerror;
 import core.sys.posix.unistd : read;
 
+/// Open or create without truncating, including a FIFO opened for both ends.
+File openReadWriteRedirect(string path) {
+    import std.conv : octal;
+    import core.sys.posix.fcntl : open, O_CREAT, O_RDWR;
+    import core.sys.posix.sys.types : mode_t;
+    import core.sys.posix.unistd : close;
+    auto descriptor = open(path.toStringz(), O_CREAT | O_RDWR, cast(mode_t)octal!666);
+    if (descriptor < 0) throw new ErrnoException("read/write redirect: " ~ path);
+    scope (failure) close(descriptor);
+    File result;
+    result.fdopen(descriptor, "r+");
+    return result;
+}
+
 /// Open a plain output redirect with noclobber enabled.
 File openNoclobberOutput(string path) {
     import std.conv : octal;

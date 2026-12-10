@@ -132,6 +132,11 @@ private SyntaxNode escapedLiteral(string spelling) {
 
 /// These spellings have dedicated tokens even inside argument words.
 private string literalId(string spelling) {
+    if (spelling.length <= 2) {
+        bool decimal = spelling.length != 0;
+        foreach (ch; spelling) decimal = decimal && '0' <= ch && ch <= '9';
+        if (decimal) return "Lit_Number";
+    }
     switch (spelling) {
     case "for": return "KW_For";
     case "while": return "KW_While";

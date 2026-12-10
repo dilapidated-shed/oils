@@ -15,6 +15,74 @@ version (unittest) {
     }
 
     unittest {
+        import std.file : exists, readText, remove, tempDir;
+        import std.path : buildPath;
+        import std.uuid : randomUUID;
+        import yshd.value : Value;
+        auto path = buildPath(tempDir(), "grease-d-redirect-" ~ randomUUID().toString());
+        scope (exit) if (exists(path)) remove(path);
+        auto output = File.tmpfile();
+        auto errors = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, errors);
+        mem.setShellVar("path", Value.str(path));
+        executeProgram(`
+            exec 8<>"$path"
+            echo original >&8
+            exec 8<&-
+            exec 8<>"$path"
+            read -u 8 first
+            echo "$first"
+            echo appended >&8
+            exec 8<&-
+        `, mem);
+        assert(contents(output) == "original\n");
+        assert(readText(path) == "original\nappended\n");
+        executeProgram(`
+            { echo 2; echo error >&2 } &>"$path"
+            { echo next; echo last >&2 } &>>"$path"
+            echo restored >&2
+        `, mem);
+        assert(readText(path) == "2\nerror\nnext\nlast\n");
+        assert(contents(errors) == "restored\n");
+    }
+
+    unittest {
+        import std.exception : assertThrown;
+        import std.file : exists, readText, remove, tempDir;
+        import std.path : buildPath;
+        import std.uuid : randomUUID;
+        import yshd.value : FatalRuntimeError, Value;
+        auto path = buildPath(tempDir(), "grease-d-move-" ~ randomUUID().toString());
+        auto restoredPath = path ~ ".restored";
+        scope (exit) foreach (file; [path, restoredPath]) if (exists(file)) remove(file);
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        mem.setShellVar("path", Value.str(path));
+        mem.setShellVar("restored_path", Value.str(restoredPath));
+        executeProgram(`
+            exec 7>"$path" 6>"$restored_path"
+            echo moved 1>&6 6>&7-
+            echo restored >&6
+            exec 6>&-
+            exec 7>&7-
+        `, mem);
+        assert(!mem.descriptorFile(7).isOpen && !mem.descriptorFile(6).isOpen);
+        assert(readText(path) == "");
+        assert(readText(restoredPath) == "moved\nrestored\n");
+        executeProgram(`
+            exec 7>"$path"
+            exec 8>&7- 9>&8-
+            echo permanent >&9
+        `, mem);
+        assert(readText(path) == "permanent\n");
+        assert(!mem.descriptorFile(7).isOpen && !mem.descriptorFile(8).isOpen);
+        mem.bindDescriptor(10, File.init);
+        assertThrown!FatalRuntimeError(executeProgram(": 10>&9-", mem));
+        assert(!mem.descriptorFile(9).isOpen && !mem.descriptorFile(10).isOpen);
+        executeProgram(": >\"$path.never\" >&file", mem);
+        assert(mem.lastStatus == 1 && !exists(path ~ ".never"));
+    }
+
+    unittest {
         auto input = File.tmpfile();
         input.write("default\n");
         input.rewind();
