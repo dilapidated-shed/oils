@@ -22,6 +22,11 @@ MANIFEST = QUALIFICATION / "accepted-cases-49ab211.tsv"
 CHECKPOINT_RECEIPT = QUALIFICATION / "accepted-cases-49ab211.receipt.tsv"
 MIGRATION = QUALIFICATION / "checkpoint-case-migration.tsv"
 SHARED_FIXTURE = "spec/builtin-read.test.sh"
+HAY_FIXTURES = {
+    "spec/hay.test.sh": 29,
+    "spec/hay-isolation.test.sh": 6,
+    "spec/hay-meta.test.sh": 9,
+}
 MATCH_RESULTS = frozenset(("pass", "ok", "ok-2", "ok-3", "ok-4", "BUG", "BUG-2", "N-I"))
 RESULT_LABELS = MATCH_RESULTS | {"TIME", "FAIL"}
 HISTORY_HEADER = ("fixture", "case", "mode", "october-21", "previous-754",
@@ -414,7 +419,50 @@ def run_fixture(session, fixture, mode, expected_keys, stem=None, *, qualificati
     return found, status
 
 
-def run_inherited(session, only_fixture):
+def require_active_ysh_parity(session, inherited):
+    # Use the original harness's suite assignment. The Hay fixtures belong to
+    # the YSH suite but use bin/osh, their default when our_shell is omitted.
+    harness = ROOT / "test/sh_spec.py"
+    fixtures = sorted(str(file.relative_to(ROOT)) for file in (ROOT / "spec").glob("*.test.sh"))
+    env = {**os.environ, "PYTHONPATH": str(ROOT) + ":" + str(ROOT / "vendor")}
+    catalog = subprocess.run([session.python2, str(harness), "--print-table", *fixtures],
+                             cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, check=True)
+    maintained = {"spec/" + name + ".test.sh" for suite, name in
+                  (line.split("\t") for line in catalog.stdout.splitlines()) if suite == "ysh"}
+    covered = {row[0] for row in inherited} | set(HAY_FIXTURES)
+    if maintained != covered:
+        raise RuntimeError(f"YSH fixture inventory changed. Missing {sorted(maintained - covered)}. "
+                           f"Extra {sorted(covered - maintained)}.")
+
+    rows = [(fixture, case, mode, native, reference)
+            for fixture, case, mode, _, native, _, reference in inherited]
+    candidate, reference = labels("osh")
+    for fixture, count in HAY_FIXTURES.items():
+        keys = {(case, label) for case in range(count) for label in (candidate, reference)}
+        found, _ = run_fixture(session, fixture, "osh", keys)
+        rows.extend((fixture, case, "osh", found[case, candidate], found[case, reference])
+                    for case in range(count))
+    rows.sort()
+    report = session.directory / "active-ysh-paired.tsv"
+    put_tsv(report, ("fixture", "case", "mode", "native", "reference"), rows)
+    session.record_output(report)
+    unmatched = [(fixture, case) for fixture, case, _, native, reference in rows
+                 if reference in MATCH_RESULTS and native not in MATCH_RESULTS]
+    timeouts = [(fixture, case) for fixture, case, _, native, reference in rows
+                if "TIME" in (native, reference)]
+    native_matches = sum(row[3] in MATCH_RESULTS for row in rows)
+    reference_matches = sum(row[4] in MATCH_RESULTS for row in rows)
+    print(f"ACTIVE YSH {len(maintained)} fixtures, {len(rows)} cases, "
+          f"D {native_matches}, reference {reference_matches}, "
+          f"reference-only {len(unmatched)}, timeouts {len(timeouts)}")
+    for fixture, case in unmatched:
+        print(f"REFERENCE ONLY {fixture}:{case}")
+    for fixture, case in timeouts:
+        print(f"TIMEOUT {fixture}:{case}")
+    return not unmatched and not timeouts
+
+
+def run_inherited(session, only_fixture, require_reference_parity=False):
     session.record_checkpoint()
     history, checkpoint = load_checkpoint()
     fixtures = sorted(set(checkpoint) - {SHARED_FIXTURE})
@@ -476,6 +524,8 @@ def run_inherited(session, only_fixture):
     for fixture, number, shell, before, after in regressions:
         print(f"CURRENT CHECKPOINT REGRESSION {fixture}:{number} {shell} {before} -> {after}")
     if failures or lost_reference or regressions:
+        return 1
+    if require_reference_parity and not require_active_ysh_parity(session, current):
         return 1
     if only_fixture is None:
         legacy = BUILD / "inherited-spec"
@@ -768,7 +818,11 @@ def main():
     scope.add_argument("--fixture", help="run one unchanged inherited fixture")
     scope.add_argument("--focused", choices=(*FOCUSED_SUITES, *YSH_REGRESSIONS))
     scope.add_argument("--observe", choices=("completion", "smoke"))
+    parser.add_argument("--require-reference-parity", action="store_true",
+                        help="cover the active YSH suite and require all reference matches")
     args = parser.parse_args()
+    if args.require_reference_parity and (args.fixture or args.focused or args.observe):
+        parser.error("--require-reference-parity requires the full inherited run")
     observed = args.observe and "observe-" + args.observe
     name = observed or args.focused or ("fixture-" + Path(args.fixture).stem if args.fixture else "full")
     session = Run(name, args.output_dir, args.python2)
@@ -784,7 +838,7 @@ def main():
             run_focused(session, args.focused, session.python2)
         session.complete()
         return 0
-    return run_inherited(session, args.fixture)
+    return run_inherited(session, args.fixture, args.require_reference_parity)
 
 
 if __name__ == "__main__":

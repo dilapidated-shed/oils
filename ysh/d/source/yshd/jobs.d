@@ -5,6 +5,7 @@ import std.string : startsWith;
 import core.stdc.errno : errno, EINTR, ECHILD;
 import core.stdc.string : strerror;
 import core.sys.posix.sys.wait;
+import core.sys.posix.sys.stat : fstat, stat_t;
 import core.sys.posix.signal : kill, SIGCONT, SIGINT;
 import core.sys.posix.unistd : getpgrp, tcsetpgrp, isatty;
 
@@ -20,10 +21,37 @@ enum ChildState { running, stopped, done }
 /// child has been reaped on behalf of another foreground or background wait.
 class ForegroundChild {
     immutable int pid;
+    private immutable bool hereInput;
     package bool done;
     package int status;
 
-    this(int pid) { this.pid = pid; }
+    this(int pid, bool hereInput) {
+        this.pid = pid;
+        this.hereInput = hereInput;
+    }
+}
+
+package struct HereInputWriter {
+    ForegroundChild child;
+    stat_t pipeIdentity;
+    long previousBackgroundPid;
+
+    private bool samePipe(int descriptor) const {
+        stat_t current;
+        return descriptor >= 0 && fstat(descriptor, &current) == 0 &&
+            current.st_dev == pipeIdentity.st_dev && current.st_ino == pipeIdentity.st_ino;
+    }
+
+    /// A retained binding or a child may still read from this writer.
+    bool hasPotentialReader(Memory mem) const {
+        if (previousBackgroundPid != mem.lastBackgroundPid ||
+                (mem.jobs.controlEnabled && mem.jobs.hasStoppedJob())) return true;
+        foreach (descriptor; 0 .. 3)
+            if (samePipe(mem.physicalDescriptor(descriptor))) return true;
+        foreach (descriptor; mem.extraDescriptors)
+            if (samePipe(descriptor)) return true;
+        return false;
+    }
 }
 
 /// One background process or pipeline. PidForWait is the last pipeline PID;
@@ -64,6 +92,9 @@ class JobTable {
     bool ownsAllChildren;
     private Job[] jobs;
     private ForegroundChild[int] foregroundChildren;
+    private size_t hereInputChildren;
+    private HereInputWriter[] deferredHereInputs;
+    private bool reapingHereInputs;
     private int nextId = 1;
 
     Job add(int[] pids, int group, bool visible, string[] descriptions) {
@@ -97,11 +128,44 @@ class JobTable {
         if (job.done()) job.consumed = true;
     }
 
-    ForegroundChild registerForeground(int pid) {
-        auto child = new ForegroundChild(pid);
+    ForegroundChild registerForeground(int pid, bool hereInput = false) {
+        auto child = new ForegroundChild(pid, hereInput);
         assert(pid !in foregroundChildren);
         foregroundChildren[pid] = child;
+        if (hereInput) ++hereInputChildren;
         return child;
+    }
+
+    bool hasHereInputWriters() const { return hereInputChildren != 0; }
+
+    bool hasStoppedJob() {
+        foreach (job; jobs) foreach (state; job.states) if (state == ChildState.stopped) return true;
+        return false;
+    }
+
+    package void deferHereInput(HereInputWriter writer) {
+        if (!writer.child.done) deferredHereInputs ~= writer;
+    }
+
+    void reapDeferredHereInputs(Memory mem) {
+        if (reapingHereInputs || !deferredHereInputs.length) return;
+        reapingHereInputs = true;
+        scope (exit) reapingHereInputs = false;
+        size_t index;
+        while (index < deferredHereInputs.length) {
+            const writer = deferredHereInputs[index];
+            auto child = deferredHereInputs[index].child;
+            if (!child.done) {
+                if (writer.hasPotentialReader(mem)) {
+                    WaitEvent event;
+                    waitOne(child.pid, event, mem, false, true);
+                } else waitForeground(child, mem);
+            }
+            if (child.done) {
+                deferredHereInputs[index] = deferredHereInputs[$ - 1];
+                deferredHereInputs.length = deferredHereInputs.length - 1;
+            } else ++index;
+        }
     }
 
     private struct WaitEvent {
@@ -110,10 +174,12 @@ class JobTable {
         int exitStatus;
     }
 
-    private int waitOne(int pid, out WaitEvent event, Memory mem, bool wantStops = true) {
+    private int waitOne(int pid, out WaitEvent event, Memory mem, bool wantStops = true,
+            bool noHang = false) {
         while (true) {
             int raw;
-            auto result = waitpid(pid, &raw, wantStops ? WUNTRACED : 0);
+            auto result = waitpid(pid, &raw, (wantStops ? WUNTRACED : 0) | (noHang ? WNOHANG : 0));
+            if (result == 0) return 0;
             if (result > 0) {
                 import yshd.process : reportChildSignal;
                 if (WIFEXITED(raw) || WIFSIGNALED(raw)) {
@@ -122,6 +188,7 @@ class JobTable {
                     if (auto child = result in foregroundChildren) {
                         (*child).done = true;
                         (*child).status = event.exitStatus;
+                        if ((*child).hereInput) --hereInputChildren;
                         foregroundChildren.remove(result);
                         if (mem !is null) mem.trace.processEnd(result, event.exitStatus, mem);
                         reportChildSignal(raw, mem);

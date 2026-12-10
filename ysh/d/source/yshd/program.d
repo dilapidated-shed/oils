@@ -28,13 +28,14 @@ import yshd.syntax_tree : SyntaxNode, SyntaxField, syntaxWord;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview, readBacktickCommand,
     HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode;
 import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput,
-    ProcessSubstitutionScope;
+    ProcessSubstitutionScope, openHereInput, finishHereInputs;
+import yshd.jobs : HereInputWriter;
 import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag,
     DeclarationScope, SourceGap, SourcePosition, isDebugShellArray;
-import yshd.source_report : formatSourceDiagnostic;
+import yshd.source_report : formatSourceDiagnostic, reportSourceError;
 import yshd.crash_dump : recordCrash;
 import yshd.options : ShellOptions, SpliceSyntax;
-import yshd.trace : TraceScope, maybeShellQuote;
+import yshd.trace : TraceScope, TraceProcessKind, maybeShellQuote;
 import yshd.completion : CompletionSpec, CompletionRequest, CompletionOptions, CompletionAction;
 import yshd.var_check : VariableChecker, DefinitionKind;
 import yshd.eval_scope : EvalOptions, withEvalBindings;
@@ -990,6 +991,7 @@ class ProgramParser {
     private bool spliceSearchInitialized_;
     private ptrdiff_t lastAtOffset_;
     private size_t checkedSpliceEnd_;
+    private bool validateAllLogicalLines_;
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
     private HereDocumentPolicy hereDocumentPolicy_;
@@ -1168,15 +1170,21 @@ class ProgramParser {
 
     // Syntax errors belong to the same logical line as earlier sibling
     // commands. Keep the source suffix intact for continuations and here docs.
-    private void validateBeforeExecutingLine(bool startup) {
+    private void validateBeforeExecutingLine(bool alwaysValidate) {
         auto start = current_.offset;
-        if (start < checkedSpliceEnd_ || (!startup && !mayContainSplice(start))) return;
+        if (start < checkedSpliceEnd_ || (!alwaysValidate && !mayContainSplice(start))) return;
+        auto suffix = source_[start .. $];
         try {
-            auto syntax = new ProgramParser(source_[start .. $], true, returnMode_, false,
+            auto syntax = new ProgramParser(suffix, true, returnMode_, false,
                 parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
             syntax.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword_;
             checkedSpliceEnd_ = start + syntax.parseLogicalLine();
         } catch (ParseError error) {
+            const span = error.sourceSpan;
+            if (span.source.ptr == suffix.ptr) {
+                error.sourceSpan = typeof(error.sourceSpan).init;
+                error.locate(source_, start + span.offset, span.length);
+            }
             throw error;
         } catch (YshError error) {
             throw new ParseError(error.msg);
@@ -1381,8 +1389,9 @@ class ProgramParser {
         skipEndStatements(true);
 
         while (current_.kind != TokenKind.eof) {
-            validateBeforeExecutingLine(mem.evaluatingStartup);
+            validateBeforeExecutingLine(mem.evaluatingStartup || validateAllLogicalLines_);
             mem.traps.runPending(mem);
+            mem.jobs.reapDeferredHereInputs(mem);
             mem.setSourcePosition(source_, current_.offset, debugWordLength(source_, current_));
             if (!mem.evaluatingStartup && !mem.options.get("interactive") && mem.options.get("noexec")) {
                 parseProgram(source_[current_.offset .. $]);
@@ -2435,6 +2444,11 @@ class ProgramParser {
             bool duplicate = kind != TokenKind.clobber && operandParser.current_.kind == TokenKind.amp;
             if (duplicate) operandParser.advance();
             auto rawStart = operandStart + operandParser.current_.offset;
+            if (isEndStatement(operandParser.current_.kind)) {
+                auto error = new ParseError("Invalid token after redirect operator");
+                error.locate(source_, statementStart + rawStart);
+                throw error;
+            }
             size_t wordEnd;
             auto trackCompletion = historyTrail_ !is null && historyTrail_.completing;
             auto parts = operandParser.readCommandWord(null, false, WordUse.argument, true,
@@ -2485,7 +2499,12 @@ class ProgramParser {
         }
 
         auto frame = new DescriptorScope(mem);
-        scope (exit) frame.finish();
+        HereInputWriter[] hereInputWriters;
+        scope (success) mem.jobs.reapDeferredHereInputs(mem);
+        scope (exit) {
+            frame.finish();
+            finishHereInputs(hereInputWriters, mem);
+        }
         auto command = new ProgramParser(commandSource, false, returnMode_, false,
             parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
         command.visibleAliases_ = visibleAliases_.dup;
@@ -2560,6 +2579,7 @@ class ProgramParser {
                 return true;
             }
             File selected;
+            HereInputWriter hereInputWriter;
             if (redirect.duplicate) {
                 // Snapshot the selected stream now, preserving left-to-right
                 // behavior of >file 2>&1 versus 2>&1 >file.
@@ -2609,25 +2629,23 @@ class ProgramParser {
                     return true;
                 }
             } else {
-                if (redirect.kind == TokenKind.tripleLess || redirect.hereDocument) {
-                    selected = File.tmpfile();
-                    selected.write(redirect.expandHereDocument
-                        ? evaluateDoubleQuoted(redirect.operand, mem, QuoteContext.hereDocument) : redirect.operand);
-                    if (!redirect.hereDocument && !redirect.omitHereStringNewline) selected.write("\n");
-                    selected.flush();
-                    selected.rewind();
-                } else {
-                    try {
+                try {
+                    if (redirect.kind == TokenKind.tripleLess || redirect.hereDocument) {
+                        auto body = redirect.operand;
+                        if (!redirect.hereDocument && !redirect.omitHereStringNewline) body ~= "\n";
+                        selected = openHereInput(body, mem, hereInputWriter);
+                        if (hereInputWriter.child !is null) hereInputWriters ~= hereInputWriter;
+                    } else {
                         if (redirect.kind == TokenKind.greater && mem.options.get("noclobber"))
                             selected = openNoclobberOutput(redirect.operand);
                         else selected = File(redirect.operand, redirect.kind == TokenKind.less
                                 ? "r" : redirect.kind == TokenKind.shiftRight ? "a" : "w");
-                    } catch (ErrnoException error) {
-                        mem.errorFile.writeln("ysh-d: ", error.msg);
-                        mem.lastStatus = 1;
-                        consumeStatement();
-                        return true;
                     }
+                } catch (ErrnoException error) {
+                    mem.errorFile.writeln("ysh-d: ", error.msg);
+                    mem.lastStatus = 1;
+                    consumeStatement();
+                    return true;
                 }
             }
             if (redirect.descriptorVariable.length) {
@@ -2640,6 +2658,8 @@ class ProgramParser {
                     return true;
                 }
             } else mem.bindDescriptor(redirect.descriptor, selected);
+            if (hereInputWriter.child !is null)
+                mem.trace.processStart(hereInputWriter.child.pid, TraceProcessKind.hereDoc, [], mem);
         }
         if (hasCommand) {
             if (dispatch !is null) {
@@ -5206,31 +5226,43 @@ class ProgramParser {
         }
     }
 
-    private void parseEval(Memory mem) {
-        advance(); // eval
-        string[] words;
-        while (!isEndStatement(current_.kind)) {
-            if (current_.kind == TokenKind.leftBrace || current_.kind == TokenKind.leftParen)
-                throw new UsageError("eval does not accept typed arguments or literal blocks");
-            words ~= readCommandWord(mem);
-        }
-        runEval(words, mem);
-    }
-
     private void runEval(string[] words, Memory mem) {
+        auto location = mem.firstCommandOperandLocation;
+        if (!location.lineText.length) location = mem.currentCommandLocation;
+        if (words.length && words[0] == "--") {
+            words = words[1 .. $];
+        } else if (words.length && words[0].length > 1 && words[0][0] == '-') {
+            const flag = words[0][1] == '0' ? "-Z" : words[0][0 .. 2];
+            mem.diagnostic(formatSourceDiagnostic(location, "'eval' doesn't accept flag " ~ flag));
+            mem.lastStatus = 2;
+            return;
+        }
         if (mem.options.get("simple_eval_builtin") && words.length != 1) {
-            mem.errorFile.writeln("ysh-d: eval requires exactly one argument");
+            const message = words.length ? "'eval' requires exactly 1 argument" : "'eval' requires code string";
+            mem.diagnostic(formatSourceDiagnostic(mem.currentCommandLocation, message));
             mem.lastStatus = 2;
             return;
         }
         auto traceScope = TraceScope(mem, "eval");
         import yshd.debug_frame : DebugScope;
-        auto location = mem.firstCommandOperandLocation;
-        if (!location.lineText.length) location = mem.currentCommandLocation;
         auto debugSite = DebugScope(mem, location);
         auto source = words.join(" ").idup;
         mem.registerSource(source, 1, format("[ eval arg at line %s of %s ]", location.line, location.label));
-        .executeProgram(source, mem);
+        try {
+            if (!evaluateProgramSource(source, mem, true)) mem.lastStatus = 0;
+        } catch (Errexit control) {
+            control.report(mem);
+            mem.lastStatus = control.status;
+        } catch (YshError error) {
+            // The nested batch returns a fatal status to the eval command.
+            // Nounset still exits a non-interactive shell, and shell control
+            // flow does not travel through the YshError hierarchy.
+            if (cast(UnsetVariableError)error !is null && !mem.options.get("interactive"))
+                throw error;
+            const syntaxError = cast(ParseError)error !is null || cast(LexError)error !is null;
+            reportSourceError(mem, error, syntaxError ? "" : "fatal: ");
+            mem.lastStatus = error.status;
+        }
     }
 
     private void parseExit(Memory mem) {
@@ -8844,7 +8876,8 @@ string[] evaluateSplitCommandSubstitution(string command, Memory mem, const Spli
     return decodeSplitCommandOutput(evaluateCommandSubstitution(command, mem, spliceSyntax, hereDocumentPolicy));
 }
 
-private bool evaluateProgramSource(string source, Memory mem, bool attributeScope = false, bool multiline = false,
+private bool evaluateProgramSource(string source, Memory mem, bool validateAllLogicalLines = false,
+        bool attributeScope = false, bool multiline = false,
         DescriptorScope redirectionOwner = null, bool suppressInitialTimeKeyword = false,
         const SpliceSyntax* spliceSyntax = null, bool commandSubstitution = false,
         HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
@@ -8855,6 +8888,7 @@ private bool evaluateProgramSource(string source, Memory mem, bool attributeScop
             multiline, spliceSyntax, true, ParameterWordMode.none, false, null, hereDocumentPolicy);
         parser.redirectionOwner_ = redirectionOwner;
         parser.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword;
+        parser.validateAllLogicalLines_ = validateAllLogicalLines;
         parser.execute(mem, commandSubstitution);
         return parser.executedCommand_;
     } catch (Errexit control) {
@@ -8876,7 +8910,7 @@ void executeProgram(string source, Memory mem, bool attributeScope = false, bool
         HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
     // Batch and command-list evaluation return zero for an empty program.
     // Do this afterward so a first command's $? still sees its caller's status.
-    if (!evaluateProgramSource(source, mem, attributeScope, multiline, redirectionOwner,
+    if (!evaluateProgramSource(source, mem, false, attributeScope, multiline, redirectionOwner,
             suppressInitialTimeKeyword, spliceSyntax, commandSubstitution, hereDocumentPolicy)) mem.lastStatus = 0;
 }
 
