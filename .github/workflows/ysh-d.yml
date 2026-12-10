@@ -430,6 +430,9 @@ jobs:
           --focused startup-eval
           --output-dir ysh/d/.build/qualification/startup-eval
 
+      - name: Qualify headless control frames and descriptor-backed evaluation
+        run: python3 ysh/d/qualification/check-headless.py ysh/d/.build/ysh-d
+
       - name: Qualify retained hash and shared executable cache through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-hash.grease
 

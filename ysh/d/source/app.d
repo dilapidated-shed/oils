@@ -12,10 +12,12 @@ import core.sys.posix.unistd : getuid, isatty;
 
 import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
-import yshd.program : Errexit, InteractiveInputLine, ShellExit, executeInteractiveCommand, executeProgram, executeStartupProgram,
+import yshd.program : Errexit, InteractiveInputLine, ShellExit, completeInteractiveLine,
+    executeHeadlessProgram, executeInteractiveCommand, executeProgram, executeStartupProgram,
     parseProgram, renderInteractivePrompt, syntaxTreeText;
 import yshd.func_proc : ProcReturn;
 import yshd.glob : globPaths;
+import yshd.headless : runHeadless;
 import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
@@ -194,6 +196,7 @@ private bool runStartupFiles(Memory mem, StartupEval[] files, out int status) {
 
 private struct StartupRc {
     bool interactive;
+    bool headless;
     bool norc;
     string file;
     string directory;
@@ -250,8 +253,9 @@ private void executeRcFile(Memory mem, string path) {
 
 private void runStartupRc(Memory mem, StartupRc rc, string home) {
     auto language = mem.helpBuiltin.shellLanguage;
-    if (!rc.interactive || rc.norc) {
-        auto reason = rc.interactive ? "with --norc" : "in non-interactive shell";
+    bool loadsConfig = rc.interactive || rc.headless;
+    if (!loadsConfig || rc.norc) {
+        auto reason = loadsConfig ? "with --norc" : "in non-interactive shell";
         if (rc.file !is null) mem.diagnostic(language ~ " warning: --rcfile ignored " ~ reason);
         if (rc.directory !is null) mem.diagnostic(language ~ " warning: --rcdir ignored " ~ reason);
         return;
@@ -299,7 +303,15 @@ private int runInteractiveStdin(Memory mem) {
                 line = readRawLine(inputFile, eof, true, &collectSignals);
                 collectSignals();
             } else {
-                auto input = editor.readLine(inputFile, outputFile, prompt, mem.history.editorEntries());
+                auto input = editor.readLine(inputFile, outputFile, prompt, mem.history.editorEntries(),
+                    (string buffer, size_t cursor) {
+                        // Exceptions cannot unwind through the C Readline callback.
+                        try { return completeInteractiveLine(buffer, cursor, mem); }
+                        catch (ShellExit error) { mem.diagnostic("oils: Ignoring 'exit' in completion plugin"); }
+                        catch (ErrnoException error) { mem.diagnostic("oils: I/O error (completion): " ~ error.msg); }
+                        catch (Exception error) { mem.diagnostic("oils: Error while completing: " ~ error.msg); }
+                        return null;
+                    });
                 if (input.interrupted) {
                     mem.outputFile.writeln();
                     mem.outputFile.flush();
@@ -328,6 +340,20 @@ private int runInteractiveStdin(Memory mem) {
     });
 }
 
+private void evaluateHeadless(Memory mem, string source, string label, bool pathLabel) {
+    mem.registerSource(source, 1, label, pathLabel);
+    try { executeHeadlessProgram(source, mem); }
+    catch (ProcReturn control) { mem.lastStatus = control.status; }
+    catch (Errexit control) { mem.lastStatus = control.status; control.report(mem); }
+    // Batch2 reports parse errors without changing the last executed status.
+    catch (ParseError error) { reportSourceError(mem, error); }
+    catch (LexError error) { reportSourceError(mem, error); }
+    catch (YshError error) {
+        reportSourceError(mem, error);
+        mem.lastStatus = error.status;
+    }
+}
+
 private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate() loadMain,
         string mainPath = null, StartupRc rc = StartupRc.init, MainLocation location = MainLocation.init,
         SyntaxTreeMode syntaxTree = SyntaxTreeMode.disabled) {
@@ -342,28 +368,35 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
     // Capture HOME before --eval can change it. Resolve relative paths after
     // evaluating startup files so a change of cwd there affects discovery.
     string home;
-    if (rc.interactive) home = startupHome(mem);
+    if (rc.interactive || rc.headless) home = startupHome(mem);
     int status;
     if (!runStartupFiles(mem, evalPaths, status)) return status;
-    if (rc.interactive) {
-        mem.options.enableInteractive();
+    if (rc.interactive) mem.options.enableInteractive();
+    if (rc.headless) {
+        mem.options.set("redefine_const", true);
+        mem.options.set("redefine_source", true);
+    }
+    if (rc.interactive || rc.headless) {
         mem.initializeInteractivePrompt();
         mem.initializeInteractiveHistory(buildPath(home, ".local", "share", "oils",
             mem.helpBuiltin.shellLanguage ~ "_history"));
     }
     if (mainPath is null) runStartupRc(mem, rc, home);
 
-    auto source = loadMain is null ? null : loadMain();
+    auto source = loadMain is null || (rc.headless && mainPath is null) ? null : loadMain();
     if (mainPath !is null) {
         runStartupRc(mem, rc, home);
         mem.pushSourceDirectory(mainPath);
     }
-    auto label = location.label !is null ? location.label : mainPath !is null ? mainPath : "[ stdin ]";
+    auto label = location.label !is null ? location.label : mainPath !is null ? mainPath :
+        rc.headless ? "[ headless ]" : "[ stdin ]";
     auto pathLabel = location.label is null && mainPath !is null;
     mem.registerSource(source, location.firstLine, label, pathLabel);
-    if (rc.interactive) mem.history.load(mem.historyPath());
+    if (rc.interactive && !rc.headless) mem.history.load(mem.historyPath());
     try {
-        if (syntaxTree == SyntaxTreeMode.abbreviated) {
+        if (rc.headless) {
+            status = runHeadless(mem, (string request) { evaluateHeadless(mem, request, label, pathLabel); });
+        } else if (syntaxTree == SyntaxTreeMode.abbreviated) {
             import yshd.pretty : terminalWidth;
             mem.outputFile.writeln(syntaxTreeText(source, mem.options, terminalWidth(mem.outputFile.fileno())));
             return 0;
@@ -403,7 +436,7 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
         return 2;
     }
     status = mem.traps.finish(mem, status);
-    if (rc.interactive) mem.history.save(mem.historyPath());
+    if (rc.interactive && !rc.headless) mem.history.save(mem.historyPath());
     mem.trace.writeProcessMetrics(mem);
     if (mem.crashDump !is null) mem.crashDump.write(mem, status);
     return status;
@@ -469,6 +502,9 @@ int main(string[] args) {
                 else rc.directory = path;
             } else if (option == "--norc") {
                 rc.norc = true;
+                ++sourceIndex;
+            } else if (option == "--headless") {
+                rc.headless = true;
                 ++sourceIndex;
             } else if (option == "--debug-file") {
                 ++sourceIndex;
@@ -579,7 +615,7 @@ int main(string[] args) {
             return mem;
         }
         if (location.label is null) location.firstLine = 1;
-        if (syntaxTree == SyntaxTreeMode.disabled && !commandString &&
+        if (!rc.headless && syntaxTree == SyntaxTreeMode.disabled && !commandString &&
                 sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
         if (rc.interactive && !commandString) {
             auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
@@ -606,7 +642,7 @@ int main(string[] args) {
             return runBatch(mem, evalPaths, () => source, null, rc, location, syntaxTree);
         }
 
-        if (evalPaths.length || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
+        if (evalPaths.length || rc.headless || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
                 syntaxTree != SyntaxTreeMode.disabled ||
                 exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
             auto path = args[sourceIndex];

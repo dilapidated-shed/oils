@@ -18,7 +18,7 @@ import yshd.debug_frame : DebugFrame, DebugScope;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
-import yshd.syntax_tree : SyntaxNode, SyntaxField, syntaxWord;
+import yshd.syntax_tree : SyntaxNode, SyntaxField, completeSyntax, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -863,6 +863,7 @@ class ParsedArguments {
     private NamedCallArgument[] named_;
     private Expr block_;
     private bool lazy_;
+    private bool syntaxSemicolon_;
 
     Expr singleExpression() {
         if (positional_.length != 1 || positional_[0].spread ||
@@ -2042,6 +2043,8 @@ Value[string] builtinNamespaces() {
     vmMethods.set("getFrame", Value.builtin(new YshNativeFunction("vm.getFrame")));
     vmMethods.set("getDebugStack", Value.builtin(new YshNativeFunction("vm.getDebugStack")));
     result["vm"] = Value.object(new YshObject(new YshObject(null, vmMethods), new YshDict()));
+    import yshd.native_io : nativeNamespace;
+    result["native"] = nativeNamespace();
     return result;
 }
 
@@ -2054,6 +2057,11 @@ private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Mem
         return userFunction.invoke(arguments, named, mem);
     }
     if (auto builtin = cast(YshNativeFunction)callee.callableValue) return builtin.invoke(arguments, named, mem, position);
+    import yshd.native_io : NativeMethod;
+    if (auto native = cast(NativeMethod)callee.callableValue) {
+        mem.requireImpure("Native operations");
+        return native.invoke(arguments, named);
+    }
     if (auto typeIndex = cast(YshTypeIndexFunction)callee.callableValue) return typeIndex.invoke(arguments, named);
     if (auto objectMethod = cast(YshObjectMethod)callee.callableValue) return objectMethod.invoke(arguments, named, mem, position);
     if (auto bound = cast(YshBoundMethod)callee.callableValue) return bound.invoke(arguments, named, mem);
@@ -2226,9 +2234,11 @@ private class ArrayStringExpr : Expr {
 
 private class ListExpr : Expr {
     private Expr[] items_;
+    private bool bracketed_;
 
-    this(Expr[] items) {
+    this(Expr[] items, bool bracketed = false) {
         items_ = items;
+        bracketed_ = bracketed;
     }
 
     override Value eval(Memory mem) {
@@ -2771,6 +2781,7 @@ private class Parser {
                 ++group;
                 if (group > (allowBlock ? 2 : 1))
                     throw new ParseError("too many typed-argument groups");
+                if (retainSyntaxAtoms_) arguments.syntaxSemicolon_ = true;
                 advance();
                 continue;
             }
@@ -3051,7 +3062,7 @@ private class Parser {
             }
         }
         require(TokenKind.rightBracket, "]");
-        return new ListExpr(items);
+        return new ListExpr(items, true);
     }
 
     private Expr parseDict() {
@@ -3065,14 +3076,14 @@ private class Parser {
                 Expr value;
 
                 if (current_.kind == TokenKind.name) {
-                    auto name = current_.text;
-                    key = new LiteralExpr(Value.str(name));
+                    auto name = current_;
                     advance();
+                    key = rememberAtom(new LiteralExpr(Value.str(name.text)), name);
                     if (current_.kind == TokenKind.colon) {
                         advance();
                         value = parseTest();
                     } else {
-                        value = new VariableExpr(name);
+                        value = rememberAtom(new VariableExpr(name.text), name);
                     }
                 } else if (current_.kind == TokenKind.doubleQuoted) {
                     key = parseAtom();
@@ -3080,8 +3091,9 @@ private class Parser {
                     value = parseTest();
                 } else if (current_.kind == TokenKind.stringValue ||
                         current_.kind == TokenKind.charValue) {
-                    key = new LiteralExpr(Value.str(current_.text));
+                    auto token = current_;
                     advance();
+                    key = rememberAtom(new LiteralExpr(Value.str(token.text)), token);
                     require(TokenKind.colon, ":");
                     value = parseTest();
                 } else if (current_.kind == TokenKind.leftBracket) {
@@ -3297,6 +3309,67 @@ private SyntaxNode syntaxOperator(string spelling) {
     return SyntaxNode.token(id, spelling);
 }
 
+private SyntaxNode syntaxComparison(CompareOp op) {
+    final switch (op) {
+    case CompareOp.less: return SyntaxNode.token("Arith_Less", "<");
+    case CompareOp.greater: return SyntaxNode.token("Arith_Great", ">");
+    case CompareOp.lessEqual: return SyntaxNode.token("Arith_LessEqual", "<=");
+    case CompareOp.greaterEqual: return SyntaxNode.token("Arith_GreatEqual", ">=");
+    case CompareOp.exactEqual: return SyntaxNode.token("Expr_TEqual", "===");
+    case CompareOp.notExactEqual: return SyntaxNode.token("Expr_NotDEqual", "!==");
+    case CompareOp.approximateEqual: return SyntaxNode.token("Expr_TildeDEqual", "~==");
+    case CompareOp.contains: return SyntaxNode.token("Expr_In", "in");
+    case CompareOp.notContains: return SyntaxNode.token("Node_NotIn", "not");
+    case CompareOp.regexMatch: return SyntaxNode.token("Arith_Tilde", "~");
+    case CompareOp.notRegexMatch: return SyntaxNode.token("Expr_NotTilde", "!~");
+    case CompareOp.globMatch: return SyntaxNode.token("Expr_DTilde", "~~");
+    case CompareOp.notGlobMatch: return SyntaxNode.token("Expr_NotDTilde", "!~~");
+    case CompareOp.identical: return SyntaxNode.token("Expr_Is", "is");
+    case CompareOp.notIdentical: return SyntaxNode.token("Node_IsNot", "is");
+    }
+}
+
+private SyntaxNode syntaxArgument(Expr expression, bool spread, BraceWordPart[Expr] atoms) {
+    auto child = syntaxExpressionNode(expression, atoms);
+    if (child is null || !spread) return child;
+    return SyntaxNode.record("expr.Spread", [
+        SyntaxField("left", SyntaxNode.token("Expr_Ellipsis", "...")), SyntaxField("child", child),
+    ]);
+}
+
+private SyntaxNode syntaxFunctionArguments(ParsedArguments arguments, BraceWordPart[Expr] atoms) {
+    if (!arguments.syntaxSemicolon_ && arguments.named_.length) return null;
+    SyntaxNode[] positional;
+    foreach (argument; arguments.positional_) positional ~= syntaxArgument(argument.expression, argument.spread, atoms);
+    if (!completeSyntax(positional)) return null;
+    SyntaxNode[] named;
+    foreach (argument; arguments.named_) {
+        auto value = syntaxArgument(argument.expression, argument.spread, atoms);
+        if (value is null) return null;
+        SyntaxField[] field;
+        if (!argument.spread) field ~= SyntaxField("name", SyntaxNode.token("Expr_Name", argument.name));
+        field ~= SyntaxField("value", value);
+        named ~= SyntaxNode.record("NamedArg", field);
+    }
+    auto fields = [SyntaxField("left", SyntaxNode.token("Op_LParen", "(")),
+        SyntaxField("pos_args", SyntaxNode.array(positional))];
+    if (arguments.syntaxSemicolon_) fields ~= SyntaxField("semi_tok", SyntaxNode.token("Op_Semi", ";"));
+    fields ~= SyntaxField("named_args", SyntaxNode.array(named));
+    fields ~= SyntaxField("right", SyntaxNode.token("Op_RParen", ")"));
+    return SyntaxNode.record("ArgList", fields);
+}
+
+private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, string spelling, BraceWordPart[Expr] atoms) {
+    auto object = syntaxExpressionNode(receiver, atoms);
+    if (object is null) return null;
+    return SyntaxNode.record("Attribute", [SyntaxField("obj", object),
+        SyntaxField("op", SyntaxNode.token(opId, spelling)),
+        SyntaxField("attr", SyntaxNode.token("Expr_Name", name)),
+        SyntaxField("attr_name", SyntaxNode.leaf(name)),
+        SyntaxField("ctx", SyntaxNode.leaf("expr_context.Store")),
+    ]);
+}
+
 private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
     if (auto atom = expr in atoms) {
         string id;
@@ -3310,6 +3383,10 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
                 spelling.startsWith("0b") ? "Expr_BinInt" : "Expr_DecInt";
             break;
         case TokenKind.floating: id = "Expr_Float"; break;
+        case TokenKind.name:
+            if (cast(VariableExpr)expr !is null) return SyntaxNode.group("expr.Implicit", []);
+            id = "Expr_Name";
+            break;
         default:
             auto word = syntaxWord([*atom]);
             return word is null ? null : word.fields[0].value;
@@ -3331,6 +3408,81 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
         if (op is null || left is null || right is null) return null;
         return SyntaxNode.record("expr.Binary", [SyntaxField("op", op), SyntaxField("left", left),
             SyntaxField("right", right)]);
+    }
+    if (auto comparison = cast(CompareExpr)expr) {
+        auto left = syntaxExpressionNode(comparison.left_, atoms);
+        if (left is null) return null;
+        SyntaxNode[] ops, comparators;
+        foreach (index, op; comparison.operators_) {
+            ops ~= syntaxComparison(op);
+            comparators ~= syntaxExpressionNode(comparison.comparators_[index], atoms);
+        }
+        if (!completeSyntax(comparators)) return null;
+        return SyntaxNode.record("expr.Compare", [SyntaxField("left", left),
+            SyntaxField("ops", SyntaxNode.array(ops)), SyntaxField("comparators", SyntaxNode.array(comparators))]);
+    }
+    if (auto conditional = cast(IfExpr)expr) {
+        auto test = syntaxExpressionNode(conditional.test_, atoms);
+        auto body = syntaxExpressionNode(conditional.body_, atoms);
+        auto alternative = syntaxExpressionNode(conditional.alternative_, atoms);
+        if (test is null || body is null || alternative is null) return null;
+        return SyntaxNode.record("expr.IfExp", [SyntaxField("test", test),
+            SyntaxField("body", body), SyntaxField("orelse", alternative)]);
+    }
+    if (auto list = cast(ListExpr)expr) {
+        if (!list.bracketed_) return null;
+        SyntaxNode[] items;
+        foreach (item; list.items_) items ~= syntaxExpressionNode(item, atoms);
+        if (!completeSyntax(items)) return null;
+        return SyntaxNode.record("expr.List", [SyntaxField("left", SyntaxNode.token("Op_LBracket", "[")),
+            SyntaxField("elts", SyntaxNode.array(items)), SyntaxField("ctx", SyntaxNode.leaf("expr_context.Store"))]);
+    }
+    if (auto dict = cast(DictExpr)expr) {
+        SyntaxNode[] keys, values;
+        foreach (index, key; dict.keys_) {
+            keys ~= syntaxExpressionNode(key, atoms);
+            values ~= syntaxExpressionNode(dict.values_[index], atoms);
+        }
+        if (!completeSyntax(keys) || !completeSyntax(values)) return null;
+        return SyntaxNode.record("expr.Dict", [SyntaxField("left", SyntaxNode.token("Op_LBrace", "{")),
+            SyntaxField("keys", SyntaxNode.array(keys)), SyntaxField("values", SyntaxNode.array(values))]);
+    }
+    if (auto subscript = cast(SubscriptExpr)expr) {
+        auto object = syntaxExpressionNode(subscript.object_, atoms);
+        auto index = syntaxExpressionNode(subscript.index_, atoms);
+        if (object is null || index is null) return null;
+        return SyntaxNode.record("Subscript", [SyntaxField("left", SyntaxNode.token("Op_LBracket", "[")),
+            SyntaxField("obj", object), SyntaxField("index", index)]);
+    }
+    if (auto slice = cast(SliceExpr)expr) {
+        auto lower = syntaxExpressionNode(slice.lower_, atoms);
+        auto upper = syntaxExpressionNode(slice.upper_, atoms);
+        if (slice.lower_ !is null && lower is null || slice.upper_ !is null && upper is null) return null;
+        SyntaxField[] fields;
+        if (lower !is null) fields ~= SyntaxField("lower", lower);
+        fields ~= SyntaxField("op", SyntaxNode.token("Arith_Colon", ":"));
+        if (upper !is null) fields ~= SyntaxField("upper", upper);
+        return SyntaxNode.record("expr.Slice", fields);
+    }
+    if (auto range = cast(RangeExpr)expr) {
+        auto lower = syntaxExpressionNode(range.lower_, atoms);
+        auto upper = syntaxExpressionNode(range.upper_, atoms);
+        if (lower is null || upper is null) return null;
+        auto op = range.closed_ ? SyntaxNode.token("Expr_DDotEqual", "..=") :
+            SyntaxNode.token("Expr_DDotLessThan", "..<");
+        return SyntaxNode.record("expr.Range", [SyntaxField("lower", lower),
+            SyntaxField("op", op), SyntaxField("upper", upper)]);
+    }
+    if (auto attribute = cast(AttributeExpr)expr)
+        return syntaxAttribute(attribute.object_, attribute.name_, "Expr_Dot", ".", atoms);
+    if (auto method = cast(MethodExpr)expr)
+        return method.mutating_ ? syntaxAttribute(method.receiver_, method.name_, "Expr_RArrow", "->", atoms) :
+            syntaxAttribute(method.receiver_, method.name_, "Expr_RDArrow", "=>", atoms);
+    if (auto call = cast(CallExpr)expr) {
+        auto functionNode = syntaxExpressionNode(call.callee_, atoms);
+        auto arguments = syntaxFunctionArguments(call.arguments_, atoms);
+        if (functionNode is null || arguments is null) return null;
+        return SyntaxNode.record("expr.FuncCall", [SyntaxField("func", functionNode), SyntaxField("args", arguments)]);
     }
     return null;
 }

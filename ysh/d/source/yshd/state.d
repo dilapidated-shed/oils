@@ -335,6 +335,7 @@ class Memory {
     int lastStatus;
     size_t commandSubEpoch;
     int commandSubLastStatus;
+    bool completingWord;
     int[] pipelineStatus;
     int[] processSubStatus;
     ProcessSubstitutionScope processSubstitutions;

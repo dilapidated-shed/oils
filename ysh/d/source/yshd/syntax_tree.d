@@ -55,6 +55,35 @@ package final class SyntaxNode {
     }
 }
 
+/// Return no node if any of this command's children lacks a translation.
+package bool completeSyntax(SyntaxNode[] children) {
+    foreach (child; children) if (child is null) return false;
+    return true;
+}
+
+package SyntaxNode syntaxCommandList(SyntaxNode[] children) {
+    if (!completeSyntax(children)) return null;
+    return children.length == 1 ? children[0] :
+        SyntaxNode.record("command.CommandList", [SyntaxField("children", SyntaxNode.array(children))]);
+}
+
+package SyntaxNode syntaxSentence(SyntaxNode child, string terminator, string spelling) {
+    if (child is null) return null;
+    return SyntaxNode.record("command.Sentence", [
+        SyntaxField("child", child),
+        SyntaxField("terminator", SyntaxNode.token(terminator, spelling)),
+    ]);
+}
+
+package SyntaxNode syntaxOperators(string command, SyntaxNode[] children, SyntaxNode[] ops, SyntaxNode negated = null) {
+    if (!completeSyntax(children)) return null;
+    SyntaxField[] fields;
+    if (negated !is null) fields ~= SyntaxField("negated", negated);
+    fields ~= SyntaxField("children", SyntaxNode.array(children));
+    fields ~= SyntaxField("ops", SyntaxNode.array(ops));
+    return SyntaxNode.record(command, fields);
+}
+
 private bool nameStart(char ch) {
     return ch == '_' || 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z';
 }
@@ -99,6 +128,42 @@ private SyntaxNode escapedLiteral(string spelling) {
         SyntaxField("token", SyntaxNode.token("Lit_EscapedChar", spelling)),
         SyntaxField("ch", SyntaxNode.leaf(spelling[1 .. $])),
     ]);
+}
+
+/// These spellings have dedicated tokens even inside argument words.
+private string literalId(string spelling) {
+    switch (spelling) {
+    case "for": return "KW_For";
+    case "while": return "KW_While";
+    case "until": return "KW_Until";
+    case "do": return "KW_Do";
+    case "done": return "KW_Done";
+    case "in": return "KW_In";
+    case "case": return "KW_Case";
+    case "esac": return "KW_Esac";
+    case "if": return "KW_If";
+    case "fi": return "KW_Fi";
+    case "then": return "KW_Then";
+    case "else": return "KW_Else";
+    case "elif": return "KW_Elif";
+    case "function": return "KW_Function";
+    case "time": return "KW_Time";
+    case "const": return "KW_Const";
+    case "var": return "KW_Var";
+    case "setvar": return "KW_SetVar";
+    case "setglobal": return "KW_SetGlobal";
+    case "call": return "KW_Call";
+    case "proc": return "KW_Proc";
+    case "typed": return "KW_Typed";
+    case "func": return "KW_Func";
+    case "¬": return "KW_Bang";
+    case "break": return "ControlFlow_Break";
+    case "continue": return "ControlFlow_Continue";
+    case "return": return "ControlFlow_Return";
+    case "exit": return "ControlFlow_Exit";
+    case "...": return "Lit_TDot";
+    default: return "Lit_Chars";
+    }
 }
 
 /// The shell lexer validates the whole quoted token and preserves its spelling.
@@ -146,7 +211,7 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed) {
     string literal;
     void endLiteral() {
         if (!literal.length) return;
-        parts ~= SyntaxNode.token("Lit_Chars", literal);
+        parts ~= SyntaxNode.token(literalId(literal), literal);
         literal = "";
     }
     size_t expectedOffset = parsed[0].token.offset;
@@ -176,7 +241,7 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed) {
                 if (ch == '/') {
                     endLiteral();
                     parts ~= SyntaxNode.token("Lit_Slash", "/");
-                } else if (nameContinue(ch) || ch == '-' || ch == '.') {
+                } else if (nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128) {
                     literal ~= ch;
                 } else return null;
             }

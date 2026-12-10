@@ -9,19 +9,27 @@ import std.string : indexOf, toStringz;
 import core.sys.posix.sys.stat;
 import core.sys.posix.unistd : access, isatty, geteuid, getegid, R_OK, W_OK, X_OK;
 import yshd.state : Memory;
-import yshd.value : UsageError, YshError, ValueKind;
+import yshd.value : FatalRuntimeError, UsageError, YshError, YshTypeError, Value, ValueKind, kindName;
+
+// frontend/id_kind_def.py provides these operators to both conditional parsers.
+enum unaryTestOperators = ["-z", "-n", "-o", "-t", "-v", "-R",
+    "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-L",
+    "-p", "-r", "-s", "-S", "-u", "-w", "-x", "-O", "-G", "-N"];
+enum fileBinaryOperators = ["-nt", "-ot", "-ef"];
 
 private bool unaryOperator(string op) {
-    return op.length == 2 && op[0] == '-' && "znotvRabcdefghkLprsSuwxOGN".indexOf(op[1]) >= 0;
-}
-
-private bool binaryOperator(string op) {
-    foreach (candidate; ["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"])
+    foreach (candidate; unaryTestOperators)
         if (op == candidate) return true;
     return false;
 }
 
-private BigInt integer(string text, bool allowPlus = false) {
+private bool binaryOperator(string op) {
+    foreach (candidate; ["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"] ~ fileBinaryOperators)
+        if (op == candidate) return true;
+    return false;
+}
+
+private BigInt integer(string text, bool allowPlus = false, bool bounded = true) {
     size_t begin, end = text.length;
     while (begin < end && " \t\r\n\v\f".indexOf(text[begin]) >= 0) ++begin;
     while (end > begin && " \t\r\n\v\f".indexOf(text[end - 1]) >= 0) --end;
@@ -32,7 +40,8 @@ private BigInt integer(string text, bool allowPlus = false) {
     if (!digits.length) throw new UsageError("test: Invalid integer " ~ text);
     foreach (ch; digits) if (ch < '0' || ch > '9') throw new UsageError("test: Invalid integer " ~ text);
     auto result = BigInt(number);
-    if (result < BigInt(long.min) || result > BigInt(long.max)) throw new UsageError("test: Invalid integer " ~ text);
+    if (bounded && (result < BigInt(long.min) || result > BigInt(long.max)))
+        throw new UsageError("test: Invalid integer " ~ text);
     return result;
 }
 
@@ -41,7 +50,7 @@ private bool namePart(char ch) { return nameStart(ch) || ch >= '0' && ch <= '9';
 
 private bool defined(string operand, Memory mem) {
     bool invalid(string reason) {
-        if (mem.options.get("strict_word_eval")) throw new UsageError("test -v: " ~ reason);
+        if (mem.options.get("strict_word_eval")) throw new FatalRuntimeError("-v " ~ reason);
         return false;
     }
     if (!operand.length || !nameStart(operand[0])) return invalid("expected name or name[index]");
@@ -54,10 +63,15 @@ private bool defined(string operand, Memory mem) {
         return invalid("expected name or name[index]");
     auto key = operand[end + 1 .. $ - 1];
     if (key.indexOf(']') >= 0) return invalid("expected name or name[index]");
-    if (cell is null && name != "PIPESTATUS") return invalid("expected BashArray or BashAssoc");
-    auto value = name == "PIPESTATUS" ? mem.get(name) : cell.value;
+    auto value = name == "PIPESTATUS" ? mem.get(name) : cell is null ? Value.nullValue() : cell.value;
     if (value.kind == ValueKind.bashAssocValue) return value.shellContainer.contains(key);
-    if (value.kind != ValueKind.bashArrayValue) return invalid("expected BashArray or BashAssoc");
+    if (value.kind != ValueKind.bashArrayValue) {
+        if (mem.options.get("strict_word_eval")) {
+            auto typeName = cell is null ? "Undef" : kindName(value);
+            throw new YshTypeError("Expected BashArray or BashAssoc, got " ~ typeName);
+        }
+        return false;
+    }
     BigInt offset;
     try { offset = integer(key, true); }
     catch (UsageError error) { return invalid("invalid BashArray index"); }
@@ -68,27 +82,29 @@ private bool defined(string operand, Memory mem) {
             if (next > length) length = next;
         }
         offset += length;
-        if (offset < 0) throw new UsageError("test -v: array index out of bounds");
+        if (offset < 0) throw new FatalRuntimeError("-v got array index out of bounds: " ~ key);
     }
     return value.shellContainer.contains(toDecimalString(offset));
 }
 
-private bool unary(string op, string operand, Memory mem) {
+bool evaluateUnaryTest(string op, string operand, Memory mem) {
     if (op == "-n") return operand.length != 0;
     if (op == "-z") return operand.length == 0;
     if (op == "--true") return operand == "true";
     if (op == "--false") return operand == "false";
     if (op == "-v") return defined(operand, mem);
     if (op == "-o") {
-        try { return mem.options.get(operand); }
+        try { return mem.options.getBase(operand); }
         catch (UsageError error) { return false; }
     }
-    if (op == "-R") throw new UsageError("test: -R isn't implemented by the reference");
+    if (op == "-R") throw new FatalRuntimeError("Id.BoolUnary_R isn't implemented");
     if (op == "-t") {
-        int descriptor;
-        try { descriptor = to!int(operand); }
-        catch (Exception error) { throw new UsageError("test: Invalid file descriptor " ~ operand); }
-        return isatty(descriptor) != 0;
+        BigInt descriptor;
+        try { descriptor = integer(operand, true, false); }
+        catch (UsageError error) { throw new FatalRuntimeError("Invalid file descriptor '" ~ operand ~ "'"); }
+        if (descriptor < BigInt(int.min) || descriptor > BigInt(int.max))
+            throw new FatalRuntimeError("File descriptor '" ~ operand ~ "' is too big");
+        return isatty(to!int(toDecimalString(descriptor))) != 0;
     }
     stat_t info;
     if (operand.indexOf('\0') >= 0) return false;
@@ -112,8 +128,19 @@ private bool unary(string op, string operand, Memory mem) {
     case "-r": return access(operand.toStringz(), R_OK) == 0;
     case "-w": return access(operand.toStringz(), W_OK) == 0;
     case "-x": return access(operand.toStringz(), X_OK) == 0;
-    default: throw new UsageError("test: " ~ op ~ " isn't implemented by the reference");
+    case "-N": throw new FatalRuntimeError("Id.BoolUnary_N isn't implemented");
+    default: assert(false, "Unknown unary file test");
     }
+}
+
+bool evaluateFileComparison(string op, string left, string right) {
+    stat_t a, b;
+    bool hasA = left.indexOf('\0') < 0 && stat(left.toStringz(), &a) == 0;
+    bool hasB = right.indexOf('\0') < 0 && stat(right.toStringz(), &b) == 0;
+    if (op == "-ef") return hasA && hasB && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    auto first = hasA ? a.st_mtime : 0;
+    auto second = hasB ? b.st_mtime : 0;
+    return op == "-nt" ? first > second : first < second;
 }
 
 private bool binary(string op, string left, string right) {
@@ -121,15 +148,8 @@ private bool binary(string op, string left, string right) {
     if (op == "!=") return left != right;
     if (op == "<") return left < right;
     if (op == ">") return left > right;
-    if (op == "-nt" || op == "-ot" || op == "-ef") {
-        stat_t a, b;
-        bool hasA = left.indexOf('\0') < 0 && stat(left.toStringz(), &a) == 0;
-        bool hasB = right.indexOf('\0') < 0 && stat(right.toStringz(), &b) == 0;
-        if (op == "-ef") return hasA && hasB && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-        auto first = hasA ? a.st_mtime : 0;
-        auto second = hasB ? b.st_mtime : 0;
-        return op == "-nt" ? first > second : first < second;
-    }
+    foreach (candidate; fileBinaryOperators)
+        if (op == candidate) return evaluateFileComparison(op, left, right);
     auto a = integer(left), b = integer(right);
     switch (op) {
     case "-eq": return a == b;
@@ -153,7 +173,7 @@ private class Node {
     bool eval(Memory mem) {
         final switch (kind) {
         case Kind.word: return left.length != 0;
-        case Kind.unary: return unary(op, left, mem);
+        case Kind.unary: return evaluateUnaryTest(op, left, mem);
         case Kind.binary: return binary(op, left, right);
         case Kind.negate: return !first.eval(mem);
         case Kind.conjunction: return first.eval(mem) && second.eval(mem);

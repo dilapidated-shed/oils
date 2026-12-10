@@ -1,6 +1,6 @@
 ## our_shell: ysh
 
-#### a terminal recalls and edits history, preserves drafts, and cancels incomplete input
+#### a terminal edits and completes shell input, recalls history, and cancels incomplete input
 python3 -c r'''
 from contextlib import contextmanager
 import errno
@@ -15,6 +15,8 @@ import time
 UP = b"\x1b[A"
 DOWN = b"\x1b[B"
 END = b"\x05"
+BACK = b"\x02"
+TAB = b"\t"
 ENTER = b"\r"
 NEWLINE = b"\r\n"
 PHASE_TIMEOUT = 2
@@ -138,6 +140,41 @@ with terminal(osh, ["--norc", "-i"], history) as (expect, send, finish, _):
     expect(NEWLINE + b"from-osh" + NEWLINE + b"recall> ")
     finish()
 assert history.read_text().splitlines() == ["echo from-osh", "echo from-osh"]
+
+Path("fixture file").touch()
+Path("dir-choice").mkdir()
+with terminal(ysh, ["--norc", "-i"], Path("tab.history")) as (expect, send, finish, _):
+    expect(prompt)
+    send(b"writ" + TAB + b"-- command" + ENTER)
+    expect(NEWLINE + b"command" + NEWLINE + prompt)
+    send(b"write -- fix" + TAB + ENTER)
+    expect(NEWLINE + b"fixture file" + NEWLINE + prompt)
+    send(b"write -- dir-ch" + TAB + ENTER)
+    expect(NEWLINE + b"dir-choice/" + NEWLINE + prompt)
+    send(b"write --sep : -- fix --tail" + BACK * 7 + TAB + ENTER)
+    expect(NEWLINE + b"fixture file:--tail" + NEWLINE + prompt)
+    send(b"var COMPLETE_SHELL_TAG = 'var-result'" + ENTER)
+    expect(NEWLINE + prompt)
+    send(b"write -- $COMPLETE_SHELL_T" + TAB + ENTER)
+    expect(NEWLINE + b"var-result" + NEWLINE + prompt)
+    send(b"complete -W 'plugin-one plugin-two' write" + ENTER)
+    expect(NEWLINE + prompt)
+    send(b"write -- plugin-o" + TAB + ENTER)
+    expect(NEWLINE + b"plugin-one" + NEWLINE + prompt)
+    finish()
+
+with terminal(osh, ["--norc", "-i"], Path("osh-tab.history")) as (expect, send, finish, cancel):
+    osh_prompt = b"recall> "
+    expect(osh_prompt)
+    send(b"completion_hook() { COMPREPLY=(hooked); }; complete -F completion_hook echo" + ENTER)
+    expect(NEWLINE + osh_prompt)
+    send(b"echo hoo" + TAB + ENTER)
+    expect(NEWLINE + b"hooked" + NEWLINE + osh_prompt)
+    send(b"echo $(touch tab-witness) hoo" + TAB)
+    expect(b"hooked ")
+    assert not Path("tab-witness").exists()
+    cancel(osh_prompt)
+    finish()
 
 with terminal(ysh, ["--norc", "-i"], Path("redirect.history")) as (expect, send, finish, _):
     expect(prompt)

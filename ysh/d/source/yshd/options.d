@@ -55,6 +55,11 @@ class ShellOptions {
         return get(number(name, true));
     }
 
+    /// The shell condition -o reads the initial option cells directly.
+    bool getBase(string name) const {
+        return values_[number(name, true)];
+    }
+
     SpliceSyntax spliceSyntax() const {
         enum parseAt = number("parse_at");
         enum parseAtAll = number("parse_at_all");
