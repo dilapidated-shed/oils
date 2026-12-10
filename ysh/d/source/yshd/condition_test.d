@@ -22,9 +22,13 @@ version (unittest) {
             [[ 'name.cc' != '*.cc' ]]
             assert [_group(0) === previous]
             [[ '(' =~ '(' ]]
-            [[ x =~ + ]]
+            [[ -c /dev/null ]]
         `, mem);
-        assert(mem.lastStatus == 2);
+        assert(mem.lastStatus == 0);
+        bool invalidRegex;
+        try { executeProgram("[[ x =~ + ]] || true", mem); }
+        catch (YshError error) { invalidRegex = error.status == 2; }
+        assert(invalidRegex);
         executeProgram(`
             [[ 3 -gt 2 ]] && echo greater
             [[ x == y ]] || echo unequal
@@ -41,6 +45,41 @@ version (unittest) {
         bool rejected;
         try { parseProgram("[[ yes || ]]"); } catch (YshError error) { rejected = error.status == 2; }
         assert(rejected);
+    }
+
+    unittest {
+        auto errors = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), errors);
+        foreach (source; [
+                "[[ -c /dev/null && /dev/null -ef /dev/null ]]",
+                "[[ -O . && -G . ]]",
+                "[[ /dev/null -nt '' && '' -ot /dev/null ]]",
+                "[[ ! -o does_not_exist ]]",
+                "shopt -s nocasematch; [[ x =~ X ]]",
+                "v=(one); [[ -v 'v[0]' && ! -v 'v[1]' ]]",
+                "[[ b>a\n&& a<b\n&& b>=a\n]]",
+                "⟦ ¬ '' ∧ x == x ⟧",
+                "⟦ -n ]] ⟧",
+                "[[ -n ⟧ ]]",
+                "[[ ¬ '' ]]"]) {
+            executeProgram(source, mem);
+            assert(mem.lastStatus == 0, source);
+        }
+        foreach (source; ["[[ -t word ]]", "[[ -R name ]]", "[[ -N /dev/null ]]"]) {
+            bool rejected;
+            try { executeProgram(source, mem); }
+            catch (YshError error) { rejected = error.status == 1; }
+            assert(rejected, source);
+        }
+        foreach (source; ["[[ ]]", "[[ -c ]]", "[[ -f < ]]", "[[ && ]]", "[[ a\n== a ]]",
+                "⟦ x ⟧>out"]) {
+            bool rejected;
+            try { parseProgram(source); }
+            catch (YshError error) { rejected = error.status == 2; }
+            assert(rejected, source);
+        }
+        errors.rewind();
+        assert(errors.readln().length == 0);
     }
 
     unittest {

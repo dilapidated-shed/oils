@@ -2,7 +2,8 @@ module yshd.terminal_editor;
 
 import core.stdc.errno : EINTR, errno;
 import core.stdc.stdio : FILE;
-import core.stdc.stdlib : free;
+import core.stdc.stdlib : free, malloc;
+import core.stdc.string : memcpy;
 import core.sys.posix.dlfcn : RTLD_LOCAL, RTLD_NOW, dlclose, dlopen, dlsym;
 import core.sys.posix.signal : SIG_BLOCK, SIG_SETMASK, sigfillset, sigprocmask, sigset_t;
 import core.sys.posix.sys.select : FD_SET, FD_SETSIZE, FD_ZERO, fd_set, pselect;
@@ -23,6 +24,11 @@ private alias InstallHandler = extern (C) void function(const(char)*, LineHandle
 private alias ReadlineAction = extern (C) void function() nothrow @nogc;
 private alias PendingSignal = extern (C) int function();
 private alias AddHistory = extern (C) void function(const(char)*);
+private alias ReadlineBinding = extern (C) int function(char*);
+private alias AttemptCompletion = extern (C) char** function(const(char)*, int, int);
+private alias GenerateCompletion = extern (C) char* function(const(char)*, int);
+private alias BuildMatches = extern (C) char** function(const(char)*, GenerateCompletion);
+private alias CompleteLine = string[] delegate(string, size_t);
 
 private TerminalEditor activeEditor;
 
@@ -37,6 +43,16 @@ final class TerminalEditor {
     private ReadlineAction clearHistory;
     private AddHistory addHistory;
     private FILE** inputStream, outputStream;
+    private ReadlineBinding parseBinding;
+    private BuildMatches buildMatches;
+    private AttemptCompletion* completionHook;
+    private const(char)** wordBreaks;
+    private char** lineBuffer;
+    private int* completionHandled;
+    private int* suppressAppend;
+    private bool completionBound;
+    private CompleteLine completeLine;
+    private string[] matches;
     private const(string)[] mirroredEntries;
     private bool complete;
     private char* completedLine;
@@ -84,8 +100,25 @@ final class TerminalEditor {
         // existing actions. Dispatch them even between keyboard reads.
         *catchSignals = 1;
         *persistentSignals = 1;
-        *inhibitCompletion = 1;
+        *inhibitCompletion = bindCompletion() ? 0 : 1;
         clearHistory();
+        return true;
+    }
+
+    private bool bindCompletion() {
+        parseBinding = cast(ReadlineBinding)dlsym(library, "rl_parse_and_bind");
+        buildMatches = cast(BuildMatches)dlsym(library, "rl_completion_matches");
+        completionHook = cast(AttemptCompletion*)dlsym(library, "rl_attempted_completion_function");
+        wordBreaks = cast(const(char)**)dlsym(library, "rl_completer_word_break_characters");
+        lineBuffer = cast(char**)dlsym(library, "rl_line_buffer");
+        completionHandled = cast(int*)dlsym(library, "rl_attempted_completion_over");
+        suppressAppend = cast(int*)dlsym(library, "rl_completion_suppress_append");
+        if (!parseBinding || !buildMatches || !completionHook || !wordBreaks || !lineBuffer ||
+                !completionHandled || !suppressAppend) return false;
+        *completionHook = &attemptCompletion;
+        // Let the shell parser identify the word boundaries. The replacement
+        // spans from the beginning of the buffer to the cursor, as in Oils.
+        *wordBreaks = "";
         return true;
     }
 
@@ -112,6 +145,29 @@ final class TerminalEditor {
         activeEditor.removeHandler();
     }
 
+    private static extern (C) char** attemptCompletion(const(char)* text, int start, int end) {
+        auto editor = activeEditor;
+        *editor.completionHandled = 1;
+        *editor.suppressAppend = 1;
+        auto line = (*editor.lineBuffer).fromStringz();
+        if (start != 0 || end < 0 || end > line.length || editor.completeLine is null) return null;
+        scope (exit) editor.matches = null;
+        foreach (match; editor.completeLine(line.idup, end))
+            if (match.indexOf('\0') < 0) editor.matches ~= match;
+        return editor.buildMatches(text, &generateCompletion);
+    }
+
+    private static extern (C) char* generateCompletion(const(char)* text, int state) {
+        auto matches = activeEditor.matches;
+        if (state >= matches.length) return null;
+        auto match = matches[state];
+        auto result = cast(char*)malloc(match.length + 1);
+        if (result is null) return null;
+        memcpy(result, match.ptr, match.length);
+        result[match.length] = '\0';
+        return result;
+    }
+
     private bool waitForInput(int descriptor) {
         // Atomically unblock signals while waiting. Ctrl-C can arrive after
         // the pending check and the kernel can also discard the typed bytes.
@@ -128,17 +184,24 @@ final class TerminalEditor {
         return count > 0;
     }
 
-    TerminalLine readLine(File input, File output, string prompt, const(string)[] entries) {
+    TerminalLine readLine(File input, File output, string prompt, const(string)[] entries,
+            CompleteLine completeLine) {
         assert(activeEditor is null);
         synchronizeHistory(entries);
         *inputStream = input.getFP();
         *outputStream = output.getFP();
         auto descriptor = input.fileno();
         activeEditor = this;
+        this.completeLine = completeLine;
         complete = false;
         completedLine = null;
         auto display = prompt.toStringz();
         installHandler(display, &finishLine);
+        if (!completionBound && completionHook !is null && *completionHook is &attemptCompletion) {
+            char[] binding = "tab: complete\0".dup;
+            parseBinding(binding.ptr);
+            completionBound = true;
+        }
         scope (exit) {
             if (!complete) {
                 freeLineState();
@@ -149,6 +212,7 @@ final class TerminalEditor {
                 mirroredEntries = null;
             }
             activeEditor = null;
+            this.completeLine = null;
             free(completedLine);
             completedLine = null;
         }

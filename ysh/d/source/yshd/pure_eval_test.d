@@ -31,6 +31,10 @@ version (unittest) {
             "assert [_error.code === 127]\n" ~
             "var expression = ^[$(/usr/bin/touch \"$marker\")]\n" ~
             "try { call evalExpr(expression) }\n" ~
+            "assert [_error.code === 5]\n" ~
+            "var createFile = native.openat\n" ~
+            "var nativeExpression = ^[createFile(native.cwd, marker; flags=['write-only', 'create'])]\n" ~
+            "try { call evalExpr(nativeExpression) }\n" ~
             "assert [_error.code === 5]\n",
             mem);
         assert(!exists(marker) && !mem.pureEvaluation);

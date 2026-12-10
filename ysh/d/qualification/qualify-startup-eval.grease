@@ -8,9 +8,9 @@ var candidate = get(ENV, 'D_QUALIFICATION_YSH', "$root/ysh/d/.build/ysh-d")
 
 proc compare (fixture, range, name, count) {
   var timeout = '3'
-  # The PTY fixture runs three sessions with its own per-phase deadlines.
+  # The PTY fixture runs several sessions with its own per-phase deadlines.
   if (name === 'interactive-history-recall') { setvar timeout = '10' }
-  env "PYTHONPATH=$root:$root/vendor" "$python2" "$root/test/sh_spec.py" --details --range "$range" --timeout "$timeout" \
+  env "PYTHONPATH=$root:$root/vendor" "$python2" "$root/test/sh_spec.py" --verbose --details --range "$range" --timeout "$timeout" \
     --tmp-env "$output/tmp/$name" \
     --path-env "$root/spec/bin:$[ENV.PATH]" \
     --env-pair LC_ALL=C.UTF-8 --env-pair "REPO_ROOT=$root" \
