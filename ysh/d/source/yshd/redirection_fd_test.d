@@ -18,6 +18,38 @@ version (unittest) {
         import std.file : exists, readText, remove, tempDir;
         import std.path : buildPath;
         import std.uuid : randomUUID;
+        import yshd.expr : ParseError;
+        import yshd.value : Value;
+        import std.exception : assertThrown;
+        auto path = buildPath(tempDir(), "grease-d-redirect-word-" ~ randomUUID().toString());
+        scope (exit) if (exists(path)) remove(path);
+        auto output = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+        mem.setShellVar("path", Value.str(path));
+        executeProgram(`
+            echo x=1>"$path"
+            echo +1>>"$path"
+            echo x\ 1>>"$path"
+            echo "x"1>>"$path"
+            echo $(printf x)1>>"$path"
+            echo 100>>"$path"
+            echo literal 99>>"$path"
+            echo continued 1\
+>>"$path"
+            echo 1\
+2>>"$path"
+        `, mem);
+        enum expected = "x=1\n+1\nx 1\nx1\nx1\n100\ncontinued\n12\n";
+        assert(readText(path) == expected);
+        assert(contents(output) == "literal\n");
+        assertThrown!ParseError(executeProgram(`echo invalid >1>"$path"`, mem));
+        assert(readText(path) == expected);
+    }
+
+    unittest {
+        import std.file : exists, readText, remove, tempDir;
+        import std.path : buildPath;
+        import std.uuid : randomUUID;
         import yshd.value : Value;
         auto path = buildPath(tempDir(), "grease-d-redirect-" ~ randomUUID().toString());
         scope (exit) if (exists(path)) remove(path);
