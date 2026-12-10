@@ -20,6 +20,10 @@ private bool validName(string text) {
     return true;
 }
 
+private bool dollarQuoteAt(string source, size_t offset, char quote) {
+    return offset + 1 < source.length && source[offset] == '$' && source[offset + 1] == quote;
+}
+
 /// Return the byte after a balanced shell delimiter, without evaluating it.
 /// Quotes and nested substitutions cannot terminate their surrounding input.
 private size_t delimitedEnd(string source, size_t start, char close) {
@@ -28,6 +32,10 @@ private size_t delimitedEnd(string source, size_t start, char close) {
     while (position < source.length) {
         auto ch = source[position];
         if (ch == '\\') { position += position + 1 < source.length ? 2 : 1; continue; }
+        if (dollarQuoteAt(source, position, '\'')) {
+            position = quotedEnd(source, position + 1, true);
+            continue;
+        }
         if (ch == '\'' || ch == '"' || ch == '`') {
             position = quotedEnd(source, position);
             continue;
@@ -39,12 +47,12 @@ private size_t delimitedEnd(string source, size_t start, char close) {
     throw new ParseError("Unterminated arithmetic substitution delimiter");
 }
 
-private size_t quotedEnd(string source, size_t start) {
+private size_t quotedEnd(string source, size_t start, bool ansi = false) {
     auto quote = source[start];
     auto position = start + 1;
     while (position < source.length) {
         if (source[position] == quote) return position + 1;
-        if (quote != '\'' && source[position] == '\\') {
+        if ((quote != '\'' || ansi) && source[position] == '\\') {
             position += position + 1 < source.length ? 2 : 1;
             continue;
         }
@@ -96,6 +104,10 @@ private class ArithmeticLexer {
         }
         while (position < source.length) {
             auto ch = source[position];
+            if (dollarQuoteAt(source, position, '\'')) {
+                position = quotedEnd(source, position + 1, true);
+                continue;
+            }
             if (ch == '\'' || ch == '"' || ch == '`') { position = quotedEnd(source, position); continue; }
             if (ch == '\\') { position += position + 1 < source.length ? 2 : 1; continue; }
             if (ch == '$' && position + 1 < source.length) {
@@ -238,6 +250,7 @@ private class ArithmeticParser {
 /// Arithmetic words are scalar: no field splitting or pathname expansion.
 /// The owning shell parser still validates/evaluates nested substitutions.
 private string expandWord(string source, Memory mem, ShellOptions options) {
+    import yshd.lexer : Lexer;
     import yshd.program : evaluateDoubleQuotedExpression, validateDoubleQuoted,
         evaluateCommandSubstitution, parseProgram;
     string result;
@@ -248,6 +261,17 @@ private string expandWord(string source, Memory mem, ShellOptions options) {
     }
     while (position < source.length) {
         if (source[position] == '\\') { position += position + 1 < source.length ? 2 : 1; continue; }
+        if (dollarQuoteAt(source, position, '\'')) {
+            expand(source[start .. position]);
+            auto quoted = new Lexer(source, true, position, false, options);
+            result ~= quoted.next().text;
+            start = position = quoted.offset;
+            continue;
+        }
+        if (dollarQuoteAt(source, position, '"')) {
+            expand(source[start .. position]);
+            start = ++position;
+        }
         if (source[position] == '$' && position + 1 < source.length && "([{".indexOf(source[position + 1]) >= 0) {
             auto open = source[position + 1];
             position = delimitedEnd(source, position + 1, open == '(' ? ')' : open == '[' ? ']' : '}');

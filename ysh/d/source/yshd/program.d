@@ -27,7 +27,8 @@ import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth, formatSy
 import yshd.syntax_tree : SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList, syntaxOperators,
     syntaxSentence, syntaxWord;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview, readBacktickCommand,
-    HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode;
+    HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode,
+    isRedirectOperator;
 import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline, runSourceJob, captureSourceOutput,
     ProcessSubstitutionScope, openHereInput, finishHereInputs;
 import yshd.jobs : HereInputWriter;
@@ -122,11 +123,9 @@ private bool needsRedirectPath(TokenKind kind) {
     return redirectsBothOutputs(kind) || kind == TokenKind.lessGreater;
 }
 
-private bool isRedirectOperator(TokenKind kind) {
-    return kind == TokenKind.greater || kind == TokenKind.clobber ||
-        kind == TokenKind.shiftRight || kind == TokenKind.less || kind == TokenKind.lessGreater ||
-        redirectsBothOutputs(kind) ||
-        kind == TokenKind.shiftLeft || kind == TokenKind.tripleLess;
+private bool touchesRedirect(string source, size_t end, size_t redirect) {
+    while (end + 1 < redirect && source[end .. end + 2] == "\\\n") end += 2;
+    return end == redirect;
 }
 
 private bool isProcessSubstitution(TokenKind kind) {
@@ -2538,6 +2537,7 @@ class ProgramParser {
             commandSource ~= removedRedirect(end - start);
         }
         size_t copiedThrough;
+        const statementSource = source_[statementStart .. $];
         foreach (index, token; tokens) {
             if (token.offset < copiedThrough) continue;
             auto kind = token.kind;
@@ -2547,26 +2547,38 @@ class ProgramParser {
             int descriptor = kind == TokenKind.less || kind == TokenKind.lessGreater ||
                 kind == TokenKind.tripleLess || kind == TokenKind.shiftLeft ? 0 : 1;
             string descriptorVariable;
-            if (!bothOutputs && index > 0 && tokens[index - 1].kind == TokenKind.integer &&
-                    tokens[index - 1].offset + tokens[index - 1].text.length == begin) {
-                begin = tokens[index - 1].offset;
-                descriptor = to!int(tokens[index - 1].text);
-            } else if (!bothOutputs && index >= 3) {
+            size_t prefixLength;
+            if (!bothOutputs && index > 0) {
+                const number = tokens[index - 1];
+                // Grease's Lit_Number is one or two decimal digits.
+                if (number.kind == TokenKind.integer && number.startsShellWord && number.text.length <= 2 &&
+                        touchesRedirect(statementSource, number.offset + number.text.length, begin)) {
+                    begin = number.offset;
+                    prefixLength = number.text.length;
+                    descriptor = to!int(number.text);
+                }
+            }
+            if (!prefixLength && !bothOutputs && index >= 3) {
                 const opening = tokens[index - 3];
                 const name = tokens[index - 2];
                 const closing = tokens[index - 1];
-                const boundary = !opening.offset ||
-                    " \t\r\n;|&()<>".indexOf(source_[statementStart + opening.offset - 1]) >= 0;
-                if (boundary && opening.text == "{" && closing.text == "}" &&
+                if (opening.startsShellWord && opening.text == "{" && closing.text == "}" &&
                         opening.offset + 1 == name.offset && name.offset + name.text.length == closing.offset &&
-                        closing.offset + 1 == begin && name.text.length && asciiIdentifierStart(name.text[0])) {
+                        touchesRedirect(statementSource, closing.offset + 1, begin) &&
+                        name.text.length && asciiIdentifierStart(name.text[0])) {
                     bool identifier = true;
                     foreach (ch; name.text) if (!asciiIdentifierContinue(ch)) identifier = false;
                     if (identifier) {
                         begin = opening.offset;
+                        prefixLength = closing.offset + 1 - begin;
                         descriptorVariable = name.text;
                     }
                 }
+            }
+            if (begin < copiedThrough) {
+                auto error = new ParseError("Invalid token after redirect operator");
+                error.locate(source_, statementStart + begin, prefixLength);
+                throw error;
             }
             if (begin == 0) leadingRedirect = true;
             if (kind == TokenKind.shiftLeft) {

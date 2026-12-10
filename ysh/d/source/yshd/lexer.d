@@ -138,6 +138,18 @@ struct Token {
     bool wordBracket;
     // CommandScanner marks the reserved prefix without hiding its pipeline.
     bool timingPrefix;
+    // Only a complete shell word can serve as the prefix of a redirect.
+    bool startsShellWord;
+}
+
+package bool isRedirectOperator(TokenKind kind) {
+    switch (kind) {
+    case TokenKind.greater: case TokenKind.clobber: case TokenKind.shiftRight:
+    case TokenKind.less: case TokenKind.lessGreater: case TokenKind.shiftLeft: case TokenKind.tripleLess:
+    case TokenKind.ampGreater: case TokenKind.ampShiftRight:
+        return true;
+    default: return false;
+    }
 }
 
 struct HereDocument {
@@ -716,9 +728,19 @@ class Lexer {
 
     private Token nextToken() {
         if (inExtendedGlobArm || atParameterWordTopLevel) return nextPatternWordToken();
-        skipTrivia();
+        const separated = skipTrivia();
         if (extendedGlobWordMode() && beginsExtendedGlob()) return readExtendedGlobOpen();
-        return nextPlainToken();
+        auto token = nextPlainToken();
+        if ((token.kind == TokenKind.integer || token.kind == TokenKind.leftBrace) && shellWordMode()) {
+            auto previous = previousToken_.kind;
+            token.startsShellWord = separated || previous == TokenKind.eof || previous == TokenKind.newline ||
+                previous == TokenKind.semicolon || previous == TokenKind.amp || previous == TokenKind.pipe ||
+                previous == TokenKind.andIf || previous == TokenKind.orIf ||
+                previous == TokenKind.leftParen || previous == TokenKind.rightParen ||
+                previous == TokenKind.leftBrace || previous == TokenKind.rightBrace ||
+                isRedirectOperator(previous);
+        }
+        return token;
     }
 
     private Token readExtendedGlobOpen() {
@@ -1086,7 +1108,8 @@ class Lexer {
         }
     }
 
-    private void skipTrivia() {
+    private bool skipTrivia() {
+        bool separated;
         while (position_ < input_.length) {
             auto c = input_[position_];
 
@@ -1100,12 +1123,13 @@ class Lexer {
 
             if (c == ' ' || c == '\t' || c == '\r') {
                 ++position_;
+                separated = true;
                 continue;
             }
 
             if (c == '\n') {
                 if (emitNewlines_) {
-                    return;
+                    return separated;
                 }
                 ++position_;
                 continue;
@@ -1120,13 +1144,14 @@ class Lexer {
                     ++position_;
                 }
                 if (emitNewlines_) {
-                    return;
+                    return separated;
                 }
                 continue;
             }
 
-            return;
+            return separated;
         }
+        return separated;
     }
 
     private bool startsWith(string spelling) const {
