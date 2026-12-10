@@ -145,6 +145,10 @@ Path("fixture file").touch()
 Path("dir-choice").mkdir()
 with terminal(ysh, ["--norc", "-i"], Path("tab.history")) as (expect, send, finish, _):
     expect(prompt)
+    # Limit default command completion to builtins and the fixture directory.
+    # A host executable such as writelog also matches the prefix "writ".
+    send(b"setglobal ENV.PATH = \"\"" + ENTER)
+    expect(NEWLINE + prompt)
     send(b"writ" + TAB + b"-- command" + ENTER)
     expect(NEWLINE + b"command" + NEWLINE + prompt)
     send(b"write -- fix" + TAB + ENTER)

@@ -33,7 +33,7 @@ import yshd.process : runExternal, execExternal, runPipeline, runSourcePipeline,
 import yshd.jobs : HereInputWriter;
 import yshd.state : Memory, ReturnMode, Frame, Cell, DescriptorScope, ShellArgumentFrame, NameRefFlag,
     DeclarationScope, SourceGap, SourcePosition, isDebugShellArray;
-import yshd.source_report : formatSourceDiagnostic, reportSourceError;
+import yshd.source_report : formatSourceDiagnostic, formatSourcePrefix, reportSourceError;
 import yshd.crash_dump : recordCrash;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.trace : TraceScope, TraceProcessKind, maybeShellQuote;
@@ -1144,6 +1144,11 @@ class ProgramParser {
             if (historyTrail_ !is null && returnMode_ != ReturnMode.functionValue) parseCommandWords();
             else parseReturn(null);
             break;
+        case TokenKind.breakKeyword:
+        case TokenKind.continueKeyword:
+            if (historyTrail_ !is null) parseCommandWords();
+            else parseShellControl(null);
+            break;
         case TokenKind.bang:
             parseNegatedCommand(null);
             break;
@@ -1154,6 +1159,8 @@ class ProgramParser {
             }
             if (current_.text == "⟦") {
                 parseDoubleBracket(null);
+            } else if (current_.text == "exit" && historyTrail_ is null) {
+                parseShellControl(null);
             } else if (current_.text == "until") {
                 parseWhile(null);
             } else if (current_.text == "declare" || current_.text == "typeset" || current_.text == "local") {
@@ -1186,8 +1193,6 @@ class ProgramParser {
             break;
         case TokenKind.trueKeyword:
         case TokenKind.falseKeyword:
-        case TokenKind.breakKeyword:
-        case TokenKind.continueKeyword:
         case TokenKind.colon:
         case TokenKind.stringValue:
         case TokenKind.doubleQuoted:
@@ -1580,10 +1585,8 @@ class ProgramParser {
                 parseCase(mem);
                 break;
             case TokenKind.breakKeyword:
-                parseLoopControl(mem, true);
-                break;
             case TokenKind.continueKeyword:
-                parseLoopControl(mem, false);
+                parseShellControl(mem);
                 break;
             case TokenKind.trueKeyword:
             case TokenKind.falseKeyword:
@@ -1597,6 +1600,7 @@ class ProgramParser {
                 if (!completeCommandWord(source_, current_)) { parseCommandInvocation(mem); break; }
                 if (current_.text == "⟦") { parseDoubleBracket(mem); break; }
                 if (current_.text == "until") { parseWhile(mem); break; }
+                if (current_.text == "exit") { parseShellControl(mem); break; }
                 if (current_.text == "declare" || current_.text == "typeset" || current_.text == "local") {
                     parseShellDeclare(mem);
                     break;
@@ -2518,6 +2522,11 @@ class ProgramParser {
             bool expandHereDocument;
             bool omitHereStringNewline;
             string descriptorVariable;
+            size_t operatorOffset;
+            size_t operandOffset;
+            size_t operandLength;
+            int sourceDescriptor;
+            bool moveDescriptor;
         }
         Redirection[] redirects;
         bool leadingRedirect;
@@ -2588,6 +2597,8 @@ class ProgramParser {
             bool duplicate = !fileOnly && kind != TokenKind.clobber && operandParser.current_.kind == TokenKind.amp;
             if (duplicate) operandParser.advance();
             auto rawStart = operandStart + operandParser.current_.offset;
+            const operandLength = duplicate
+                ? debugWordLength(operandParser.source_, operandParser.current_) : 0;
             const operandKind = operandParser.current_.kind;
             if (isEndStatement(operandKind) ||
                     (fileOnly && (operandKind == TokenKind.amp || isRedirectOperator(operandKind)))) {
@@ -2611,7 +2622,8 @@ class ProgramParser {
             copiedThrough = end;
             redirects ~= Redirection(descriptor, kind, duplicate,
                 source_[statementStart + rawStart .. statementStart + copiedThrough], false, false,
-                kind == TokenKind.tripleLess && operandParser.lastWordTriple_, descriptorVariable);
+                kind == TokenKind.tripleLess && operandParser.lastWordTriple_, descriptorVariable,
+                statementStart + token.offset, statementStart + rawStart, operandLength);
         }
         if (redirects.length == 0) return false;
         commandSource ~= source_[statementStart + copiedThrough .. statementStart + statementEnd];
@@ -2647,9 +2659,20 @@ class ProgramParser {
 
         auto frame = new DescriptorScope(mem);
         HereInputWriter[] hereInputWriters;
+        string restoreIssue;
+        string applyIssue;
+        size_t lastMoveOffset;
+        bool appliedRedirects;
         scope (success) mem.jobs.reapDeferredHereInputs(mem);
+        scope (success) if (appliedRedirects && restoreIssue.length) {
+            auto error = new FatalRuntimeError("fatal: Fatal error popping redirect: Bad file descriptor");
+            error.locate(source_, lastMoveOffset, 2);
+            throw error;
+        }
         scope (exit) {
-            frame.finish();
+            restoreIssue = frame.finish();
+            if (restoreIssue.length) mem.diagnostic(restoreIssue);
+            if (applyIssue.length) mem.diagnostic(applyIssue);
             finishHereInputs(hereInputWriters, mem);
         }
         auto command = new ProgramParser(commandSource, false, returnMode_, false,
@@ -2681,16 +2704,25 @@ class ProgramParser {
                 } else {
                     redirect.operand = decodeRedirectOperand(redirect.operand, mem,
                         !redirect.duplicate && redirect.kind != TokenKind.tripleLess);
-                    if (mem.pureEvaluation && redirect.duplicate && redirect.operand != "-") {
-                        auto descriptor = redirect.operand.endsWith("-")
+                    if (redirect.duplicate && redirect.operand != "-") {
+                        redirect.moveDescriptor = redirect.operand.endsWith("-");
+                        auto descriptor = redirect.moveDescriptor
                             ? redirect.operand[0 .. $ - 1] : redirect.operand;
-                        try { to!int(descriptor); }
+                        try { redirect.sourceDescriptor = to!int(descriptor.strip()); }
                         catch (ConvException error) {
-                            mem.diagnostic("ysh-d: invalid descriptor duplication");
+                            import yshd.traps : shellQuote;
+                            auto message = redirect.operand.length
+                                ? "Invalid descriptor " ~ shellQuote(redirect.operand) ~
+                                    ".  Expected D, -, or D- where D is an integer"
+                                : "Redirect descriptor can't be empty";
+                            auto location = mem.sourcePosition(source_, redirect.operandOffset,
+                                redirect.operandLength);
+                            mem.diagnostic(formatSourceDiagnostic(location, message));
                             mem.lastStatus = 1;
                             consumeStatement();
                             return true;
                         }
+                        if (redirect.moveDescriptor && !mem.pureEvaluation) frame.useOrderedRestores();
                     }
                 }
             } catch (BraceRedirectError error) {
@@ -2714,7 +2746,10 @@ class ProgramParser {
                 if (redirect.descriptor < 0) continue;
                 redirect.descriptorVariable = "";
             }
-            if (!redirect.descriptorVariable.length) frame.save(redirect.descriptor);
+            if (redirect.duplicate && redirect.moveDescriptor && !redirect.descriptorVariable.length &&
+                    redirect.descriptor == redirect.sourceDescriptor) continue;
+            if (!redirect.descriptorVariable.length && !redirect.moveDescriptor)
+                frame.save(redirect.descriptor);
             import core.sys.posix.sys.resource : rlimit, getrlimit, RLIMIT_NOFILE;
             rlimit limit;
             if (!(redirect.duplicate && redirect.operand == "-") &&
@@ -2730,47 +2765,42 @@ class ProgramParser {
             if (redirect.duplicate) {
                 // Snapshot the selected stream now, preserving left-to-right
                 // behavior of >file 2>&1 versus 2>&1 >file.
-                switch (redirect.operand) {
-                case "0": selected = mem.descriptorFile(0); break;
-                case "1": selected = mem.descriptorFile(1); break;
-                case "2": selected = mem.descriptorFile(2); break;
-                default:
-                    if (redirect.operand == "-") {
-                        mem.bindDescriptor(redirect.descriptor, File.init);
-                        continue;
-                    }
-                    int sourceFd;
-                    try { sourceFd = to!int(redirect.operand); }
-                    catch (Exception error) { throw new UsageError("invalid descriptor duplication"); }
+                if (redirect.operand == "-") {
+                    mem.bindDescriptor(redirect.descriptor, File.init);
+                    continue;
+                }
+                auto sourceFd = redirect.sourceDescriptor;
+                import core.stdc.errno : errno, EBADF;
+                int descriptorError = EBADF;
+                if ((sourceFd >= 0 && sourceFd <= 2) || mem.hasExtraDescriptor(sourceFd)) {
+                    selected = mem.descriptorFile(sourceFd);
+                } else {
                     import core.sys.posix.fcntl : fcntl, F_GETFL, O_ACCMODE, O_RDONLY, O_WRONLY;
                     import core.sys.posix.unistd : dup, close;
-                    if (sourceFd > 2 && mem.hasExtraDescriptor(sourceFd)) {
-                        selected = mem.descriptorFile(sourceFd);
-                        if (selected.isOpen) break;
-                    }
                     auto physicalFd = mem.physicalDescriptor(sourceFd);
                     auto flags = fcntl(physicalFd, F_GETFL);
                     auto copy = flags < 0 ? -1 : dup(physicalFd);
                     if (copy < 0) {
-                        mem.errorFile.writeln("ysh-d: bad file descriptor: ", redirect.operand);
-                        mem.lastStatus = 1;
-                        consumeStatement();
-                        return true;
+                        descriptorError = errno;
+                    } else {
+                        try {
+                            selected.fdopen(copy, (flags & O_ACCMODE) == O_RDONLY ? "r" :
+                                (flags & O_ACCMODE) == O_WRONLY ? "w" : "r+");
+                        } catch (ErrnoException error) {
+                            close(copy);
+                            mem.errorFile.writeln("ysh-d: ", error.msg);
+                            mem.lastStatus = 1;
+                            consumeStatement();
+                            return true;
+                        }
                     }
-                    try {
-                        selected.fdopen(copy, (flags & O_ACCMODE) == O_RDONLY ? "r" :
-                            (flags & O_ACCMODE) == O_WRONLY ? "w" : "r+");
-                    } catch (ErrnoException error) {
-                        close(copy);
-                        mem.errorFile.writeln("ysh-d: ", error.msg);
-                        mem.lastStatus = 1;
-                        consumeStatement();
-                        return true;
-                    }
-                    break;
                 }
                 if (!selected.isOpen) {
-                    mem.diagnostic("ysh-d: bad file descriptor: " ~ redirect.operand);
+                    import core.stdc.string : strerror;
+                    auto detail = to!string(strerror(descriptorError));
+                    mem.diagnostic(format("F_GETFD fd %s: %s", sourceFd, detail));
+                    auto position = mem.sourcePosition(source_, redirect.operatorOffset, 2);
+                    applyIssue = formatSourcePrefix(position) ~ "I/O error applying redirect: " ~ detail;
                     mem.lastStatus = 1;
                     consumeStatement();
                     return true;
@@ -2799,16 +2829,25 @@ class ProgramParser {
                     return true;
                 }
             }
-            if (redirect.descriptorVariable.length) {
+            const named = redirect.descriptorVariable.length != 0;
+            auto destination = redirect.descriptor;
+            if (named) {
                 import yshd.process : bindNamedDescriptor;
-                try bindNamedDescriptor(selected, redirect.descriptorVariable, mem);
+                try destination = bindNamedDescriptor(selected, redirect.descriptorVariable, mem);
                 catch (ErrnoException error) {
                     mem.diagnostic("ysh-d: " ~ error.msg);
                     mem.lastStatus = 1;
                     consumeStatement();
                     return true;
                 }
-            } else mem.bindDescriptor(redirect.descriptor, selected);
+            } else {
+                if (redirect.moveDescriptor) frame.save(destination, true);
+                mem.bindDescriptor(destination, selected);
+            }
+            if (redirect.moveDescriptor) {
+                frame.moveFrom(redirect.sourceDescriptor, destination, named);
+                lastMoveOffset = redirect.operatorOffset;
+            }
             if (redirectsBothOutputs(redirect.kind)) {
                 frame.save(2);
                 mem.bindDescriptor(2, selected);
@@ -2816,6 +2855,7 @@ class ProgramParser {
             if (hereInputWriter.child !is null)
                 mem.trace.processStart(hereInputWriter.child.pid, TraceProcessKind.hereDoc, [], mem);
         }
+        appliedRedirects = true;
         if (hasCommand) {
             if (dispatch !is null) {
                 dispatch();
@@ -4570,8 +4610,16 @@ class ProgramParser {
                     runShopt(words, block !is null, block is null ? "" : block.source, mem,
                         block !is null && block.multiline, block is null ? null : &block.spliceSyntax);
                     return;
+                case "break": case "continue": case "return": case "exit":
+                    if (typedArguments !is null || hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
+                    if (mem.options.get("strict_control_flow"))
+                        throw new FatalRuntimeError("Control flow '" ~ commandName ~ "' must be static in YSH (strict_control_flow)");
+                    // OSH's dynamic control builtin consumes only its first word.
+                    auto operand = words.length ? words[0 .. 1] : words;
+                    runShellControl(commandName, operand, mem, mem.currentCommandLocation);
+                    return;
                 case "true": case "false": case ":": case "echo": case "write":
-                case "set": case "alias": case "unalias": case "source": case ".": case "eval": case "exit": case "type":
+                case "set": case "alias": case "unalias": case "source": case ".": case "eval": case "type":
                     if (typedArguments !is null || hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
                     switch (commandName) {
                     case "true": case ":": mem.lastStatus = 0; break;
@@ -4584,15 +4632,6 @@ class ProgramParser {
                     case "source": case ".": runSource(words, mem); break;
                     case "eval": runEval(words, mem); break;
                     case "type": runType(words, mem); break;
-                    case "exit":
-                        if (words.length > 1) throw new UsageError("exit accepts zero or one status");
-                        int status = mem.lastStatus;
-                        if (words.length) {
-                            try { status = to!int(words[0]); }
-                            catch (Exception error) { throw new UsageError("exit status must be an integer"); }
-                        }
-                        mem.trace.control("exit", status, mem);
-                        throw new ShellExit(status);
                     default: assert(0);
                     }
                     return;
@@ -5510,23 +5549,6 @@ class ProgramParser {
         }
     }
 
-    private void parseExit(Memory mem) {
-        advance(); // exit
-        int status = mem.lastStatus;
-        if (!isEndStatement(current_.kind)) {
-            auto words = [readScalarWord(mem).text()];
-            if (words.length != 1 || !isEndStatement(current_.kind)) {
-                throw new YshError("exit accepts zero or one status");
-            }
-            try {
-                status = to!int(words[0]);
-            } catch (Exception error) {
-                throw new YshError("exit status must be an integer");
-            }
-        }
-        throw new ShellExit(status);
-    }
-
     private void parseCd(Memory mem) {
         advance(); // cd
         string[] words;
@@ -5637,6 +5659,7 @@ class ProgramParser {
     }
 
     private void parseReturn(Memory mem) {
+        auto keyword = current_;
         advance(); // return
         if (returnMode_ == ReturnMode.functionValue) {
             if (current_.kind != TokenKind.leftParen)
@@ -5654,17 +5677,9 @@ class ProgramParser {
         }
         if (current_.kind == TokenKind.leftParen)
             throw new ParseError("typed return is only allowed inside func");
-        string[] words;
-        while (!isEndStatement(current_.kind)) words ~= readScalarWord(mem).text(syntaxOnly_);
-        if (words.length > 1) throw new ParseError("return accepts at most one status word");
-        if (syntaxOnly_) return;
-        int status = mem.lastStatus;
-        if (words.length) {
-            try { status = to!int(words[0]); }
-            catch (Exception error) { throw new FatalRuntimeError("return status must be an integer"); }
-        }
-        mem.trace.control("return", status, mem);
-        throw new ProcReturn(status & 255);
+        auto words = readStaticControlWords(keyword, mem);
+        if (!syntaxOnly_) runShellControl(keyword.text, words, mem,
+            mem.sourcePosition(source_, keyword.offset, keyword.text.length));
     }
 
     private void parseCase(Memory mem) {
@@ -8956,20 +8971,43 @@ class ProgramParser {
         }
     }
 
-    private void parseLoopControl(Memory mem, bool shouldBreak) {
+    private void parseShellControl(Memory mem) {
         auto keyword = current_;
         advance();
-        string[] words;
-        while (!isEndStatement(current_.kind)) words ~= readScalarWord(mem).text(syntaxOnly_);
-        if (words.length > 1) throw new FatalRuntimeError("break and continue expect at most one integer");
-        size_t levels = 1;
-        if (words.length) {
-            long value;
-            try { value = to!long(words[0]); }
-            catch (Exception error) { throw new FatalRuntimeError("break/continue expected an integer"); }
-            if (value < 1) throw new FatalRuntimeError("break/continue level must be at least 1");
-            levels = cast(size_t)value;
+        auto words = readStaticControlWords(keyword, mem);
+        if (!syntaxOnly_) runShellControl(keyword.text, words, mem,
+            mem.sourcePosition(source_, keyword.offset, keyword.text.length));
+    }
+
+    private string[] readStaticControlWords(Token keyword, Memory mem) {
+        if (isEndStatement(current_.kind)) return [];
+        auto word = readScalarWord(mem).text(syntaxOnly_);
+        if (!isEndStatement(current_.kind)) {
+            auto error = new ParseError("Unexpected argument to '" ~ keyword.text ~ "'");
+            error.locate(source_, current_.offset, debugWordLength(source_, current_));
+            throw error;
         }
+        return [word];
+    }
+
+    private static void runShellControl(string keyword, string[] words, Memory mem, SourcePosition location) {
+        bool loopControl = keyword == "break" || keyword == "continue";
+        long value = loopControl ? 1 : mem.lastStatus;
+        if (words.length) {
+            if (!words[0].length && !mem.options.get("strict_control_flow")) value = 0;
+            else try { value = to!int(words[0].strip()); }
+            catch (Exception error) {
+                import yshd.io_ysh : encodeJ8String;
+                throw new FatalRuntimeError(keyword ~ " expected a small integer, got " ~ encodeJ8String(words[0]));
+            }
+        }
+        if (!loopControl) {
+            mem.trace.control(keyword, value, mem);
+            if (keyword == "exit") throw new ShellExit(cast(int)value);
+            throw new ProcReturn(cast(int)value & 255);
+        }
+        if (value < 1) throw new FatalRuntimeError("break/continue level must be at least 1");
+        bool shouldBreak = keyword == "break";
         if (!mem.insideLoop()) {
             auto message = shouldBreak
                 ? "break is only valid inside a loop"
@@ -8980,8 +9018,8 @@ class ProgramParser {
             return;
         }
         mem.lastStatus = 0;
-        mem.trace.control(shouldBreak ? "break" : "continue", levels, mem);
-        throw new LoopControl(shouldBreak, levels, mem.sourcePosition(source_, keyword.offset, keyword.text.length));
+        mem.trace.control(keyword, value, mem);
+        throw new LoopControl(shouldBreak, cast(size_t)value, location);
     }
 
     private string collectParenthesizedExpression(bool allowEmpty = false, size_t* close = null,

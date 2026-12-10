@@ -385,7 +385,7 @@ class ProcessSubstitutionScope {
 }
 
 /// A named redirection owns a high descriptor after the command finishes.
-package void bindNamedDescriptor(File stream, string name, Memory mem) {
+package int bindNamedDescriptor(File stream, string name, Memory mem) {
     import core.sys.posix.fcntl : F_GETFL, O_ACCMODE, O_RDONLY, O_WRONLY;
     import yshd.value : UsageError, Value;
     if (mem.processSubstitutions !is null && mem.processSubstitutions.ownsPipe(stream))
@@ -412,6 +412,7 @@ package void bindNamedDescriptor(File stream, string name, Memory mem) {
     }
     mem.setShellVar(name, Value.str(to!string(descriptor)));
     mem.bindDescriptor(descriptor, binding);
+    return descriptor;
 }
 
 private int[int] descriptorsForExec(Memory mem) {

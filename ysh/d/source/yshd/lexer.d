@@ -772,12 +772,7 @@ class Lexer {
         }
         if (ch == '\\') {
             if (start + 1 == input_.length) throw new LexError("Unexpected EOF reading extended glob escape");
-            auto escaped = input_[start + 1];
-            if (options_ !is null && options_.get("no_parse_backslash") &&
-                    " !\"#$%&'()*+,:;<=>?@[\\]^_`{|}~".indexOf(escaped) < 0)
-                throw new LexError("Invalid char escape in unquoted word (OILS-ERR-13)");
-            position_ += 2;
-            return Token(TokenKind.charValue, input_[start + 1 .. position_], start);
+            return shellEscapeToken();
         }
         if (ch == '$' && start + 1 < input_.length) {
             auto afterDollar = input_[start + 1];
@@ -826,6 +821,7 @@ class Lexer {
         }
 
         if (c == '\\') {
+            if (shellWordMode()) return shellEscapeToken();
             return characterEscapeToken();
         }
 
@@ -1223,6 +1219,16 @@ class Lexer {
         return Token(isFloat ? TokenKind.floating : TokenKind.integer, text, start);
     }
 
+    private Token shellEscapeToken() {
+        auto start = position_++;
+        if (position_ == input_.length) throw new LexError("Backslash at end of shell word");
+        auto escaped = input_[position_++];
+        if (options_ !is null && options_.get("no_parse_backslash") &&
+                " !\"#$%&'()*+,:;<=>?@[\\]^_`{|}~".indexOf(escaped) < 0)
+            throw new LexError("Invalid char escape in unquoted word (OILS-ERR-13)");
+        return Token(TokenKind.charValue, input_[start + 1 .. position_], start);
+    }
+
     private Token characterEscapeToken() {
         auto start = position_;
         ++position_; // backslash
@@ -1304,9 +1310,7 @@ class Lexer {
             appendUtf8(text, codePoint);
             break;
         default:
-            // In command mode a backslash quotes an ordinary byte. In
-            // expression mode this also gives the useful shell-compatible
-            // literal spelling for punctuation.
+            // Preserve the literal spelling of escaped punctuation.
             text ~= escape;
             break;
         }
