@@ -110,17 +110,25 @@ class SearchPath {
 // never fall through to a same-named host executable.
 enum BuiltinKind { none, normal, special, assignment, privateBuiltin }
 
+private enum specialNames = ": . exec eval set shift times trap unset";
+private enum assignmentNames = "readonly local declare typeset export";
+private enum normalNames = "true false try assert break continue return exit " ~
+    "read echo printf mapfile readarray cd chdir pushd popd dirs pwd source " ~
+    "umask ulimit wait jobs fg bg kill shopt complete compgen compopt compadjust compexport " ~
+    "getopts builtin command type hash help history fc alias unalias bind append write json json8 pp " ~
+    "hay haynode use error failed fork forkwait redir fopen shvar ctx invoke runproc boolstatus " ~
+    "test [ push-registers source-guard is-main";
+
+string[] completionBuiltinNames() {
+    return (specialNames ~ " " ~ assignmentNames ~ " " ~ normalNames).split();
+}
+
 BuiltinKind builtinKind(string name) {
-    foreach (candidate; ": . exec eval set shift times trap unset".split())
+    foreach (candidate; specialNames.split())
         if (name == candidate) return BuiltinKind.special;
-    foreach (candidate; "readonly local declare typeset export".split())
+    foreach (candidate; assignmentNames.split())
         if (name == candidate) return BuiltinKind.assignment;
-    foreach (candidate; ("true false try assert break continue return exit " ~
-        "read echo printf mapfile readarray cd chdir pushd popd dirs pwd source " ~
-        "umask ulimit wait jobs fg bg kill shopt complete compgen compopt compadjust compexport " ~
-        "getopts builtin command type hash help history fc alias unalias bind append write json json8 pp " ~
-        "hay haynode use error failed fork forkwait redir fopen shvar ctx invoke runproc boolstatus " ~
-        "test [ push-registers source-guard is-main").split())
+    foreach (candidate; normalNames.split())
         if (name == candidate) return BuiltinKind.normal;
     foreach (candidate; "cat rm sleep".split())
         if (name == candidate) return BuiltinKind.privateBuiltin;

@@ -160,6 +160,8 @@ EOF
     unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("parse_brace", true);
+        mem.options.set("parse_paren", true);
         executeProgram(`
             set -e
             false && echo wrong

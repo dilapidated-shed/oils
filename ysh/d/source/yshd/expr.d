@@ -13,7 +13,8 @@ import std.uni : toLower, toUpper;
 import yshd.lexer : HereDocumentPolicy, Lexer, Token, TokenKind, asciiDigit;
 import yshd.func_proc : YshFunction;
 import yshd.type_objects : YshTypeIndexFunction;
-import yshd.state : Memory, ReturnMode, Frame;
+import yshd.state : Memory, ReturnMode, Frame, SourcePosition;
+import yshd.debug_frame : DebugFrame, DebugScope;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
@@ -163,6 +164,7 @@ private Numeric convertToNumber(Value value) {
     case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         throw new YshTypeError(format("expected Int, Float, or numeric Str, got %s", value.kind));
     }
 }
@@ -205,6 +207,7 @@ private BigInt convertToInt(Value value) {
     case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         throw new YshTypeError("expected Int or integer Str");
     }
 }
@@ -677,6 +680,7 @@ private Value subscriptGet(Value object, Value index, Memory mem = null) {
     case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         throw new YshTypeError("obj[index] expected Str, List, or Dict");
     }
 }
@@ -786,6 +790,7 @@ private class SubscriptExpr : Expr {
         case ValueKind.bashAssocValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
+        case ValueKind.debugFrameValue:
             throw new YshTypeError("obj[index] expected List or Dict");
         }
     }
@@ -904,11 +909,12 @@ class ParsedArguments {
 }
 
 enum builtinFunctionNames = [
-    "identity", "len", "abs", "max", "min", "get", "getVar", "setVar", "type",
+    "identity", "len", "abs", "max", "min", "get", "getVar", "shvarGet", "setVar", "type",
     "int", "float", "str", "bool", "glob", "list", "keys", "values",
     "join", "floatsEqual", "strcmp", "_group", "_start", "_end", "toJson",
     "toJson8", "fromJson", "fromJson8", "parseCommand", "split", "shSplit",
-    "maybe", "Object", "prototype", "propView", "dict", "first", "rest"
+    "maybe", "Object", "prototype", "propView", "dict", "first", "rest", "eval", "evalExpr",
+    "bindFrame", "_hay", "parseHay", "evalHay"
 ];
 
 private bool builtinFunctionName(string name) {
@@ -918,6 +924,35 @@ private bool builtinFunctionName(string name) {
 
 private Value callBuiltinFunction(string name, Value[] arguments,
         YshDict namedArguments, Memory mem) {
+    if (name == "_hay") return mem.hayState().currentResult();
+    if (name == "parseHay" || name == "evalHay") {
+        bool parse = name == "parseHay";
+        if ((namedArguments !is null && namedArguments.length) || arguments.length != 1 ||
+                arguments[0].kind != (parse ? ValueKind.stringValue : ValueKind.commandValue))
+            throw new YshTypeError(name ~ "() expects one " ~ (parse ? "Str" : "Command"));
+        if (parse) {
+            import yshd.hay : parseHay;
+            return parseHay(mem, arguments[0].stringValue);
+        }
+        import yshd.program : YshCommand;
+        return mem.hayState().evaluate(mem, cast(YshCommand)arguments[0].callableValue);
+    }
+    if (name == "eval" || name == "evalExpr") {
+        bool command = name == "eval";
+        if (arguments.length != 1 || arguments[0].kind !=
+                (command ? ValueKind.commandValue : ValueKind.expressionValue))
+            throw new YshTypeError(name ~ "() expects one " ~ (command ? "Command" : "Expr"));
+        auto options = parseEvalOptions(namedArguments, command);
+        auto previous = mem.pureEvaluation;
+        mem.pureEvaluation = true;
+        scope (exit) mem.pureEvaluation = previous;
+        if (command) {
+            import yshd.program : YshCommand;
+            return (cast(YshCommand)arguments[0].callableValue).evalValue(mem, options);
+        }
+        return (cast(YshExpression)arguments[0].callableValue).eval(mem, options);
+    }
+
     if (namedArguments !is null && namedArguments.length != 0 &&
             name != "toJson" && name != "toJson8" && name != "setVar") {
         throw new YshTypeError(format("%s() does not accept named arguments yet", name));
@@ -949,6 +984,13 @@ private Value callBuiltinFunction(string name, Value[] arguments,
             return Value.dictRef(values);
         }
         throw new YshTypeError("dict() expects Dict, Obj, or BashAssoc");
+    }
+    if (name == "bindFrame") {
+        if (arguments.length != 2 || arguments[0].kind != ValueKind.commandValue ||
+                arguments[1].kind != ValueKind.frameValue)
+            throw new YshTypeError("bindFrame() expects Command and Frame");
+        // The reference validates the operands but does not yet bind a fragment.
+        return Value.nullValue();
     }
 
     switch (name) {
@@ -1086,13 +1128,12 @@ private Value callBuiltinFunction(string name, Value[] arguments,
         }
         return arguments.length == 3 ? arguments[2] : Value.nullValue();
 
-    case "getVar":
+    case "getVar": case "shvarGet":
         if (arguments.length != 1 ||
                 arguments[0].kind != ValueKind.stringValue) {
-            throw new YshTypeError("getVar() expects one Str argument");
+            throw new YshTypeError(name ~ "() expects one Str argument");
         }
-        auto cell = mem.getCell(arguments[0].stringValue);
-        return cell is null ? Value.nullValue() : cell.value;
+        return mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet");
 
     case "setVar":
         if (arguments.length != 2 || arguments[0].kind != ValueKind.stringValue)
@@ -1378,10 +1419,16 @@ private Value replaceString(string source, Value[] arguments, YshDict named, Mem
 
 private bool valueMethodExists(ValueKind kind, string name) {
     switch (kind) {
+    case ValueKind.debugFrameValue:
+        return name == "toString";
     case ValueKind.matchValue:
         return name == "group" || name == "start" || name == "end";
     case ValueKind.placeValue:
         return name == "setValue";
+    case ValueKind.commandValue:
+        return name == "sourceCode";
+    case ValueKind.procValue:
+        return name == "docComment";
     case ValueKind.stringValue:
         switch (name) {
         case "startsWith":
@@ -1443,6 +1490,10 @@ private Value callValueMethod(Value receiver, string name,
     auto named = namedArguments is null ? new YshDict() : namedArguments;
 
     final switch (receiver.kind) {
+    case ValueKind.debugFrameValue:
+        if (name != "toString" || arguments.length || named.length)
+            throw new YshTypeError("DebugFrame.toString() expects no arguments");
+        return Value.str((cast(DebugFrame)receiver.callableValue).render());
     case ValueKind.matchValue:
         if (arguments.length != 1 || named.length) throw new YshTypeError("Match method expects one argument");
         return receiver.matchValue.capture(arguments[0], name);
@@ -1451,6 +1502,17 @@ private Value callValueMethod(Value receiver, string name,
             throw new YshTypeError("Place.setValue() expects one argument");
         receiver.placeValue.assign(arguments[0]);
         return Value.nullValue();
+    case ValueKind.commandValue:
+        if (name != "sourceCode" || arguments.length || named.length)
+            throw new YshTypeError("Command.sourceCode() expects no arguments");
+        import yshd.program : YshCommand;
+        return (cast(YshCommand)receiver.callableValue).sourceCode();
+    case ValueKind.procValue:
+        if (name != "docComment" || arguments.length || named.length)
+            throw new YshTypeError("Proc.docComment() expects no arguments");
+        import yshd.func_proc : YshProc;
+        auto documentation = (cast(YshProc)receiver.callableValue).documentation;
+        return documentation.present ? Value.str(documentation.text) : Value.nullValue();
     case ValueKind.stringValue:
         auto s = receiver.stringValue;
 
@@ -1793,10 +1855,8 @@ private Value callValueMethod(Value receiver, string name,
     case ValueKind.sliceValue:
     case ValueKind.rangeValue:
     case ValueKind.functionValue:
-    case ValueKind.procValue:
     case ValueKind.eggexValue:
     case ValueKind.expressionValue:
-    case ValueKind.commandValue:
     case ValueKind.objectValue:
     case ValueKind.builtinFunctionValue:
     case ValueKind.builtinProcValue:
@@ -1824,20 +1884,30 @@ private class YshObjectMethod {
     Value receiver;
     Value target;
     this(Value receiver, Value target) { this.receiver = receiver; this.target = target; }
-    Value invoke(Value[] arguments, YshDict named, Memory mem) {
-        return invokeFunction(target, [receiver] ~ arguments, named, mem);
+    Value invoke(Value[] arguments, YshDict named, Memory mem, SourcePosition position) {
+        return invokeFunction(target, [receiver] ~ arguments, named, mem, position);
     }
 }
 
 private class YshNativeFunction {
     string name;
     this(string name) { this.name = name; }
-    Value invoke(Value[] arguments, YshDict named, Memory mem) {
+    Value invoke(Value[] arguments, YshDict named, Memory mem, SourcePosition position) {
         if (name == "vm.getFrame") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
                     arguments[1].kind != ValueKind.integer || (named !is null && named.length))
                 throw new YshTypeError("vm.getFrame() expects one Int index");
             return Value.frame(mem.indexedFrame(arguments[1].integerValue));
+        }
+        if (name == "vm.getDebugStack") {
+            if (arguments.length != 1 || arguments[0].kind != ValueKind.objectValue ||
+                    (named !is null && named.length))
+                throw new YshTypeError("vm.getDebugStack() expects no arguments");
+            import std.algorithm : min;
+            Value[] frames;
+            foreach (site; mem.debugStack[0 .. min(mem.visibleDebugDepth, mem.debugStack.length)])
+                frames ~= Value.debugFrame(new DebugFrame(site.position));
+            return Value.list(frames);
         }
         if (name == "vm.id") {
             if (arguments.length != 2 || (named !is null && named.length))
@@ -1861,6 +1931,7 @@ private class YshNativeFunction {
                     (named !is null && named.length))
                 throw new YshTypeError("io.evalInFrame() expects Command and Frame");
             import yshd.program : YshCommand;
+            auto debugSite = DebugScope(mem, position);
             mem.pushFrame(arguments[2].frameValue);
             scope (exit) mem.popFrame();
             (cast(YshCommand)arguments[1].callableValue).evalInCurrentFrame(mem);
@@ -1869,6 +1940,7 @@ private class YshNativeFunction {
         if (name == "io.eval" || name == "io.evalToDict" || name == "io.evalExpr") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue)
                 throw new YshTypeError(name ~ "() expects one captured value");
+            auto debugSite = DebugScope(mem, position);
             if (name != "io.evalExpr") {
                 if (arguments[1].kind != ValueKind.commandValue) throw new YshTypeError("io.eval() expects Command");
                 import yshd.program : YshCommand;
@@ -1965,17 +2037,22 @@ Value[string] builtinNamespaces() {
     auto vmMethods = new YshDict();
     vmMethods.set("id", Value.builtin(new YshNativeFunction("vm.id")));
     vmMethods.set("getFrame", Value.builtin(new YshNativeFunction("vm.getFrame")));
+    vmMethods.set("getDebugStack", Value.builtin(new YshNativeFunction("vm.getDebugStack")));
     result["vm"] = Value.object(new YshObject(new YshObject(null, vmMethods), new YshDict()));
     return result;
 }
 
-private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem) {
+private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
+        SourcePosition position = SourcePosition.init) {
     if (callee.kind != ValueKind.functionValue && callee.kind != ValueKind.builtinFunctionValue && callee.kind != ValueKind.boundFunctionValue)
         throw new YshTypeError("YSH expression call requires Func");
-    if (auto userFunction = cast(YshFunction)callee.callableValue) return userFunction.invoke(arguments, named, mem);
-    if (auto builtin = cast(YshNativeFunction)callee.callableValue) return builtin.invoke(arguments, named, mem);
+    if (auto userFunction = cast(YshFunction)callee.callableValue) {
+        auto debugSite = DebugScope(mem, position);
+        return userFunction.invoke(arguments, named, mem);
+    }
+    if (auto builtin = cast(YshNativeFunction)callee.callableValue) return builtin.invoke(arguments, named, mem, position);
     if (auto typeIndex = cast(YshTypeIndexFunction)callee.callableValue) return typeIndex.invoke(arguments, named);
-    if (auto objectMethod = cast(YshObjectMethod)callee.callableValue) return objectMethod.invoke(arguments, named, mem);
+    if (auto objectMethod = cast(YshObjectMethod)callee.callableValue) return objectMethod.invoke(arguments, named, mem, position);
     if (auto bound = cast(YshBoundMethod)callee.callableValue) return bound.invoke(arguments, named, mem);
     if (auto pipeline = cast(YshPipelineFunction)callee.callableValue) return pipeline.invoke(arguments, named, mem);
     throw new YshTypeError("Unknown callable value");
@@ -2055,10 +2132,14 @@ Value delegate(Value) resolveCaptureConversion(string name, Memory mem) {
 private class CallExpr : Expr {
     private Expr callee_;
     private ParsedArguments arguments_;
+    private string source_;
+    private size_t offset_;
 
-    this(Expr callee, ParsedArguments arguments) {
+    this(Expr callee, ParsedArguments arguments, string source, size_t offset) {
         callee_ = callee;
         arguments_ = arguments;
+        source_ = source;
+        offset_ = offset;
     }
 
     override Value eval(Memory mem) {
@@ -2074,7 +2155,7 @@ private class CallExpr : Expr {
         }
         auto callee = callee_.eval(mem);
         auto args = arguments_.eval(mem);
-        return invokeFunction(callee, args.positional, args.named, mem);
+        return invokeFunction(callee, args.positional, args.named, mem, mem.sourcePosition(source_, offset_));
     }
 }
 
@@ -2628,7 +2709,8 @@ private class Parser {
                 require(TokenKind.rightBracket, "]");
                 left = new SubscriptExpr(left, index);
             } else if (current_.kind == TokenKind.leftParen) {
-                left = new CallExpr(left, parseArguments(false));
+                const offset = current_.offset;
+                left = new CallExpr(left, parseArguments(false), source_, offset);
             } else {
                 auto accessKind = current_.kind;
                 advance();
@@ -3119,6 +3201,7 @@ private class ContainerResolvedPlace : ResolvedPlace {
         case ValueKind.bashAssocValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
+        case ValueKind.debugFrameValue:
             throw new YshTypeError("obj[index] expected List or Dict");
         }
     }
@@ -3213,6 +3296,33 @@ Value evaluate(string source, Memory mem, const SpliceSyntax* spliceSyntax = nul
     scope (exit) mem.options.pop(optionNumbers);
     auto parser = new Parser(source, false, mem.options, spliceSyntax);
     return parser.parse().eval(mem);
+}
+
+/// Only a single exact comparison receives expected/actual diagnostics.
+package void assertValue(Value value, Memory mem) {
+    import yshd.pretty : prettyValue, terminalWidth;
+    if (value.kind == ValueKind.expressionValue) {
+        auto expression = (cast(YshExpression)value.callableValue).expression;
+        auto options = mem.options.pushExpression();
+        scope (exit) mem.options.pop(options);
+        if (auto comparison = cast(CompareExpr)expression) {
+            if (comparison.operators_ == [CompareOp.exactEqual]) {
+                auto expected = comparison.left_.eval(mem);
+                auto actual = comparison.comparators_[0].eval(mem);
+                if (exactlyEqual(expected, actual)) return;
+                auto width = terminalWidth(mem.outputFile.fileno());
+                mem.outputFile.writeln();
+                mem.outputFile.writeln(prettyValue(expected, width, "Expected: "));
+                mem.outputFile.writeln(prettyValue(actual, width, "Got:      "));
+                throw new YshError("Not equal");
+            }
+        }
+        if (!toBool(expression.eval(mem))) throw new YshError("Expression isn't true");
+    } else if (!toBool(value)) {
+        mem.outputFile.writeln();
+        mem.outputFile.writeln(prettyValue(value, terminalWidth(mem.outputFile.fileno()), "Value isn't true: "));
+        throw new YshError("assertion");
+    }
 }
 
 unittest {

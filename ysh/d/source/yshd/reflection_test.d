@@ -55,4 +55,22 @@ version (unittest) {
         assert(mem.currentFrame is mem.globalFrame);
         assert(mem.lastStatus == 0);
     }
+
+    unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        executeProgram(
+            "proc p { write --end '' -- $[vm.getDebugStack()[0].toString()] }\n" ~
+            "BINDING=a p\n" ~
+            "runproc -- p\n", mem);
+        assert(mem.lastStatus == 0);
+        output.rewind();
+        assert(output.readln() == "[ stdin ]:2\n");
+        assert(output.readln() == "    BINDING=a p\n");
+        assert(output.readln() == "              ^\n");
+        assert(output.readln() == "[ stdin ]:3\n");
+        assert(output.readln() == "    runproc -- p\n");
+        assert(output.readln() == "               ^\n");
+    }
 }

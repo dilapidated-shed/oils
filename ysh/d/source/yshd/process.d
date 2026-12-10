@@ -167,6 +167,7 @@ private int evaluateChild(string source, Memory mem,
     catch (Throwable error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 3; }
     mem.outputFile.flush();
     mem.errorFile.flush();
+    mem.trace.writeProcessMetrics(mem);
     return status;
 }
 
@@ -204,8 +205,24 @@ class ProcessSubstitutionScope {
         if (parent !is null) parent.copyDescriptors(bindings);
     }
 
+    private bool ownsPipe(File stream) {
+        import core.sys.posix.sys.stat : fstat, stat_t;
+        stat_t selected;
+        if (fstat(stream.fileno(), &selected) < 0) return false;
+        for (auto scope_ = this; scope_ !is null; scope_ = scope_.parent) {
+            foreach (entry; scope_.entries) {
+                stat_t endpoint;
+                if (fstat(entry.descriptor, &endpoint) == 0 &&
+                        selected.st_dev == endpoint.st_dev && selected.st_ino == endpoint.st_ino)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     string start(string source, bool readsFromSubstitution,
             int delegate(string, Memory) executeStage) {
+        mem.requireImpure("Process subs");
         assert(!finished && mem.processSubstitutions is this);
         if (!mem.options.get("_allow_process_sub"))
             throw new FatalRuntimeError("Process subs not allowed here because status wouldn't be checked (strict_errexit)");
@@ -289,6 +306,36 @@ class ProcessSubstitutionScope {
     }
 }
 
+/// A named redirection owns a high descriptor after the command finishes.
+package void bindNamedDescriptor(File stream, string name, Memory mem) {
+    import core.sys.posix.fcntl : F_GETFL, O_ACCMODE, O_RDONLY, O_WRONLY;
+    import yshd.value : UsageError, Value;
+    if (mem.processSubstitutions !is null && mem.processSubstitutions.ownsPipe(stream))
+        throw new UsageError("a named descriptor cannot retain a process substitution");
+    const flags = fcntl(stream.fileno(), F_GETFL);
+    if (flags < 0) throw new ErrnoException("named redirection descriptor", errno);
+    int minimum = 100;
+    int descriptor;
+    for (;;) {
+        do { descriptor = fcntl(stream.fileno(), F_DUPFD, minimum); }
+        while (descriptor < 0 && errno == EINTR);
+        if (descriptor < 0) throw new ErrnoException("named redirection descriptor", errno);
+        if (!mem.descriptorFile(descriptor).isOpen) break;
+        close(descriptor);
+        minimum = descriptor + 1;
+    }
+    File binding;
+    try {
+        binding.fdopen(descriptor, (flags & O_ACCMODE) == O_RDONLY ? "r" :
+            (flags & O_ACCMODE) == O_WRONLY ? "w" : "r+");
+    } catch (ErrnoException error) {
+        close(descriptor);
+        throw error;
+    }
+    mem.setShellVar(name, Value.str(to!string(descriptor)));
+    mem.bindDescriptor(descriptor, binding);
+}
+
 private int[int] descriptorsForExec(Memory mem) {
     auto bindings = mem.extraDescriptors;
     if (mem.processSubstitutions !is null) mem.processSubstitutions.copyDescriptors(bindings);
@@ -299,6 +346,7 @@ private int[int] descriptorsForExec(Memory mem) {
 /// The job's public wait PID is its last stage, not an intermediate evaluator.
 int runSourceJob(string[] stages, Memory mem,
         int delegate(string, Memory) executeStage, bool background) {
+    mem.requireImpure(background ? "Background jobs" : "Subshells");
     if (!stages.length) throw new YshError("job needs a command");
     auto links = new Pipe[stages.length - 1];
     foreach (ref link; links) link = pipe();
@@ -394,6 +442,7 @@ int runSourcePipeline(string[] stages, Memory mem,
         int delegate(string, Memory) executeStage) {
     if (stages.length == 0) throw new YshError("pipeline needs a command");
     if (stages.length == 1) return executeStage(stages[0], mem);
+    mem.requireImpure("Pipelines");
     auto traceScope = TraceScope(mem, "pipeline");
     ++mem.errTrapSuppression;
     scope (exit) --mem.errTrapSuppression;
@@ -490,6 +539,7 @@ struct SourceCapture {
 /// draining one stream to EOF first can deadlock on a full second pipe.
 SourceCapture captureSource(string source, Memory mem,
         int delegate(string, Memory) executeStage, bool captureErrors = false) {
+    mem.requireImpure("Captured commands");
     version (Posix) {
         auto links = new Pipe[captureErrors ? 2 : 1];
         foreach (ref link; links) link = pipe();
@@ -531,6 +581,7 @@ SourceCapture captureSource(string source, Memory mem,
             }
             mem.outputFile.flush();
             mem.errorFile.flush();
+            mem.trace.writeProcessMetrics(mem);
             _exit(status);
         }
         auto tracked = mem.jobs.registerForeground(child);
@@ -705,6 +756,7 @@ private int launchExternal(string[] argv, File input, File output,
 int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
     import yshd.command_lookup : lookupExecutable, defaultCommandPath;
     if (!argv.length) throw new YshError("external command needs a program name");
+    if (mem.pureEvaluation) return mem.rejectPureCommand(argv[0]);
     auto environment = mem.childEnvironment();
     auto path = useDefaultPath ? lookupExecutable(argv[0], defaultCommandPath.split(":")) :
         mem.searchPath.cachedLookup(argv[0]);
@@ -746,6 +798,7 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
 /// this process. Keep the executable path distinct from an overridden argv[0].
 void execExternal(string[] argv, Memory mem, bool hasArgumentZero = false, string argumentZero = "") {
     if (!argv.length) throw new YshError("exec requires a program");
+    mem.requireImpure("Process replacements");
     auto environment = mem.childEnvironment();
     auto path = mem.searchPath.cachedLookup(argv[0]);
     if (path is null)
@@ -771,6 +824,7 @@ int runPipeline(string[][] commands, Memory mem) {
     if (commands.length == 1) {
         return runExternal(commands[0], mem);
     }
+    mem.requireImpure("Pipelines");
 
     Pipe[] links;
     links.reserve(commands.length - 1);
@@ -792,6 +846,7 @@ int runPipeline(string[][] commands, Memory mem) {
             mem.searchPath.lookupForSubprogram(command[0]);
         auto child = launchExternal(command, input, output, mem.errorFile,
             environment, false, false, descriptorsForExec(mem), false, "", false, path, mem.jobs.terminal);
+        if (command.length) mem.trace.recordExternal(command[0]);
         children ~= mem.jobs.registerForeground(child);
     }
 

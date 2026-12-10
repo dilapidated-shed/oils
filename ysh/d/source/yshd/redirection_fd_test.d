@@ -86,4 +86,26 @@ EOF
         // command, even when its number collides with a host File descriptor.
         assert(runExternal(["/usr/bin/cat", "/dev/fd/4"], mem) != 0);
     }
+
+    version (linux) unittest {
+        import std.exception : assertThrown;
+        import yshd.value : UsageError;
+        auto output = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+        executeProgram(
+            ": {reader}<<< data\n" ~
+            "read -u \"$reader\" captured\n" ~
+            "echo \"$captured\"\n" ~
+            "exec {reader}<&-\n" ~
+            "read -u \"$reader\" closed\n" ~
+            "echo closed=$?\n" ~
+            ": {writer}>&1\n" ~
+            "/usr/bin/printf external >&$writer\n" ~
+            "exec {writer}>&-\n", mem);
+        assert(contents(output) == "data\nclosed=1\nexternal");
+        foreach (name; ["reader", "writer"])
+            assert(!mem.descriptorFile(to!int(mem.wordVariable(name))).isOpen);
+        assertThrown!UsageError(executeProgram("exec {sink}> >(cat)", mem));
+        assert(mem.getShellCell("sink") is null);
+    }
 }

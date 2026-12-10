@@ -421,6 +421,7 @@ private class DataEncoder {
         case ValueKind.boundFunctionValue:
         case ValueKind.stdinValue:
         case ValueKind.frameValue:
+        case ValueKind.debugFrameValue:
             if (diagnostic) {
                 import yshd.value : kindName;
                 return "<" ~ kindName(value) ~ ">";

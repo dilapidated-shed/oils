@@ -2,6 +2,7 @@ module yshd.trace;
 
 import std.array : replicate;
 import std.conv : to;
+import std.stdio : File;
 import std.string : join;
 import yshd.state : Memory;
 import yshd.value : Value, ValueKind, YshError;
@@ -12,9 +13,8 @@ import yshd.traps : shellQuote;
 /// D equivalents of core/runtime.asdl's process trace reasons.
 enum TraceProcessKind { external, forkWait, commandSub, processSub, hereDoc, fork, pipelinePart }
 
-/// data_lang/j8.h:CanOmitQuotes and j8_lite.MaybeShellEncode. Trace argv
-/// uses shell encoding, including quoted keywords and invalid UTF-8 bytes.
-string maybeShellQuote(string value) {
+/// data_lang/j8.h:CanOmitQuotes. Shared by source paths and trace arguments.
+bool canOmitJ8Quotes(string value) {
     bool plain = value.length != 0 && value != "true" && value != "false" && value != "null";
     foreach (ch; value) {
         if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
@@ -23,10 +23,14 @@ string maybeShellQuote(string value) {
             break;
         }
     }
-    return plain ? value : shellQuote(value);
+    return plain;
 }
 
-private string encodedArgv(string[] argv) {
+string maybeShellQuote(string value) {
+    return canOmitJ8Quotes(value) ? value : shellQuote(value);
+}
+
+string encodedArgv(string[] argv) {
     string[] words;
     foreach (word; argv) words ~= maybeShellQuote(word);
     return words.join(" ");
@@ -38,7 +42,62 @@ class TraceState {
     private size_t depth;
     private string pidText;
     private bool evaluating;
+    private bool redirectOutput;
+    private File redirectedOutput;
+    private string metricDirectory;
+    private long[string] argv0Counts;
+    private string[] argv0Order;
     string[] commandArgv;
+
+    void redirectTo(File output) {
+        redirectOutput = true;
+        redirectedOutput = output;
+    }
+
+    void configureMetrics(string directory) { metricDirectory = directory; }
+
+    void recordExternal(string argv0) {
+        if (!metricDirectory.length) return;
+        if (auto count = argv0 in argv0Counts) ++*count;
+        else {
+            argv0Counts[argv0] = 1;
+            argv0Order ~= argv0;
+        }
+    }
+
+    /// core/dev.py:MultiTracer writes one report for each shell process.
+    /// Preserve the shell's exit status when the report cannot be written.
+    void writeProcessMetrics(Memory mem) {
+        if (!metricDirectory.length) return;
+        import core.sys.posix.unistd : getpid;
+        import std.exception : ErrnoException;
+        import std.path : buildPath;
+        import yshd.io_ysh : encodeDataValue, WriteEncoding;
+        import yshd.value : YshDict;
+
+        Value[] counts;
+        foreach (argv0; argv0Order) {
+            auto entry = new YshDict();
+            entry.set("argv0", Value.str(argv0));
+            entry.set("count", Value.integer(argv0Counts[argv0]));
+            counts ~= Value.dictRef(entry);
+        }
+        auto pid = getpid();
+        auto report = new YshDict();
+        report.set("pid", Value.integer(pid));
+        report.set("metric_argv0", Value.list(counts));
+        auto path = buildPath(metricDirectory, to!string(pid) ~ ".argv0.json");
+        try {
+            auto output = File(path, "w");
+            output.write(encodeDataValue(Value.dictRef(report), WriteEncoding.j8, 2));
+            output.close();
+        } catch (ErrnoException error) { return; }
+        mem.diagnostic("[" ~ to!string(pid) ~ "] Wrote metrics dump to " ~ path);
+        if (mem.errorFile.isOpen) {
+            try { mem.errorFile.flush(); }
+            catch (ErrnoException error) {} // The report is already written.
+        }
+    }
 
     private bool enabled(Memory mem) { return !evaluating && mem.options.get("xtrace"); }
     private bool rich(Memory mem) { return enabled(mem) && mem.options.get("xtrace_rich"); }
@@ -92,8 +151,10 @@ class TraceState {
     }
 
     private void emit(string punctuation, string text, Memory mem) {
-        mem.errorFile.write(prefix(punctuation, mem), text);
-        mem.errorFile.flush();
+        if (redirectOutput && !redirectedOutput.isOpen) return;
+        auto output = redirectOutput ? redirectedOutput : mem.errorFile;
+        output.write(prefix(punctuation, mem), text);
+        output.flush();
     }
 
     void simpleCommand(string[] argv, Memory mem) {
@@ -112,6 +173,7 @@ class TraceState {
     }
 
     void processStart(int pid, TraceProcessKind kind, string[] argv, Memory mem) {
+        if (kind == TraceProcessKind.external && argv.length) recordExternal(argv[0]);
         if (!rich(mem)) return;
         string text;
         final switch (kind) {
@@ -130,7 +192,12 @@ class TraceState {
         if (rich(mem)) emit(";", "process " ~ to!string(pid) ~ ": status " ~ to!string(status) ~ "\n", mem);
     }
 
-    void newProcess(int pid) { pidText = " " ~ to!string(pid); ++depth; }
+    void newProcess(int pid) {
+        pidText = " " ~ to!string(pid);
+        ++depth;
+        argv0Counts = null;
+        argv0Order = [];
+    }
 
     void push(string label, string[] argv, Memory mem) {
         if (rich(mem)) {

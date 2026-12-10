@@ -9,8 +9,8 @@ import core.stdc.string : strerror;
 import core.sys.posix.unistd : read, write, close, unlink;
 import core.sys.posix.fcntl : open, O_RDONLY;
 
-// Translation of builtin/private_ysh.py. Only explicit builtin/invoke
-// selection reaches these; ordinary cat/rm/sleep remain external commands.
+// Translation of builtin/private_ysh.py. Explicit builtin/invoke selection
+// reaches these, as does YSH's noninteractive rewrite of flag-free cat.
 int runPrivateBuiltin(string name, string[] words, Memory mem) {
     bool force;
     size_t index;

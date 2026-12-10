@@ -115,6 +115,27 @@ version (unittest) {
     }
 
     unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`
+            braces() {
+                case "$1" in
+                    ({|}) echo brace ;;
+                    *) echo other ;;
+                esac
+            }
+            braces '{'
+            braces '}'
+            braces other
+        `, mem);
+        output.rewind();
+        assert(output.readln() == "brace\n");
+        assert(output.readln() == "brace\n");
+        assert(output.readln() == "other\n");
+        assert(output.readln() == "");
+    }
+
+    unittest {
         // Syntax is checked in all arms without runtime name lookup,
         // external commands, matching or side effects.
         parseProgram(`

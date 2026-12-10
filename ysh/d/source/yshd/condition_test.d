@@ -9,6 +9,7 @@ version (unittest) {
     unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("parse_brace", true);
         executeProgram(`
             var text = 'abc123'
             [[ $text =~ ([[:alpha:]]+)([[:digit:]]+) ]]
@@ -45,6 +46,7 @@ version (unittest) {
     unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("parse_brace", true);
         executeProgram(`
             if false; then echo bad
             elif true; then echo legacy

@@ -149,6 +149,7 @@ enum ValueKind {
     bashAssocValue,
     stdinValue,
     frameValue,
+    debugFrameValue,
 }
 
 class YshObject {
@@ -228,11 +229,23 @@ class InterpreterFailure : Exception {
     this(string message) { super(message); }
 }
 
+struct SourceErrorSpan {
+    string source;
+    size_t offset;
+    size_t length = 1;
+}
+
 class YshError : Exception {
     int status;
+    SourceErrorSpan sourceSpan;
+
     this(string message, int status = 3) {
         super(message);
         this.status = status;
+    }
+
+    void locate(string source, size_t offset, size_t length = 1) {
+        if (sourceSpan.source is null) sourceSpan = SourceErrorSpan(source, offset, length);
     }
 }
 
@@ -347,6 +360,13 @@ struct Value {
         Value result;
         result.kind = kind;
         result.callableValue = closure;
+        return result;
+    }
+
+    static Value debugFrame(Object frame) {
+        Value result;
+        result.kind = ValueKind.debugFrameValue;
+        result.callableValue = frame;
         return result;
     }
 
@@ -492,7 +512,7 @@ bool sameIdentity(Value left, Value right) {
     case ValueKind.functionValue: case ValueKind.procValue:
     case ValueKind.expressionValue: case ValueKind.commandValue:
     case ValueKind.builtinFunctionValue: case ValueKind.boundFunctionValue:
-    case ValueKind.builtinProcValue:
+    case ValueKind.builtinProcValue: case ValueKind.debugFrameValue:
         return left.callableValue is right.callableValue;
     case ValueKind.objectValue: return left.objectValue is right.objectValue;
     case ValueKind.bashArrayValue: case ValueKind.bashAssocValue: return left.shellContainer is right.shellContainer;
@@ -540,6 +560,7 @@ string kindName(Value value) {
     case ValueKind.bashAssocValue: return "BashAssoc";
     case ValueKind.stdinValue: return "Stdin";
     case ValueKind.frameValue: return "Frame";
+    case ValueKind.debugFrameValue: return "DebugFrame";
     }
 }
 
@@ -577,6 +598,7 @@ bool toBool(Value value) {
     case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         return true;
     }
 }
@@ -631,6 +653,7 @@ string stringify(Value value) {
     case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         throw new YshTypeError("can't stringify " ~ kindName(value));
     }
 }
@@ -695,6 +718,7 @@ bool exactlyEqual(Value left, Value right) {
     case ValueKind.boundFunctionValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
+    case ValueKind.debugFrameValue:
         throw new YshTypeError("Equality isn't defined on " ~ kindName(left) ~ " values");
     case ValueKind.bashArrayValue:
     case ValueKind.bashAssocValue:
@@ -811,6 +835,7 @@ private string reprWithActive(Value value, ref bool[Object] active) {
     case ValueKind.bashAssocValue: return "<BashAssoc>";
     case ValueKind.stdinValue: return "<Stdin>";
     case ValueKind.frameValue: return "<Frame>";
+    case ValueKind.debugFrameValue: return "<DebugFrame>";
     }
 }
 

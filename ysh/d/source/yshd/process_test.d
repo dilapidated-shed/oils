@@ -12,8 +12,12 @@ version (Posix) unittest {
     auto mem = new Memory(output, errors);
     // This suite uses YSH expression substitutions in shell words.
     mem.options.set("parse_ysh_expr_sub", true);
+    mem.options.set("parse_brace", true);
     auto directory = getcwd();
     executeProgram(`
+        printf '%s\n' continued \
+            | cat
+        printf '<%s>\n' escaped\ | cat
         var x = 1
         var items = [1]
         echo $(setglobal x = 99; call items->append(2); cd /; echo captured)
@@ -36,7 +40,7 @@ version (Posix) unittest {
     output.rewind();
     string actual;
     while (!output.eof()) actual ~= output.readln();
-    assert(actual == "captured\n1 1\nstatus=4\nstatus=0\nchild\n\n", actual);
+    assert(actual == "continued\n<escaped >\ncaptured\n1 1\nstatus=4\nstatus=0\nchild\n\n", actual);
 
     // A staged-file implementation would never reach the consumer.
     executeProgram("while true { echo line } | head -n 1", mem);

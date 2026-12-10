@@ -285,9 +285,16 @@ class TrapState {
             auto multiline = action.multiline;
         auto status = mem.lastStatus;
         runningErr = true;
+        auto previousDebugDepth = mem.visibleDebugDepth;
+        mem.visibleDebugDepth = mem.debugStack.length;
         auto savedLine = mem.preserveLine;
         mem.preserveLine = true;
-        scope (exit) { runningErr = false; mem.lastStatus = status; mem.preserveLine = savedLine; }
+        scope (exit) {
+            runningErr = false;
+            mem.lastStatus = status;
+            mem.preserveLine = savedLine;
+            mem.visibleDebugDepth = previousDebugDepth;
+        }
         executeProgram(source, mem, false, multiline);
     }
 

@@ -62,6 +62,7 @@ unittest {
         auto mem = new Memory(output, errors);
         // The producer contract uses YSH $[expr], including len(ARGV).
         mem.options.set("parse_ysh_expr_sub", true);
+        mem.options.set("parse_brace", true);
         int status;
         try { executeProgram(item.source, mem); status = mem.lastStatus; }
         catch (ShellExit stopped) { status = stopped.status; }
@@ -72,8 +73,7 @@ unittest {
         assert(actual == item.output, item.source ~ ": " ~ actual);
     }
     foreach (source; ["set -u; echo $UNBOUND_IL0_CASE", "set -u; echo \"$UNBOUND_IL0_CASE\"",
-            "set -u; echo ${UNBOUND_IL0_CASE}", "set -o unsupported", "set -z",
-            "set -o", "var expression = UNBOUND_IL0_CASE", "var invalid = 0b29",
+            "set -u; echo ${UNBOUND_IL0_CASE}", "var expression = UNBOUND_IL0_CASE", "var invalid = 0b29",
             "var invalid = 0xnohex", "echo $[0o89]"]) {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         bool rejected;
@@ -81,6 +81,13 @@ unittest {
         catch (YshError error) { rejected = true; }
         assert(rejected, source);
     }
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram("set -o nullglob; echo $?; set -z; echo $?; set -o", mem);
+    output.rewind();
+    assert(output.readln() == "2\n");
+    assert(output.readln() == "2\n");
+    assert(output.readln() == "set +o allexport\n");
 }
 
 version (linux) unittest {
@@ -96,6 +103,8 @@ version (linux) unittest {
     auto first = File.tmpfile();
     auto second = File.tmpfile();
     auto mem = new Memory(output, errors);
+    mem.options.set("parse_brace", true);
+    mem.options.set("parse_paren", true);
     auto firstPath = "/proc/self/fd/" ~ to!string(first.fileno());
     auto secondPath = "/proc/self/fd/" ~ to!string(second.fileno());
     executeProgram("proc emit { echo out; echo err >&2 }; emit > '" ~ firstPath ~ "' 2>&1; " ~

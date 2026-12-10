@@ -19,6 +19,7 @@ import yshd.glob : globPaths;
 import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
+import yshd.source_report : formatSourceDiagnostic;
 import yshd.help : HelpBuiltin, printHelpFlag;
 import yshd.help_resources : ResourceError, ResourceLoader, defaultResourceLoader, resourcePathRepr;
 import yshd.help_data : canonicalTopicMetadata;
@@ -82,6 +83,37 @@ private int printEmbeddedFiles(ResourceLoader loader, const(string)[] paths, Fil
     return status;
 }
 
+private File startupDebugLog(string path, string[] args) {
+    import core.sys.posix.fcntl : open, fcntl, F_DUPFD, F_SETFD, FD_CLOEXEC, O_CREAT, O_RDWR;
+    import core.sys.posix.unistd : close, getpid;
+    import std.conv : octal;
+    import std.datetime : Clock;
+    import std.string : replace, toStringz;
+    import yshd.trace : encodedArgv;
+
+    if (!path.length) return File.init;
+    auto descriptor = open(path.toStringz(), O_CREAT | O_RDWR, octal!666);
+    if (descriptor < 0) throw new ErrnoException("Couldn't open " ~ resourcePathRepr(path));
+    scope (exit) close(descriptor);
+
+    // Keep this stream out of the user's descriptor range, as in FdState.
+    auto saved = fcntl(descriptor, F_DUPFD, 100);
+    if (saved < 0) throw new ErrnoException("Couldn't save debug file descriptor");
+    if (fcntl(saved, F_SETFD, FD_CLOEXEC) < 0) {
+        auto error = new ErrnoException("Couldn't mark debug file descriptor close-on-exec");
+        close(saved);
+        throw error;
+    }
+    File output;
+    try { output.fdopen(saved, "w"); }
+    catch (Exception error) { close(saved); throw error; }
+    auto stamp = Clock.currTime().toISOExtString()[0 .. 19].replace("T", " ");
+    output.writeln(stamp, " [", getpid(), "] Oils started with argv ", encodedArgv(args));
+    output.writeln("Writing logs to ", resourcePathRepr(path));
+    output.flush();
+    return output;
+}
+
 private Memory shellMemory(string executablePath, string argumentZero, string[] arguments,
         ShellOptions options = null) {
     // This is the applet selected at startup, independent of $0 and later
@@ -95,13 +127,20 @@ private Memory shellMemory(string executablePath, string argumentZero, string[] 
     mem.initializeShellEnvironment();
     mem.initializeDirectory();
     mem.initializeArguments(argumentZero, arguments);
+    mem.trace.configureMetrics(mem.getEnv("OILS_TRACE_DIR"));
     return mem;
+}
+
+private struct StartupEval {
+    string path;
+    bool pureMode;
 }
 
 // A false result is terminal during startup. Only the main batch runs EXIT
 // handlers, including handlers installed by a successful startup file.
-private bool runStartupFiles(Memory mem, string[] paths, out int status) {
-    foreach (path; paths) {
+private bool runStartupFiles(Memory mem, StartupEval[] files, out int status) {
+    foreach (file; files) {
+        auto path = file.path;
         string source;
         try { source = cast(string)read(path); }
         catch (FileException error) {
@@ -112,12 +151,16 @@ private bool runStartupFiles(Memory mem, string[] paths, out int status) {
 
         auto argumentZero = mem.argumentZero;
         auto directoryDepth = mem.sourceDirectories.length;
+        auto previousPurity = mem.pureEvaluation;
         mem.argumentZero = path;
         mem.pushSourceDirectory(path);
+        mem.registerSource(source, 1, path, true);
         scope (exit) {
             mem.argumentZero = argumentZero;
             mem.sourceDirectories.length = directoryDepth;
+            mem.pureEvaluation = previousPurity;
         }
+        if (file.pureMode) mem.pureEvaluation = true;
         try { status = executeStartupProgram(source, mem); }
         catch (ProcReturn control) { status = mem.lastStatus = control.status; }
         catch (Errexit control) { status = mem.lastStatus = control.status; }
@@ -151,6 +194,28 @@ private struct StartupRc {
     bool norc;
     string file;
     string directory;
+}
+
+private struct MainLocation {
+    string label;
+    size_t firstLine = 1;
+}
+
+private size_t locationLine(string argument) {
+    import std.conv : to, ConvException;
+    try { return to!size_t(argument); }
+    catch (ConvException error) {
+        throw new UsageError("--location-start-line requires a non-negative integer: " ~ argument);
+    }
+}
+
+private void reportBatchError(Memory mem, YshError error) {
+    const span = error.sourceSpan;
+    if (span.source is null) {
+        mem.diagnostic("ysh-d: " ~ error.msg);
+        return;
+    }
+    mem.diagnostic(formatSourceDiagnostic(mem.sourcePosition(span.source, span.offset, span.length), error.msg));
 }
 
 private string startupHome(Memory mem) {
@@ -267,9 +332,10 @@ private int runInteractiveStdin(Memory mem) {
     });
 }
 
-private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loadMain,
-        string mainPath = null, StartupRc rc = StartupRc.init) {
+private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate() loadMain,
+        string mainPath = null, StartupRc rc = StartupRc.init, MainLocation location = MainLocation.init) {
     mem.jobs.ownsAllChildren = true;
+    if (mainPath !is null) mem.mainDebugSource = mainPath;
     JobTerminal terminal;
     // EXIT traps and their signal restoration run before returning the tty to
     // the parent process group.
@@ -295,13 +361,15 @@ private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loa
         runStartupRc(mem, rc, home);
         mem.pushSourceDirectory(mainPath);
     }
-    if (!rc.interactive && mem.options.get("noexec")) {
-        parseProgram(source, ReturnMode.shell, mem.options);
-        return 0;
-    }
+    auto label = location.label !is null ? location.label : mainPath !is null ? mainPath : "[ stdin ]";
+    auto pathLabel = location.label is null && mainPath !is null;
+    mem.registerSource(source, location.firstLine, label, pathLabel);
     if (rc.interactive) mem.history.load(mem.historyPath());
     try {
-        if (loadMain is null) {
+        if (!rc.interactive && mem.options.get("noexec")) {
+            parseProgram(source, ReturnMode.shell, mem.options);
+            return 0;
+        } else if (loadMain is null) {
             // Forced-interactive command strings and redirected input have no
             // terminal job-control scope.
             if (mem.inputFile.isOpen && mem.errorFile.isOpen)
@@ -313,14 +381,14 @@ private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loa
         else if (rc.interactive) status = executeInteractiveCommand(source, mem);
         else { executeProgram(source, mem); status = mem.lastStatus; }
     }
+    catch (Errexit control) { status = mem.lastStatus = control.status; control.report(mem); }
     catch (ShellExit control) { status = control.status; }
     catch (ProcReturn control) { status = mem.lastStatus = control.status; }
-    catch (LexError error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = mem.lastStatus = 2; }
     catch (InterpreterFailure error) {
         mem.diagnostic("ysh-d: internal interpreter failure: " ~ error.msg);
         return 1;
     }
-    catch (YshError error) { mem.diagnostic("ysh-d: " ~ error.msg); status = mem.lastStatus = error.status; }
+    catch (YshError error) { reportBatchError(mem, error); status = mem.lastStatus = error.status; }
     catch (FileException error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 1; }
     // bin/oils_for_unix.py:main treats raw, unhandled I/O failures as2.
     // Ordinary builtin I/O failures have already returned their own status.
@@ -330,6 +398,7 @@ private int runBatch(Memory mem, string[] evalPaths, scope string delegate() loa
     }
     status = mem.traps.finish(mem, status);
     if (rc.interactive) mem.history.save(mem.historyPath());
+    mem.trace.writeProcessMetrics(mem);
     return status;
 }
 
@@ -360,8 +429,12 @@ int main(string[] args) {
         bool versionRequested;
         bool helpRequested;
         bool catEmRequested;
-        string[] evalPaths;
+        bool showShellOptions;
+        bool xtraceToDebugFile;
+        string debugPath;
+        StartupEval[] evalPaths;
         StartupRc rc;
+        MainLocation location;
         // The reference selects its initial option group before applying CLI
         // flags. The shared OSH mode is also needed by inherited upgrade tests.
         auto executableName = baseName(args[0]);
@@ -374,10 +447,10 @@ int main(string[] args) {
             } else if (option == "--version") {
                 versionRequested = true;
                 ++sourceIndex;
-            } else if (option == "--eval") {
+            } else if (option == "--eval" || option == "--eval-pure") {
                 ++sourceIndex;
-                if (sourceIndex == args.length) throw new UsageError("--eval requires a file path");
-                evalPaths ~= args[sourceIndex++];
+                if (sourceIndex == args.length) throw new UsageError(option ~ " requires a file path");
+                evalPaths ~= StartupEval(args[sourceIndex++], option == "--eval-pure");
             } else if (option == "--rcfile" || option == "--rcdir") {
                 ++sourceIndex;
                 if (sourceIndex == args.length) throw new UsageError(option == "--rcfile" ?
@@ -388,6 +461,19 @@ int main(string[] args) {
             } else if (option == "--norc") {
                 rc.norc = true;
                 ++sourceIndex;
+            } else if (option == "--debug-file") {
+                ++sourceIndex;
+                if (sourceIndex == args.length) throw new UsageError("--debug-file requires a file path");
+                debugPath = args[sourceIndex++];
+            } else if (option == "--xtrace-to-debug-file") {
+                xtraceToDebugFile = true;
+                ++sourceIndex;
+            } else if (option == "--location-str" || option == "--location-start-line") {
+                ++sourceIndex;
+                if (sourceIndex == args.length) throw new UsageError(option ~ " requires an argument");
+                auto argument = args[sourceIndex++];
+                if (option == "--location-str") location.label = "-- " ~ argument;
+                else location.firstLine = locationLine(argument);
             } else if (option == "--tool") {
                 ++sourceIndex;
                 if (sourceIndex == args.length) throw new UsageError("--tool requires a tool name");
@@ -420,11 +506,14 @@ int main(string[] args) {
                     } else if (flag == 'i') {
                         rc.interactive = true;
                     } else if (flag == 'o' || flag == 'O') {
-                        if (flagIndex + 1 != option.length || sourceIndex + 1 == args.length)
+                        if (sourceIndex + 1 == args.length) {
+                            showShellOptions = true;
+                            continue;
+                        }
+                        if (flagIndex + 1 != option.length)
                             throw new UsageError("shell option flag requires an option name");
                         ++sourceIndex;
-                        if (flag == 'o') options.setOld(args[sourceIndex], enabled);
-                        else options.set(args[sourceIndex], enabled);
+                        options.set(args[sourceIndex], enabled);
                     } else {
                         options.setOld(ShellOptions.shortName(flag), enabled);
                     }
@@ -454,18 +543,39 @@ int main(string[] args) {
                 return 2;
             }
         }
+        if (showShellOptions) {
+            foreach (number; options.visible(true))
+                stdout.writeln("set ", options.get(number) ? "-" : "+", "o ", ShellOptions.spec(number).name);
+            drainBufferedOutput(stdout);
+            return 0;
+        }
+
+        if (debugPath is null) {
+            import core.stdc.stdlib : getenv;
+            import core.sys.posix.unistd : getpid;
+            import std.conv : to;
+            if (auto directory = getenv("OILS_DEBUG_DIR"))
+                debugPath = buildPath(directory.fromStringz().idup, to!string(getpid()) ~ "-osh.log");
+        }
+        auto debugLog = startupDebugLog(debugPath, args);
+        Memory configuredMemory(string argumentZero, string[] arguments) {
+            auto mem = shellMemory(args[0], argumentZero, arguments, options);
+            if (xtraceToDebugFile) mem.trace.redirectTo(debugLog);
+            return mem;
+        }
+        if (location.label is null) location.firstLine = 1;
         if (!commandString && sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
         if (rc.interactive && !commandString) {
             auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
-            auto mem = shellMemory(args[0], argumentZero, args[sourceIndex .. $], options);
-            return runBatch(mem, evalPaths, null, null, rc);
+            auto mem = configuredMemory(argumentZero, args[sourceIndex .. $]);
+            return runBatch(mem, evalPaths, null, null, rc, location);
         }
         if (!commandString && (sourceIndex == args.length || (!literalPath && args[sourceIndex] == "-"))) {
             // The Oils spec harness invokes shells without argv and sends each
             // test case on stdin. Batch stdin is therefore a first-class YSH
             // entry path rather than an error case.
-            auto mem = shellMemory(args[0], args[0], args[sourceIndex < args.length ? sourceIndex + 1 : sourceIndex .. $], options);
-            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc);
+            auto mem = configuredMemory(args[0], args[sourceIndex < args.length ? sourceIndex + 1 : sourceIndex .. $]);
+            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc, location);
         }
 
         if (commandString) {
@@ -474,15 +584,17 @@ int main(string[] args) {
             auto source = args[sourceIndex];
             auto argumentZero = args.length > sourceIndex + 1 ? args[sourceIndex + 1] : args[0];
             auto arguments = args.length > sourceIndex + 2 ? args[sourceIndex + 2 .. $] : [];
-            auto mem = shellMemory(args[0], argumentZero, arguments, options);
-            return runBatch(mem, evalPaths, () => source, null, rc);
+            auto mem = configuredMemory(argumentZero, arguments);
+            if (args.length > sourceIndex + 1) mem.mainDebugSource = argumentZero;
+            if (location.label is null) location.label = "[ -c flag ]";
+            return runBatch(mem, evalPaths, () => source, null, rc, location);
         }
 
         if (evalPaths.length || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
                 exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
             auto path = args[sourceIndex];
-            auto mem = shellMemory(args[0], path, args[sourceIndex + 1 .. $], options);
-            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc);
+            auto mem = configuredMemory(path, args[sourceIndex + 1 .. $]);
+            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc, location);
         }
 
         auto source = args[sourceIndex .. $].join(" ");
