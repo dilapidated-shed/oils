@@ -12,7 +12,7 @@ import core.sys.posix.unistd : getuid, isatty;
 
 import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
-import yshd.program : Errexit, InteractiveInputLine, ShellExit, completeInteractiveLine,
+import yshd.program : Errexit, InteractiveInputLine, ShellExit, commandDependencies, completeInteractiveLine,
     executeHeadlessProgram, executeInteractiveCommand, executeProgram, executeStartupProgram,
     parseProgram, renderInteractivePrompt, syntaxTreeText;
 import yshd.func_proc : ProcReturn;
@@ -197,6 +197,7 @@ private bool runStartupFiles(Memory mem, StartupEval[] files, out int status) {
 private struct StartupRc {
     bool interactive;
     bool headless;
+    bool printStatus;
     bool norc;
     string file;
     string directory;
@@ -207,7 +208,7 @@ private struct MainLocation {
     size_t firstLine = 1;
 }
 
-private enum SyntaxTreeMode { disabled, abbreviated, validationOnly }
+private enum SourceTool { disabled, abbreviated, validationOnly, lossless, lint, dependencies }
 
 private size_t locationLine(string argument) {
     import std.conv : to, ConvException;
@@ -271,7 +272,7 @@ private void runStartupRc(Memory mem, StartupRc rc, string home) {
     foreach (fragment; fragments) executeRcFile(mem, fragment);
 }
 
-private int runInteractiveStdin(Memory mem) {
+private int runInteractiveStdin(Memory mem, bool printStatus) {
     import yshd.io_stream : StreamReadError, readRawLine;
     import yshd.terminal_editor : TerminalEditor;
 
@@ -337,7 +338,7 @@ private int runInteractiveStdin(Memory mem) {
         mem.history.record(expansion.line);
         if (eof) mem.outputFile.writeln("^D");
         return InteractiveInputLine(expansion.line, eof, false, interrupted);
-    });
+    }, printStatus);
 }
 
 private void evaluateHeadless(Memory mem, string source, string label, bool pathLabel) {
@@ -356,7 +357,7 @@ private void evaluateHeadless(Memory mem, string source, string label, bool path
 
 private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate() loadMain,
         string mainPath = null, StartupRc rc = StartupRc.init, MainLocation location = MainLocation.init,
-        SyntaxTreeMode syntaxTree = SyntaxTreeMode.disabled) {
+        SourceTool tool = SourceTool.disabled) {
     mem.jobs.ownsAllChildren = true;
     if (mainPath !is null) mem.mainDebugSource = mainPath;
     JobTerminal terminal;
@@ -396,14 +397,26 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
     try {
         if (rc.headless) {
             status = runHeadless(mem, (string request) { evaluateHeadless(mem, request, label, pathLabel); });
-        } else if (syntaxTree == SyntaxTreeMode.abbreviated) {
+        } else if (tool == SourceTool.dependencies) {
+            auto dependencies = commandDependencies(source, mem.options);
+            foreach (word; dependencies.dynamicWords)
+                mem.errorFile.writeln("Couldn't statically evaluate ", resourcePathRepr(word));
+            foreach (program; dependencies.programs) mem.outputFile.writeln(program);
+            return 0;
+        } else if (tool == SourceTool.abbreviated) {
             import yshd.pretty : terminalWidth;
             mem.outputFile.writeln(syntaxTreeText(source, mem.options, terminalWidth(mem.outputFile.fileno())));
             return 0;
-        } else if (syntaxTree == SyntaxTreeMode.validationOnly ||
+        } else if (tool != SourceTool.disabled ||
                 (!rc.interactive && mem.options.get("noexec"))) {
             parseProgram(source, ReturnMode.shell, mem.options);
-            if (syntaxTree == SyntaxTreeMode.validationOnly) mem.errorFile.writeln("AST not printed.");
+            final switch (tool) {
+            case SourceTool.disabled: break;
+            case SourceTool.abbreviated, SourceTool.dependencies: assert(0);
+            case SourceTool.validationOnly: mem.errorFile.writeln("AST not printed."); break;
+            case SourceTool.lossless: mem.outputFile.rawWrite(source); break;
+            case SourceTool.lint: mem.outputFile.writeln("TODO"); break;
+            }
             return 0;
         } else if (loadMain is null) {
             // Forced-interactive command strings and redirected input have no
@@ -412,9 +425,9 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
                 terminal = JobTerminal.acquire(mem.inputFile.fileno(), mem.errorFile.fileno());
             mem.jobs.terminal = terminal;
             mem.jobs.controlEnabled = terminal !is null;
-            status = runInteractiveStdin(mem);
+            status = runInteractiveStdin(mem, rc.printStatus);
         }
-        else if (rc.interactive) status = executeInteractiveCommand(source, mem);
+        else if (rc.interactive) status = executeInteractiveCommand(source, mem, null, rc.printStatus);
         else { executeProgram(source, mem); status = mem.lastStatus; }
     }
     catch (Errexit control) { status = mem.lastStatus = control.status; control.report(mem); }
@@ -468,8 +481,7 @@ int main(string[] args) {
         bool commandString;
         bool versionRequested;
         bool helpRequested;
-        bool catEmRequested;
-        bool syntaxTreeRequested;
+        string requestedTool;
         string astFormat;
         bool showShellOptions;
         bool xtraceToDebugFile;
@@ -506,6 +518,12 @@ int main(string[] args) {
             } else if (option == "--headless") {
                 rc.headless = true;
                 ++sourceIndex;
+            } else if (option == "--print-status") {
+                rc.printStatus = true;
+                ++sourceIndex;
+            } else if (option == "--login") {
+                // The reference accepts the flag without changing startup.
+                ++sourceIndex;
             } else if (option == "--debug-file") {
                 ++sourceIndex;
                 if (sourceIndex == args.length) throw new UsageError("--debug-file requires a file path");
@@ -522,11 +540,11 @@ int main(string[] args) {
             } else if (option == "--tool") {
                 ++sourceIndex;
                 if (sourceIndex == args.length) throw new UsageError("--tool requires a tool name");
-                auto requested = args[sourceIndex++];
-                catEmRequested = requested == "cat-em";
-                syntaxTreeRequested = requested == "syntax-tree";
-                if (!catEmRequested && !syntaxTreeRequested)
-                    throw new UsageError("untranslated shell tool: " ~ requested);
+                requestedTool = args[sourceIndex++];
+                switch (requestedTool) {
+                case "cat-em", "syntax-tree", "fmt", "lossless-cat", "lint", "deps": break;
+                default: throw new UsageError("untranslated shell tool: " ~ requestedTool);
+                }
             } else if (option == "-n") {
                 options.setOld("noexec", true);
                 ++sourceIndex;
@@ -551,6 +569,8 @@ int main(string[] args) {
                         commandString = true;
                     } else if (flag == 'i') {
                         rc.interactive = true;
+                    } else if (flag == 'l') {
+                        // Short spelling of the reference's inert login flag.
                     } else if (flag == 'o' || flag == 'O') {
                         if (sourceIndex + 1 == args.length) {
                             showShellOptions = true;
@@ -577,7 +597,7 @@ int main(string[] args) {
         }
         if (helpRequested) return printHelp(args[0]);
         if (versionRequested) return printVersion();
-        if (catEmRequested) {
+        if (requestedTool == "cat-em") {
             if (commandString || (!literalPath && sourceIndex < args.length && args[sourceIndex] == "-"))
                 ++sourceIndex;
             try {
@@ -596,10 +616,17 @@ int main(string[] args) {
             return 0;
         }
 
-        auto syntaxTree = SyntaxTreeMode.disabled;
-        if (syntaxTreeRequested || (options.get("noexec") && astFormat == "abbrev-text")) {
-            syntaxTree = astFormat == "none" ? SyntaxTreeMode.validationOnly : SyntaxTreeMode.abbreviated;
+        auto tool = SourceTool.disabled;
+        if (requestedTool == "syntax-tree" || (options.get("noexec") &&
+                (astFormat == "abbrev-text" || requestedTool.length))) {
+            tool = astFormat == "none" ? SourceTool.validationOnly : SourceTool.abbreviated;
             rc.interactive = false;
+        } else if (requestedTool == "deps") {
+            tool = SourceTool.dependencies;
+            rc.interactive = false;
+        } else if (!rc.interactive) {
+            if (requestedTool == "fmt" || requestedTool == "lossless-cat") tool = SourceTool.lossless;
+            if (requestedTool == "lint") tool = SourceTool.lint;
         }
         if (debugPath is null) {
             import core.stdc.stdlib : getenv;
@@ -615,7 +642,7 @@ int main(string[] args) {
             return mem;
         }
         if (location.label is null) location.firstLine = 1;
-        if (!rc.headless && syntaxTree == SyntaxTreeMode.disabled && !commandString &&
+        if (!rc.headless && tool == SourceTool.disabled && !commandString &&
                 sourceIndex == args.length && isatty(stdin.fileno())) rc.interactive = true;
         if (rc.interactive && !commandString) {
             auto argumentZero = sourceIndex < args.length ? args[sourceIndex++] : args[0];
@@ -627,7 +654,7 @@ int main(string[] args) {
             // test case on stdin. Batch stdin is therefore a first-class YSH
             // entry path rather than an error case.
             auto mem = configuredMemory(args[0], args[sourceIndex < args.length ? sourceIndex + 1 : sourceIndex .. $]);
-            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc, location, syntaxTree);
+            return runBatch(mem, evalPaths, () => readBatchStdin(), null, rc, location, tool);
         }
 
         if (commandString) {
@@ -639,15 +666,15 @@ int main(string[] args) {
             auto mem = configuredMemory(argumentZero, arguments);
             if (args.length > sourceIndex + 1) mem.mainDebugSource = argumentZero;
             if (location.label is null) location.label = "[ -c flag ]";
-            return runBatch(mem, evalPaths, () => source, null, rc, location, syntaxTree);
+            return runBatch(mem, evalPaths, () => source, null, rc, location, tool);
         }
 
         if (evalPaths.length || rc.headless || rc.file !is null || rc.directory !is null || options.get("noexec") || literalPath ||
-                syntaxTree != SyntaxTreeMode.disabled ||
+                tool != SourceTool.disabled ||
                 exists(args[sourceIndex]) || args.length > sourceIndex + 1) {
             auto path = args[sourceIndex];
             auto mem = configuredMemory(path, args[sourceIndex + 1 .. $]);
-            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc, location, syntaxTree);
+            return runBatch(mem, evalPaths, () => cast(string)read(path), path, rc, location, tool);
         }
 
         auto source = args[sourceIndex .. $].join(" ");
@@ -711,6 +738,28 @@ unittest {
     assert(errors.readln() == "cat-em: 'missing-later' not found\n");
     assert(errors.readln().length == 0);
     assert(main(["ysh-d", "--tool", "cat-em", "-c", "exit 91"]) == 0);
+}
+
+unittest {
+    // Preserve trivia and invalid UTF-8 as bytes, without executing commands
+    // or writing partial tool output when the full source fails to parse.
+    enum source = "  # byte: \xFF\nexit 91\t ";
+    foreach (tool, expected; [SourceTool.lossless: source, SourceTool.lint: "TODO\n"]) {
+        auto output = File.tmpfile();
+        auto errors = File.tmpfile();
+        auto mem = new Memory(output, errors);
+        assert(runBatch(mem, [], () => source, null, StartupRc.init, MainLocation.init, tool) == 0);
+        output.rewind();
+        char[] bytes = new char[expected.length + 1];
+        assert(output.rawRead(bytes) == expected);
+        assert(errors.readln().length == 0);
+
+        mem.outputFile = File.tmpfile();
+        assert(runBatch(mem, [], () => "exit 91\nvar x = 1 +", null, StartupRc.init,
+            MainLocation.init, tool) == 2);
+        mem.outputFile.rewind();
+        assert(mem.outputFile.rawRead(bytes).length == 0);
+    }
 }
 
 unittest {

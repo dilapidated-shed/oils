@@ -1188,15 +1188,15 @@ class Memory {
         currentFrame.cells.set(name, new Cell(value));
     }
 
-    void setShellVar(string name, Value value) {
+    void setShellVar(string name, Value value, bool markExported = false) {
         Frame targetFrame;
         string targetName;
         auto cell = getShellAssignmentCell(name, targetFrame, targetName);
         if (cell is null) {
-            targetFrame.cells.set(targetName, new Cell(value));
-            return;
-        }
-        assignShellCell(name, cell, value, cell.nameRef);
+            cell = new Cell(value);
+            targetFrame.cells.set(targetName, cell);
+        } else assignShellCell(name, cell, value, cell.nameRef);
+        if (markExported) setShellExport(cell, true);
     }
 
     private static void assignShellCell(string name, Cell cell, Value value, bool nameRef) {
@@ -1204,6 +1204,13 @@ class Memory {
         if (nameRef && value.kind != ValueKind.stringValue)
             throw new FatalRuntimeError("nameref must be a string");
         cell.store(value);
+    }
+
+    private void setShellExport(Cell cell, bool exported) {
+        cell.exported = exported;
+        if (exported && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue &&
+                options.get("strict_array"))
+            throw new FatalRuntimeError("Only strings can be exported (strict_array)");
     }
 
     Cell getShellDeclarationCell(string name, NameRefFlag flag, bool globalScope = false) {
@@ -1234,8 +1241,8 @@ class Memory {
             throw new FatalRuntimeError("nameref must be a string");
         cell.nameRef = nameRef;
         if (readOnly) cell.readOnly = readOnly == '-';
-        if (exported) cell.exported = exported == '-';
         if (newCell) frame.cells.set(target, cell);
+        if (exported) setShellExport(cell, exported == '-');
     }
 
     private Frame[] declarationFrames(DeclarationScope scope_) {

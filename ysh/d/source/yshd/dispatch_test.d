@@ -53,6 +53,28 @@ version (unittest) {
     }
 
     unittest {
+        import yshd.value : FatalRuntimeError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            status() { return "$1"; }
+            boolstatus status 0 && echo yes
+            boolstatus status 1 || echo no
+            builtin boolstatus -- echo 'literal; false'
+            boolstatus boolstatus false || echo nested
+            boolstatus false (42); echo status=$?
+        `, mem);
+        assert(contents(mem.outputFile) == "yes\nno\nliteral; false\nnested\nstatus=2\n");
+        bool aborted;
+        try {
+            executeProgram("boolstatus status 3 || echo unreachable", mem);
+        } catch (FatalRuntimeError error) {
+            aborted = error.status == 3 && error.sourceSpan.offset == "boolstatus ".length;
+        }
+        assert(aborted);
+        assert(contents(mem.outputFile) == "yes\nno\nliteral; false\nnested\nstatus=2\n");
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         assert(runPrintf(["%s %d\\n", "value", "42"], mem) == 0);
         assert(runPrintf(["[%*s]\\n", "-3", "x"], mem) == 0);
@@ -83,6 +105,60 @@ version (unittest) {
         assert(mem.getEnv("PATH") == "/chosen/path");
         executeProgram("unset PATH", mem);
         assert(mem.getEnv("PATH", "missing") == "missing");
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            DPORT_ALLEXPORT_BEFORE=old
+            set -a
+            DPORT_ALLEXPORT_TEXT=value
+            DPORT_ALLEXPORT_TEXT+=!
+            declare +x DPORT_ALLEXPORT_DECLARE=declared
+            DPORT_ALLEXPORT_LIST=(one two)
+            DPORT_ALLEXPORT_INDEX[0]=first
+            var DPORT_ALLEXPORT_TYPED = 'typed'
+            readonly DPORT_ALLEXPORT_READONLY=kept
+            read DPORT_ALLEXPORT_READ <<< raw
+            set +a
+            DPORT_ALLEXPORT_AFTER=new
+        `, mem);
+        auto env = mem.childEnvironment();
+        assert(env.get("DPORT_ALLEXPORT_TEXT").stringValue == "value!");
+        assert(env.get("DPORT_ALLEXPORT_DECLARE").stringValue == "declared");
+        foreach (suffix; ["BEFORE", "LIST", "INDEX", "TYPED", "READONLY", "READ", "AFTER"])
+            assert(!env.contains("DPORT_ALLEXPORT_" ~ suffix), suffix);
+        assert(mem.getShellAssignmentCell("DPORT_ALLEXPORT_LIST").exported);
+        assert(!mem.getShellAssignmentCell("DPORT_ALLEXPORT_INDEX").exported);
+        executeProgram("shopt -s strict_array; set -a", mem);
+        bool rejected;
+        try { executeProgram("DPORT_ALLEXPORT_BAD=(one)", mem); }
+        catch (YshError error) { rejected = error.status == 1; }
+        assert(rejected);
+    }
+
+    unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            set -- retained
+            set +
+            echo "[$*]"
+            set + -v one two
+            echo "[$*]"
+            set - +
+            echo "[$*]"
+            set + -
+            echo "[$*]"
+        `, mem);
+        auto actual = contents(mem.outputFile);
+        assert(actual == "[retained]\n[one two]\n[+]\n[]\n", actual);
+        assert(!mem.options.get("verbose"));
+
+        mem.outputFile = File.tmpfile();
+        executeProgram("DPORT_SET_QUOTE=$'[a\\tb\\n]'; set", mem);
+        import std.string : indexOf;
+        assert(contents(mem.outputFile).indexOf("DPORT_SET_QUOTE=$'[a\\tb\\n]'\n") >= 0);
     }
 
     version (Posix) unittest {

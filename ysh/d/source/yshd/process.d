@@ -10,7 +10,7 @@ import std.exception : ErrnoException;
 import yshd.state : Memory, ReturnMode;
 import yshd.func_proc : ProcReturn;
 import yshd.value : FatalRuntimeError, InterpreterFailure, YshError, YshDict;
-import yshd.program : ShellExit, Errexit;
+import yshd.program : ShellExit, Errexit, LoopControl;
 import yshd.trace : TraceScope, TraceProcessKind;
 import yshd.jobs : Job, JobTable, ChildState, ForegroundChild, HereInputWriter;
 import yshd.job_terminal : JobTerminal;
@@ -237,6 +237,7 @@ private int evaluateChild(string source, Memory mem,
     try { status = executeStage(source, mem); }
     catch (ShellExit control) { status = control.status; }
     catch (ProcReturn control) { status = control.status; }
+    catch (LoopControl control) { control.reportProcessBoundary(mem); status = 1; }
     catch (InterpreterFailure error) { mem.errorFile.writeln("ysh-d: internal interpreter failure: ", error.msg); status = 1; }
     catch (YshError error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = error.status; }
     catch (ErrnoException error) { mem.diagnostic("ysh-d: I/O error (main): " ~ error.msg); status = 2; }
@@ -642,6 +643,9 @@ SourceCapture captureSource(string source, Memory mem,
                 status = control.status;
             } catch (ProcReturn control) {
                 status = control.status;
+            } catch (LoopControl control) {
+                control.reportProcessBoundary(mem);
+                status = 1;
             } catch (InterpreterFailure error) {
                 mem.errorFile.writeln("ysh-d: internal interpreter failure: ", error.msg);
                 status = 1;

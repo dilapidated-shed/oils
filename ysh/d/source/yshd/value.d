@@ -258,7 +258,7 @@ class ClosedDescriptorError : YshError {
 }
 
 class FatalRuntimeError : YshError {
-    this(string message) { super(message, 1); }
+    this(string message, int status = 1) { super(message, status); }
 }
 
 class UnsetVariableError : FatalRuntimeError {

@@ -2,16 +2,20 @@
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
-The latest inspected hosted checkpoint is source
-`49ab2115764cac32023c2f4e060fb25bf1894078`, from the
-[November 30 source run](https://github.com/dilapidated-shed/oils/actions/runs/46513220421).
-It records 949 plain native passes and 170 failures among 1,119 inherited cases,
-against 1,046 reference passes and 73 failures. Shared read records native
-62 passes/2 failures and reference 62 passes/1 `ok-4`/1 failure.
-These are results of the existing assertions, not a whole-language compatibility
-measure. The [checkpoint receipt](qualification/accepted-cases-49ab211.receipt.tsv)
-binds the source, executable and result-table hashes. Its proposed regression
-floor preserves observed passes alongside the unchanged October 27 baseline.
+The December 10 [hosted full-suite run](https://github.com/dilapidated-shed/oils/actions/runs/48587603654)
+tested source `1db9fcb078de017c73e4bbf2b6d0abbdd7c08c22` on all 84 active YSH
+fixtures. Native D passed 1,097 of 1,163 assertions, including all 1,087 that
+passed in Python Grease. The
+[run archive](https://github.com/dilapidated-shed/oils/actions/runs/48587603654/artifacts/16426492748)
+contains the paired case results, executable and source-bound receipt. The same
+source tree passed every case that passed against the separately built C++
+Grease reference, which matched 1,088 assertions. Coverage of interfaces outside
+these fixtures is still in progress.
+
+The [November 30 checkpoint receipt](qualification/accepted-cases-49ab211.receipt.tsv)
+continues to protect historical passes alongside the unchanged October 27
+baseline. The current-host gate also requires every reference assertion that
+passes in the active YSH suite.
 
 ## Host qualification
 

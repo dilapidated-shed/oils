@@ -87,6 +87,9 @@ enum TokenKind {
     shiftLeft,
     shiftRight,
     clobber,
+    lessGreater,
+    ampGreater,
+    ampShiftRight,
     tripleLess,
     ellipsis,
     dotDotLess,
@@ -994,9 +997,23 @@ class Lexer {
             position_ += 2;
             return Token(TokenKind.shiftRight, ">>", start);
         }
-        if (shellWordMode() && startsWith(">|")) {
-            position_ += 2;
-            return Token(TokenKind.clobber, ">|", start);
+        if (shellWordMode()) {
+            if (startsWith(">|")) {
+                position_ += 2;
+                return Token(TokenKind.clobber, ">|", start);
+            }
+            if (startsWith("<>")) {
+                position_ += 2;
+                return Token(TokenKind.lessGreater, "<>", start);
+            }
+            if (startsWith("&>>")) {
+                position_ += 3;
+                return Token(TokenKind.ampShiftRight, "&>>", start);
+            }
+            if (startsWith("&>")) {
+                position_ += 2;
+                return Token(TokenKind.ampGreater, "&>", start);
+            }
         }
         if (startsWith("<=")) {
             position_ += 2;
