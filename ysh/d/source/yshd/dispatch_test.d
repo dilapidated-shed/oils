@@ -75,14 +75,34 @@ version (unittest) {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         mem.initializeShellEnvironment();
         executeProgram("export DISPATCH_TEST_VALUE=first; DISPATCH_TEST_VALUE=second", mem);
-        assert(mem.childEnvironment()["DISPATCH_TEST_VALUE"] == "second");
+        assert(mem.childEnvironment().get("DISPATCH_TEST_VALUE").stringValue == "second");
         executeProgram("export -n DISPATCH_TEST_VALUE", mem);
-        assert("DISPATCH_TEST_VALUE" !in mem.childEnvironment());
+        assert(!mem.childEnvironment().contains("DISPATCH_TEST_VALUE"));
         assert(mem.wordVariable("DISPATCH_TEST_VALUE") == "second");
         executeProgram("unset DISPATCH_TEST_VALUE; PATH=/chosen/path", mem);
         assert(mem.getEnv("PATH") == "/chosen/path");
         executeProgram("unset PATH", mem);
         assert(mem.getEnv("PATH", "missing") == "missing");
+    }
+
+    version (Posix) unittest {
+        import std.string : startsWith;
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        foreach (name; ["NATIVE_ENV_ORDER_Z", "NATIVE_ENV_ORDER_M", "NATIVE_ENV_ORDER_A"])
+            mem.baseEnvironment.erase(name);
+        mem.initializeShellEnvironment();
+        executeProgram(`
+            dump() { NATIVE_ENV_ORDER_Z=inner NATIVE_ENV_ORDER_A=last /usr/bin/env; }
+            NATIVE_ENV_ORDER_Z=outer NATIVE_ENV_ORDER_M=middle dump
+        `, mem);
+        string[] actual;
+        output.rewind();
+        string line;
+        while ((line = output.readln()).length) {
+            if (line.startsWith("NATIVE_ENV_ORDER_")) actual ~= line;
+        }
+        assert(actual == ["NATIVE_ENV_ORDER_Z=inner\n", "NATIVE_ENV_ORDER_M=middle\n", "NATIVE_ENV_ORDER_A=last\n"]);
     }
 
     unittest {
@@ -98,10 +118,10 @@ version (unittest) {
         env.set("NATIVE_ENV_LIST", Value.list([Value.str("not exported")]));
         env.set("NATIVE_ENV_DICT", Value.dict());
         auto child = mem.childEnvironment();
-        assert(child["NATIVE_ENV_STRING"] == "kept");
-        assert("NATIVE_ENV_EMPTY" in child && child["NATIVE_ENV_EMPTY"] == "");
+        assert(child.get("NATIVE_ENV_STRING").stringValue == "kept");
+        assert(child.contains("NATIVE_ENV_EMPTY") && child.get("NATIVE_ENV_EMPTY").stringValue == "");
         foreach (name; ["NATIVE_ENV_NULL", "NATIVE_ENV_INTEGER", "NATIVE_ENV_BOOLEAN", "NATIVE_ENV_LIST", "NATIVE_ENV_DICT"])
-            assert(name !in child);
+            assert(!child.contains(name));
         assert(env.get("NATIVE_ENV_NULL").kind == ValueKind.nullValue);
         assert(env.get("NATIVE_ENV_INTEGER").integerValue == 42);
         assert(env.get("NATIVE_ENV_LIST").listValue.length == 1);
@@ -112,12 +132,12 @@ version (unittest) {
         exported.exported = true;
         mem.globalFrame.cells.set("NATIVE_ENV_SHADOW", exported);
         env.set("NATIVE_ENV_SHADOW", Value.nullValue());
-        assert(mem.childEnvironment()["NATIVE_ENV_SHADOW"] == "exported");
+        assert(mem.childEnvironment().get("NATIVE_ENV_SHADOW").stringValue == "exported");
         env.set("NATIVE_ENV_SHADOW", Value.str("overlay"));
-        assert(mem.childEnvironment()["NATIVE_ENV_SHADOW"] == "overlay");
+        assert(mem.childEnvironment().get("NATIVE_ENV_SHADOW").stringValue == "overlay");
         mem.options.set("env_obj", false);
-        assert(mem.childEnvironment()["NATIVE_ENV_SHADOW"] == "exported");
-        assert("NATIVE_ENV_STRING" !in mem.childEnvironment());
+        assert(mem.childEnvironment().get("NATIVE_ENV_SHADOW").stringValue == "exported");
+        assert(!mem.childEnvironment().contains("NATIVE_ENV_STRING"));
         mem.options.set("env_obj", true);
         bool scalarRejected;
         try { mem.getEnv("NATIVE_ENV_NULL"); }

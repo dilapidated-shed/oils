@@ -2,6 +2,7 @@ module yshd.reflection_test;
 
 version (unittest) {
     import std.stdio : File;
+    import std.string : startsWith;
     import yshd.state : Memory;
     import yshd.program : executeProgram;
     import yshd.value : ValueKind;
@@ -72,5 +73,22 @@ version (unittest) {
         assert(output.readln() == "[ stdin ]:3\n");
         assert(output.readln() == "    runproc -- p\n");
         assert(output.readln() == "               ^\n");
+    }
+
+    unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        executeProgram("builtin pp (42)\ncommand pp [missing]\n", mem);
+        assert(mem.lastStatus == 0);
+        output.rewind();
+        assert(output.readln() == "\n");
+        assert(output.readln() == "  builtin pp (42)\n");
+        assert(output.readln() == "             ^\n");
+        assert(output.readln() == "[ stdin ]:1: (Int)   42\n");
+        assert(output.readln() == "\n");
+        assert(output.readln() == "  command pp [missing]\n");
+        assert(output.readln() == "             ^\n");
+        assert(output.readln().startsWith("[ stdin ]:2: <Expr 0x"));
     }
 }

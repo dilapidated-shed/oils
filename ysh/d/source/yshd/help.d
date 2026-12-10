@@ -57,6 +57,8 @@ class HelpBuiltin {
     private const(string[string]) metadata;
     private string versionString;
 
+    @property string originalVersion() const { return versionString; }
+
     @property string shellLanguage() const { return language; }
 
     this(string language, ResourceLoader loader, const(string[string]) metadata = null) {
