@@ -3,8 +3,9 @@ module yshd.source_report;
 import std.conv : to;
 import std.string : indexOf;
 import yshd.io_ysh : encodeJ8String;
-import yshd.state : SourcePosition;
+import yshd.state : Memory, SourcePosition;
 import yshd.trace : canOmitJ8Quotes;
+import yshd.value : YshError;
 
 /// The source label is verbatim for synthetic sources and escaped for files.
 string formatSourcePrefix(const SourcePosition position) {
@@ -25,4 +26,14 @@ string formatSourceExcerpt(const SourcePosition position) {
 
 string formatSourceDiagnostic(const SourcePosition position, string message) {
     return formatSourceExcerpt(position) ~ formatSourcePrefix(position) ~ message;
+}
+
+void reportSourceError(Memory mem, YshError error, string prefix = "") {
+    const span = error.sourceSpan;
+    if (span.source is null) {
+        mem.diagnostic("ysh-d: " ~ prefix ~ error.msg);
+        return;
+    }
+    auto position = mem.sourcePosition(span.source, span.offset, span.length);
+    mem.diagnostic(formatSourceDiagnostic(position, prefix ~ error.msg));
 }

@@ -794,6 +794,10 @@ class Lexer {
         return Token(TokenKind.name, input_[start .. position_], start);
     }
 
+    private Token shellKeyword(TokenKind kind, string text, size_t start) {
+        return Token(emitNewlines_ ? kind : TokenKind.name, text, start);
+    }
+
     private Token nextPlainToken() {
         if (position_ == input_.length) {
             return Token(TokenKind.eof, "", position_);
@@ -866,35 +870,35 @@ class Lexer {
             case "if":
                 return Token(TokenKind.ifKeyword, text, start);
             case "elif":
-                return Token(TokenKind.elifKeyword, text, start);
+                return shellKeyword(TokenKind.elifKeyword, text, start);
             case "else":
                 return Token(TokenKind.elseKeyword, text, start);
             case "var":
-                return Token(TokenKind.varKeyword, text, start);
+                return shellKeyword(TokenKind.varKeyword, text, start);
             case "const":
-                return Token(TokenKind.constKeyword, text, start);
+                return shellKeyword(TokenKind.constKeyword, text, start);
             case "setvar":
-                return Token(TokenKind.setvarKeyword, text, start);
+                return shellKeyword(TokenKind.setvarKeyword, text, start);
             case "setglobal":
-                return Token(TokenKind.setglobalKeyword, text, start);
+                return shellKeyword(TokenKind.setglobalKeyword, text, start);
             case "func":
                 return Token(TokenKind.funcKeyword, text, start);
             case "proc":
                 return Token(TokenKind.procKeyword, text, start);
             case "return":
-                return Token(TokenKind.returnKeyword, text, start);
+                return shellKeyword(TokenKind.returnKeyword, text, start);
             case "while":
-                return Token(TokenKind.whileKeyword, text, start);
+                return shellKeyword(TokenKind.whileKeyword, text, start);
             case "for":
                 return Token(TokenKind.forKeyword, text, start);
             case "case":
-                return Token(TokenKind.caseKeyword, text, start);
+                return shellKeyword(TokenKind.caseKeyword, text, start);
             case "esac":
-                return Token(TokenKind.esacKeyword, text, start);
+                return shellKeyword(TokenKind.esacKeyword, text, start);
             case "break":
-                return Token(TokenKind.breakKeyword, text, start);
+                return shellKeyword(TokenKind.breakKeyword, text, start);
             case "continue":
-                return Token(TokenKind.continueKeyword, text, start);
+                return shellKeyword(TokenKind.continueKeyword, text, start);
             default:
                 return Token(TokenKind.name, text, start);
             }
@@ -1876,7 +1880,7 @@ package string readBacktickCommand(string source, ref size_t position, bool quot
 
 unittest {
     auto exprLexer = new Lexer("var + 1\n2");
-    assert(exprLexer.next().kind == TokenKind.varKeyword);
+    assert(exprLexer.next().kind == TokenKind.name);
     assert(exprLexer.next().kind == TokenKind.plus);
     assert(exprLexer.next().kind == TokenKind.integer);
     assert(exprLexer.next().kind == TokenKind.integer);

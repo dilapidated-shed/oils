@@ -19,7 +19,7 @@ import yshd.glob : globPaths;
 import yshd.job_terminal : JobTerminal;
 import yshd.state : Memory, ReturnMode;
 import yshd.options : ShellOptions;
-import yshd.source_report : formatSourceDiagnostic;
+import yshd.source_report : reportSourceError;
 import yshd.crash_dump : CrashDump;
 import yshd.help : HelpBuiltin, printHelpFlag;
 import yshd.help_resources : ResourceError, ResourceLoader, defaultResourceLoader, resourcePathRepr;
@@ -214,15 +214,6 @@ private size_t locationLine(string argument) {
     }
 }
 
-private void reportBatchError(Memory mem, YshError error) {
-    const span = error.sourceSpan;
-    if (span.source is null) {
-        mem.diagnostic("ysh-d: " ~ error.msg);
-        return;
-    }
-    mem.diagnostic(formatSourceDiagnostic(mem.sourcePosition(span.source, span.offset, span.length), error.msg));
-}
-
 private string startupHome(Memory mem) {
     bool defined;
     auto home = mem.getEnv("HOME", null, &defined);
@@ -401,7 +392,7 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
         return 1;
     }
     catch (YshError error) {
-        reportBatchError(mem, error);
+        reportSourceError(mem, error);
         status = mem.lastStatus = error.status;
     }
     catch (FileException error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 1; }

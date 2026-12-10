@@ -22,6 +22,11 @@ Both accept `--python2` and a fresh `--output-dir`. If omitted, the driver
 creates a unique directory under `.build/qualification`. The focused suites
 still execute the Grease wrappers in D. The host checks the tables against the
 wrapper's fixture and range declarations and the expected number of comparisons.
+The hosted full run also passes `--require-reference-parity`. It checks the
+fixture inventory against the original YSH suite, includes the three Hay
+fixtures in their original OSH mode, and fails for a reference-only match or a
+timeout. The `active-ysh-paired.tsv` report records both shells' verdicts for
+every case, including shared failures.
 For a full local replay, use a checkout named `oils` and an output directory
 beneath `/home`. Some inherited fixtures assert those path components.
 The [shared-shell coverage inventory](qualification/shared-shell-coverage.md)

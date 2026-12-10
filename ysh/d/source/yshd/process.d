@@ -12,13 +12,14 @@ import yshd.func_proc : ProcReturn;
 import yshd.value : FatalRuntimeError, InterpreterFailure, YshError, YshDict;
 import yshd.program : ShellExit, Errexit;
 import yshd.trace : TraceScope, TraceProcessKind;
-import yshd.jobs : Job, JobTable, ChildState, ForegroundChild;
+import yshd.jobs : Job, JobTable, ChildState, ForegroundChild, HereInputWriter;
 import yshd.job_terminal : JobTerminal;
 
 version (Posix) {
-    import core.stdc.errno : errno, EINTR, EACCES, ENOENT, ENOTDIR, ENOEXEC, EPERM, ESRCH;
+    import core.stdc.errno : errno, EINTR, EACCES, ENOENT, ENOTDIR, ENOEXEC, EPERM, ESRCH, EIO, EPIPE;
     import core.stdc.string : strerror;
     import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG;
+    import core.sys.posix.sys.stat : fstat;
     import core.sys.posix.unistd : fork, _exit, execve, dup2, close, read, write, setpgid,
         sysconf, _SC_OPEN_MAX, getpid;
     import core.sys.posix.unistd : openPipe = pipe;
@@ -26,6 +27,80 @@ version (Posix) {
     import core.sys.posix.fcntl : fcntl, F_DUPFD;
     import core.sys.posix.signal : sigaction, sigaction_t, signal, SIGPIPE, SIG_DFL, SIG_IGN,
         kill, SIGINT, SIGTERM, SIGKILL;
+}
+
+private void closeDescriptorsFrom(int first) {
+    version (linux) {
+        import core.sys.linux.unistd : closefrom;
+        closefrom(first);
+    } else {
+        auto limit = sysconf(_SC_OPEN_MAX);
+        for (int descriptor = first; descriptor < limit; ++descriptor) close(descriptor);
+    }
+}
+
+private int writeHereInput(int descriptor, string body) {
+    while (body.length) {
+        auto count = write(descriptor, body.ptr, body.length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count < 0 ? errno : EIO;
+        body = body[count .. $];
+    }
+    return 0;
+}
+
+/// Grease uses an inline pipe write up to 4096 bytes and forks a producer for
+/// larger input. The reader is owned by the command's redirection bindings.
+package File openHereInput(string body, Memory mem, out HereInputWriter writer) {
+    int[2] endpoints;
+    if (openPipe(endpoints) < 0) throw new ErrnoException("here input pipe", errno);
+    scope (exit) foreach (descriptor; endpoints) if (descriptor >= 0) close(descriptor);
+    File reader;
+    reader.fdopen(endpoints[0], "r");
+    endpoints[0] = -1;
+    if (body.length <= 4096) {
+        auto failure = writeHereInput(endpoints[1], body);
+        if (failure) throw new ErrnoException("write here input", failure);
+        return reader;
+    }
+
+    if (fstat(reader.fileno(), &writer.pipeIdentity) < 0)
+        throw new ErrnoException("stat here input pipe", errno);
+    auto pid = fork();
+    if (pid < 0) throw new ErrnoException("fork here input writer", errno);
+    if (pid == 0) {
+        // Discard inherited readers, including any from earlier redirects.
+        // Otherwise a writer can block on a full pipe after the command exits.
+        int output;
+        do { output = dup2(endpoints[1], 0); }
+        while (output < 0 && errno == EINTR);
+        if (output < 0) _exit(2);
+        closeDescriptorsFrom(1);
+        sigaction_t inherited;
+        if (sigaction(SIGINT, null, &inherited) == 0 && inherited.sa_handler != SIG_IGN)
+            signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
+        auto failure = writeHereInput(0, body);
+        _exit(failure == 0 || failure == EPIPE ? 0 : 2);
+    }
+    writer.child = mem.jobs.registerForeground(pid, true);
+    writer.previousBackgroundPid = mem.lastBackgroundPid;
+    return reader;
+}
+
+/// Restore temporary descriptors before this call. Readers retained by exec,
+/// a named descriptor, or a background child may consume the input later.
+package void finishHereInputs(HereInputWriter[] writers, Memory mem) {
+    if (!writers.length) return;
+    scope (failure) foreach (writer; writers)
+        if (writer.child !is null) mem.jobs.deferHereInput(writer);
+    foreach (ref writer; writers) {
+        if (writer.hasPotentialReader(mem))
+            mem.jobs.deferHereInput(writer);
+        else
+            mem.jobs.waitForeground(writer.child, mem);
+        writer.child = null;
+    }
 }
 
 void reportChildSignal(int rawStatus, Memory mem) {
@@ -712,13 +787,7 @@ private int launchExternal(string[] argv, File input, File output,
             auto binding = descriptor in extraDescriptors;
             if (binding is null || *binding < 0) close(descriptor);
         }
-        version (linux) {
-            import core.sys.linux.unistd : closefrom;
-            closefrom(highest + 1);
-        } else {
-            auto limit = sysconf(_SC_OPEN_MAX);
-            for (int descriptor = highest + 1; descriptor < limit; ++descriptor) close(descriptor);
-        }
+        closeDescriptorsFrom(highest + 1);
         if (resolvedPath is null) {
             auto message = format("ysh-d: Command '%s' not found (OILS-ERR-100)\n", argv[0]);
             write(2, message.ptr, message.length);
@@ -768,7 +837,7 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
         mem.writeDiagnostic("ysh-d: Command '" ~ argv[0] ~ "' not found (OILS-ERR-100)");
         return 127;
     }
-    auto replacing = mem.canReplaceProcess && !mem.traps.hasActions() &&
+    auto replacing = mem.canReplaceProcess && !mem.traps.hasActions() && !mem.jobs.hasHereInputWriters() &&
         (mem.processSubstitutions is null || !mem.processSubstitutions.needsWaiter(mem.jobs));
     if (replacing) mem.trace.exec(argv, mem);
     auto terminal = mem.jobs.terminal;

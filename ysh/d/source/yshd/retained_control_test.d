@@ -12,6 +12,35 @@ version (unittest) {
 
     unittest {
         auto output = File.tmpfile();
+        auto errors = File.tmpfile();
+        auto mem = new Memory(output, errors);
+        executeProgram(`
+            eval -- 'echo marker'
+            eval -bad
+            echo flag-status=$?
+            eval 'echo wrong; echo >'
+            echo malformed-status=$?
+            eval 'echo earlier
+echo >'
+            echo later-status=$?
+        `, mem);
+        output.rewind();
+        assert(output.readln() == "marker\n");
+        assert(output.readln() == "flag-status=2\n");
+        assert(output.readln() == "malformed-status=2\n");
+        assert(output.readln() == "earlier\n");
+        assert(output.readln() == "later-status=2\n");
+        assert(output.readln().length == 0);
+        errors.rewind();
+        import std.algorithm.searching : canFind;
+        string diagnostics;
+        foreach (line; errors.byLineCopy()) diagnostics ~= line ~ "\n";
+        assert(diagnostics.canFind("'eval' doesn't accept flag -b"));
+        assert(diagnostics.canFind("Invalid token after redirect operator"));
+    }
+
+    unittest {
+        auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         executeProgram(`
             show() { local message=$1 pattern=$2; echo "$message" "$pattern"; }

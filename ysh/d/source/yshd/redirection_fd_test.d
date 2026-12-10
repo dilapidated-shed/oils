@@ -37,6 +37,23 @@ EOF
     }
 
     unittest {
+        import std.array : replicate;
+        auto output = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+        // A document larger than the pipe buffer must let a command close
+        // its unread input. Bare exec can also retain the pipe until a
+        // later command closes it.
+        auto body = replicate("payload\n", 16_384);
+        executeProgram(
+            ": <<EOF\n" ~ body ~ "EOF\n" ~
+            "exec 3<<EOF\n" ~ body ~ "EOF\n" ~
+            "exec 3<&-\n" ~
+            "echo continued\n", mem);
+        assert(contents(output) == "continued\n");
+        assert(!mem.jobs.hasHereInputWriters());
+    }
+
+    unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
         // Left-to-right duplication keeps the original open-file description,
