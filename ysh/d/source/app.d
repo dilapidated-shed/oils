@@ -14,7 +14,7 @@ import yshd.expr : ParseError, evaluate;
 import yshd.lexer : LexError;
 import yshd.program : Errexit, InteractiveInputLine, ShellExit, commandDependencies, completeInteractiveLine,
     executeHeadlessProgram, executeInteractiveCommand, executeProgram, executeStartupProgram,
-    parseProgram, renderInteractivePrompt, syntaxTreeText;
+    parseProgram, renderInteractivePrompt, sourceTokenReport, syntaxTreeText;
 import yshd.func_proc : ProcReturn;
 import yshd.glob : globPaths;
 import yshd.headless : runHeadless;
@@ -208,7 +208,7 @@ private struct MainLocation {
     size_t firstLine = 1;
 }
 
-private enum SourceTool { disabled, abbreviated, validationOnly, lossless, lint, dependencies }
+private enum SourceTool { disabled, abbreviated, validationOnly, lossless, lint, dependencies, rewrite, tokens }
 
 private size_t locationLine(string argument) {
     import std.conv : to, ConvException;
@@ -407,12 +407,21 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
             import yshd.pretty : terminalWidth;
             mem.outputFile.writeln(syntaxTreeText(source, mem.options, terminalWidth(mem.outputFile.fileno())));
             return 0;
+        } else if (tool == SourceTool.rewrite) {
+            import yshd.program : rewriteShellSource;
+            mem.outputFile.rawWrite(rewriteShellSource(source, mem.options));
+            return 0;
+        } else if (tool == SourceTool.tokens) {
+            auto report = sourceTokenReport(source, mem.options, label, pathLabel);
+            mem.outputFile.rawWrite(report.output);
+            mem.errorFile.rawWrite(report.diagnostic);
+            return 0;
         } else if (tool != SourceTool.disabled ||
                 (!rc.interactive && mem.options.get("noexec"))) {
             parseProgram(source, ReturnMode.shell, mem.options);
             final switch (tool) {
             case SourceTool.disabled: break;
-            case SourceTool.abbreviated, SourceTool.dependencies: assert(0);
+            case SourceTool.abbreviated, SourceTool.dependencies, SourceTool.rewrite, SourceTool.tokens: assert(0);
             case SourceTool.validationOnly: mem.errorFile.writeln("AST not printed."); break;
             case SourceTool.lossless: mem.outputFile.rawWrite(source); break;
             case SourceTool.lint: mem.outputFile.writeln("TODO"); break;
@@ -542,7 +551,7 @@ int main(string[] args) {
                 if (sourceIndex == args.length) throw new UsageError("--tool requires a tool name");
                 requestedTool = args[sourceIndex++];
                 switch (requestedTool) {
-                case "cat-em", "syntax-tree", "fmt", "lossless-cat", "lint", "deps": break;
+                case "cat-em", "syntax-tree", "fmt", "lossless-cat", "lint", "deps", "ysh-ify", "tokens": break;
                 default: throw new UsageError("untranslated shell tool: " ~ requestedTool);
                 }
             } else if (option == "-n") {
@@ -627,6 +636,8 @@ int main(string[] args) {
         } else if (!rc.interactive) {
             if (requestedTool == "fmt" || requestedTool == "lossless-cat") tool = SourceTool.lossless;
             if (requestedTool == "lint") tool = SourceTool.lint;
+            if (requestedTool == "ysh-ify") tool = SourceTool.rewrite;
+            if (requestedTool == "tokens") tool = SourceTool.tokens;
         }
         if (debugPath is null) {
             import core.stdc.stdlib : getenv;

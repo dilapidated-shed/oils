@@ -439,6 +439,12 @@ jobs:
       - name: Qualify interactive status reporting and login flags
         run: python3 ysh/d/qualification/check-shell-status.py ysh/d/.build/ysh-d
 
+      - name: Compare native ysh-ify rewrites with the retained reference
+        run: python3 ysh/d/qualification/check-ysh-rewrite.py ysh/d/.build/ysh-d
+
+      - name: Compare native source token reports with Grease
+        run: python3 ysh/d/qualification/check-source-tokens.py ysh/d/.build/ysh-d
+
       - name: Qualify retained hash and shared executable cache through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-hash.grease
 

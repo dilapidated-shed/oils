@@ -2971,7 +2971,7 @@ private class Parser {
             advance();
             if (current_.kind == TokenKind.rightParen) {
                 advance();
-                return new ListExpr([]);
+                return rememberAtom(new ListExpr([]), token);
             }
             return parseGroupedExpression(TokenKind.rightParen, ")");
         case TokenKind.leftBracket:
@@ -3028,6 +3028,7 @@ private class Parser {
     }
 
     private Expr parseGroupedExpression(TokenKind end, string delimiter) {
+        auto start = current_;
         auto first = parseTest();
         if (current_.kind != TokenKind.comma) {
             require(end, delimiter);
@@ -3043,7 +3044,7 @@ private class Parser {
             items ~= parseTest();
         }
         require(end, delimiter);
-        return new ListExpr(items);
+        return rememberAtom(new ListExpr(items), start);
     }
 
     private Expr parseList() {
@@ -3370,24 +3371,48 @@ private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, stri
     ]);
 }
 
+private string syntaxExpressionAtomId(Token token) {
+    switch (token.kind) {
+    case TokenKind.nullKeyword: return "Expr_Null";
+    case TokenKind.trueKeyword: return "Expr_True";
+    case TokenKind.falseKeyword: return "Expr_False";
+    case TokenKind.integer:
+        return token.text.startsWith("0x") ? "Expr_HexInt" : token.text.startsWith("0o") ? "Expr_OctInt" :
+            token.text.startsWith("0b") ? "Expr_BinInt" : "Expr_DecInt";
+    case TokenKind.floating: return "Expr_Float";
+    case TokenKind.name: return "Expr_Name";
+    default: return null;
+    }
+}
+
+private SyntaxNode syntaxTupleStart(BraceWordPart atom) {
+    if (auto id = syntaxExpressionAtomId(atom.token)) return SyntaxNode.token(id, atom.token.text);
+    switch (atom.token.kind) {
+    case TokenKind.leftParen: return SyntaxNode.token("Op_LParen", "(");
+    case TokenKind.doubleQuoted:
+        return atom.source.startsWith(`"""`) ? null : SyntaxNode.token("Left_DoubleQuote", `"`);
+    case TokenKind.stringValue:
+        return atom.source.startsWith("'") && !atom.source.startsWith("'''")
+            ? SyntaxNode.token("Left_SingleQuote", "'") : null;
+    default: return null;
+    }
+}
+
 private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
     if (auto atom = expr in atoms) {
-        string id;
-        switch (atom.token.kind) {
-        case TokenKind.nullKeyword: id = "Expr_Null"; break;
-        case TokenKind.trueKeyword: id = "Expr_True"; break;
-        case TokenKind.falseKeyword: id = "Expr_False"; break;
-        case TokenKind.integer:
-            auto spelling = atom.token.text;
-            id = spelling.startsWith("0x") ? "Expr_HexInt" : spelling.startsWith("0o") ? "Expr_OctInt" :
-                spelling.startsWith("0b") ? "Expr_BinInt" : "Expr_DecInt";
-            break;
-        case TokenKind.floating: id = "Expr_Float"; break;
-        case TokenKind.name:
-            if (cast(VariableExpr)expr !is null) return SyntaxNode.group("expr.Implicit", []);
-            id = "Expr_Name";
-            break;
-        default:
+        if (auto tuple = cast(ListExpr)expr) {
+            auto left = syntaxTupleStart(*atom);
+            if (left is null) return null;
+            SyntaxNode[] elements;
+            foreach (item; tuple.items_) elements ~= syntaxExpressionNode(item, atoms);
+            if (!completeSyntax(elements)) return null;
+            return SyntaxNode.record("expr.Tuple", [SyntaxField("left", left),
+                SyntaxField("elts", SyntaxNode.array(elements)), SyntaxField("ctx", SyntaxNode.leaf("expr_context.Store"))]);
+        }
+        if (atom.token.kind == TokenKind.name && cast(VariableExpr)expr !is null)
+            return SyntaxNode.group("expr.Implicit", []);
+        auto id = syntaxExpressionAtomId(atom.token);
+        if (id is null) {
             auto word = syntaxWord([*atom]);
             return word is null ? null : word.fields[0].value;
         }
@@ -3487,10 +3512,12 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
     return null;
 }
 
-package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax) {
+package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
+        bool testList = false) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = true;
-    return syntaxExpressionNode(parser.parse(), parser.syntaxAtoms_);
+    auto expression = testList ? parser.parseGroupedExpression(TokenKind.eof, "end of expression") : parser.parse();
+    return syntaxExpressionNode(expression, parser.syntaxAtoms_);
 }
 
 /// Command collectors use the actual expression atom parser for constructs
