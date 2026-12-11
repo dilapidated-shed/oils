@@ -80,6 +80,7 @@ enum TokenKind {
     thinArrow,
     amp,
     pipe,
+    pipeAmp,
     andIf,
     orIf,
     caret,
@@ -140,6 +141,10 @@ struct Token {
     bool timingPrefix;
     // Only a complete shell word can serve as the prefix of a redirect.
     bool startsShellWord;
+}
+
+package bool isPipelineOperator(TokenKind kind) {
+    return kind == TokenKind.pipe || kind == TokenKind.pipeAmp;
 }
 
 package bool isRedirectOperator(TokenKind kind) {
@@ -540,7 +545,7 @@ class Lexer {
             priorDocumentEnd_ = 0;
             if (!multilineActive() && !expressionDepth_) { commandStart_ = true; expressionCommand_ = false; }
         } else if (!expressionDepth_ && (token.kind == TokenKind.semicolon || token.kind == TokenKind.amp ||
-                (!expressionCommand_ && (token.kind == TokenKind.pipe || token.kind == TokenKind.andIf || token.kind == TokenKind.orIf)))) {
+                (!expressionCommand_ && (isPipelineOperator(token.kind) || token.kind == TokenKind.andIf || token.kind == TokenKind.orIf)))) {
             commandStart_ = true;
             expressionCommand_ = false;
         }
@@ -741,7 +746,7 @@ class Lexer {
         if ((token.kind == TokenKind.integer || token.kind == TokenKind.leftBrace) && shellWordMode()) {
             auto previous = previousToken_.kind;
             token.startsShellWord = separated || previous == TokenKind.eof || previous == TokenKind.newline ||
-                previous == TokenKind.semicolon || previous == TokenKind.amp || previous == TokenKind.pipe ||
+                previous == TokenKind.semicolon || previous == TokenKind.amp || isPipelineOperator(previous) ||
                 previous == TokenKind.andIf || previous == TokenKind.orIf ||
                 previous == TokenKind.leftParen || previous == TokenKind.rightParen ||
                 previous == TokenKind.leftBrace || previous == TokenKind.rightBrace ||
@@ -1026,6 +1031,10 @@ class Lexer {
             return Token(TokenKind.shiftRight, ">>", start);
         }
         if (shellWordMode()) {
+            if (startsWith("|&")) {
+                position_ += 2;
+                return Token(TokenKind.pipeAmp, "|&", start);
+            }
             if (startsWith(">|")) {
                 position_ += 2;
                 return Token(TokenKind.clobber, ">|", start);

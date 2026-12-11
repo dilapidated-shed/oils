@@ -164,6 +164,7 @@ package final class SourceTokenTape {
                 if (state != GapState.afterWord) unsupported(offset(bytes));
                 if (bytes.startsWith("&&")) { kind = "Op_DAmp"; size = 2; }
                 else if (bytes.startsWith("||")) { kind = "Op_DPipe"; size = 2; }
+                else if (bytes.startsWith("|&")) { kind = "Op_PipeAmp"; size = 2; }
                 else if (bytes.startsWith("∧") || bytes.startsWith("∨")) {
                     size = "∧".length;
                     const at = offset(bytes);
