@@ -17,7 +17,7 @@ import yshd.arith : ShellArithmetic, shellArithmeticEnd, parseShellArithmetic,
     parseShellArithmeticFor, parseShellArithmeticSlice, evaluateShellArithmetic, evaluateShellIndex;
 import yshd.expr : AssignmentScope, ParseError, evaluate, validateExpression,
     validateAssignmentTarget, parseTypedArguments, expressionAtomEnd, ParsedArguments, EvaluatedArguments,
-    parseSyntaxExpression;
+    parseSyntaxExpression, SyntaxExpressionMode;
 import yshd.func_proc : FunctionParameter, FunctionReturn, ProcReturn, YshFunction, YshProc, ProcSignature,
     ProcDocumentation;
 import yshd.io_ysh : WriteEncoding, encodeDataValue, renderEcho,
@@ -1136,7 +1136,7 @@ class ProgramParser {
             const close = parameterExpansionClose(source, 1, quoted, parserOptions_, &spliceSyntax_,
                 hereDocumentPolicy_, documentPreview_, captureBoundaries_);
             consumed = close + 1;
-            return syntaxBracedParameter(source[2 .. close], quoted);
+            return syntaxBracedParameter(source[0 .. consumed], quoted);
         }
         // A quoted parameter operand can itself contain a quoted word part.
         if (quoted && (source.startsWith("\"") || source.startsWith("$'"))) {
@@ -1162,7 +1162,8 @@ class ProgramParser {
             consumed = close + 1;
             if (source[0] == '$' && parserOptions_ !is null && !parserOptions_.get("parse_ysh_expr_sub"))
                 return syntaxArithmeticSub(source[2 .. close], false);
-            auto child = syntaxExpression(source[2 .. close], source[0] == '@');
+            auto mode = source[0] == '@' ? SyntaxExpressionMode.testList : SyntaxExpressionMode.test;
+            auto child = syntaxExpression(source[2 .. close], mode);
             if (child is null) return null;
             return SyntaxNode.record("ExprSub", [
                 SyntaxField("left", SyntaxNode.token(source[0] == '$' ? "Left_DollarBracket" : "Lit_AtLBracket", source[0 .. 2])),
@@ -1227,11 +1228,12 @@ class ProgramParser {
         ]);
     }
 
-    private SyntaxNode syntaxExpression(string source, bool testList = false) {
-        return parseSyntaxExpression(source, parserOptions_, &spliceSyntax_, &syntaxCapture, testList);
+    private SyntaxNode syntaxExpression(string source, SyntaxExpressionMode mode = SyntaxExpressionMode.test) {
+        return parseSyntaxExpression(source, parserOptions_, &spliceSyntax_, &syntaxCapture, mode);
     }
 
-    private SyntaxNode syntaxBracedParameter(string parameter, bool quoted) {
+    private SyntaxNode syntaxBracedParameter(string source, bool quoted) {
+        const parameter = source[2 .. $ - 1];
         const hasPrefix = parameter.length > 1 && "!#".indexOf(parameter[0]) >= 0;
         const prefix = hasPrefix ? parameter[0 .. 1] : "";
         const operand = parameter[prefix.length .. $];
@@ -1240,6 +1242,15 @@ class ProgramParser {
         auto suffix = operand[end .. $];
         const name = reference.name;
         const nameId = parameterNameId(name);
+        if (parserOptions_ !is null && parserOptions_.get("no_parse_sh_arith") &&
+                (reference.index !is null || suffix.startsWith(":") && !parameterTest(suffix).operation)) {
+            auto offset = reference.index !is null ? cast(size_t)operand.indexOf('[') + 1 : end + 1;
+            offset += 2 + prefix.length;
+            while (offset < source.length && isCommandWhitespace(source[offset])) ++offset;
+            auto error = new ParseError("POSIX shell arithmetic isn't allowed (no_parse_sh_arith)");
+            error.locate(source, offset);
+            throw error;
+        }
         if (!prefix.length && !reference.subscript.length && !suffix.length)
             return syntaxBareParameter(name);
 
@@ -1827,6 +1838,11 @@ class ProgramParser {
                 auto error = new ParseError(parserOptions_ !is null && parserOptions_.get("parse_at")
                     ? "Space required before (" : "Unexpected left paren (might need a space before it)");
                 error.locate(source_, opening);
+                throw error;
+            }
+            if (retainSyntaxTree_ && source_[opening .. $].startsWith("((")) {
+                auto error = new ParseError("Invalid word while parsing command line (Id.Op_DLeftParen)");
+                error.locate(source_, opening, 2);
                 throw error;
             }
             arguments = collectParenthesizedExpression(true, null, true);
@@ -3934,7 +3950,7 @@ class ProgramParser {
                     throw new YshError("expected parameter default expression");
                 }
                 if (retainSyntaxTree_)
-                    defaultValue = syntaxExpression(defaultSource);
+                    defaultValue = syntaxExpression(defaultSource, SyntaxExpressionMode.parameterDefault);
                 else if (syntaxOnly_) validateExpression(defaultSource);
             } else if (sawDefault) {
                 throw new YshError("required parameter follows a default parameter");
@@ -4095,7 +4111,7 @@ class ProgramParser {
                         defaultSource = collectParameterDefault();
                         if (!defaultSource.length) throw new ParseError("Expected proc parameter default expression");
                         if (retainSyntaxTree_)
-                            defaultValue = syntaxExpression(defaultSource);
+                            defaultValue = syntaxExpression(defaultSource, SyntaxExpressionMode.parameterDefault);
                         else validateExpression(defaultSource);
                     }
                     parameters[group] ~= FunctionParameter(parameterName, defaultSource);
@@ -10919,9 +10935,13 @@ unittest {
     assertThrown!ParseError(syntaxTreeText("cmd(42)", options));
     assertThrown!ParseError(syntaxTreeText("cmd word ()", options));
     assertThrown!ParseError(syntaxTreeText("cmd (1;; body,)", options));
+    assertThrown!ParseError(syntaxTreeText("cmd ((1))", options));
+    assertThrown!ParseError(syntaxTreeText("cmd (^ (echo x))", options));
+    assertThrown!ParseError(syntaxTreeText("cmd ($ (echo x))", options));
 }
 
 unittest {
+    import std.exception : assertThrown;
     auto osh = new ShellOptions();
     assert(syntaxTreeText(`echo ${value:-fallback}`, osh) == `
 (C
@@ -10962,6 +10982,10 @@ unittest {
     assert(composition.indexOf("arg_word:(w <Lit_Chars name>)") >= 0);
     assert(composition.indexOf(`arg_word:(w (SQ "fallback value"))`) >= 0);
     assert(composition.indexOf("arg_word:(w ($ 1))") >= 0);
+    auto ysh = new ShellOptions(true);
+    assertThrown!ParseError(syntaxTreeText(`var x = ${xs[2]}`, ysh));
+    assert(syntaxTreeText(`var x = ${xs[@]}`, ysh).indexOf("bracket_op.WholeArray") >= 0);
+    assertThrown!ParseError(syntaxTreeText(`var x = $"""prefix ${a:-b}"""`, ysh));
 }
 
 unittest {
@@ -11073,6 +11097,9 @@ unittest {
 )`[1 .. $]);
     assertThrown!ParseError(syntaxTreeText("func f() { return (1, 2) }", options));
     assertThrown!ParseError(syntaxTreeText("func f(a;) { return (a) }", options));
+    assertThrown!ParseError(syntaxTreeText("func f(a = 1 if true else 2) { return (a) }", options));
+    assert(syntaxTreeText("func f(a = (1 if true else 2)) { return (a) }", options)
+        .indexOf("default_val:(expr.IfExp") >= 0);
 }
 
 unittest {

@@ -2862,6 +2862,8 @@ private class Parser {
         switch (token.kind) {
         case TokenKind.caret:
             advance();
+            if (retainSyntaxAtoms_ && current_.offset != token.offset + 1)
+                throw syntaxTokenError(token, "Arith_Caret");
             if (current_.kind == TokenKind.leftBracket) {
                 advance();
                 return new ExpressionClosureExpr(parseGroupedExpression(TokenKind.rightBracket, "]"));
@@ -2986,8 +2988,11 @@ private class Parser {
                 return rememberAtom(new DoubleQuotedExpr(content, spliceSyntax_, true),
                     Token(TokenKind.doubleQuoted, content, token.offset));
             }
-            if (current_.kind == TokenKind.leftParen)
+            if (current_.kind == TokenKind.leftParen) {
+                if (retainSyntaxAtoms_ && current_.offset != token.offset + 1)
+                    throw syntaxTokenError(token, "Expr_Dollar");
                 return parseCommandFragment('$');
+            }
             require(TokenKind.leftBracket, "[");
             auto scalarChild = parseTest();
             require(TokenKind.rightBracket, "]");
@@ -3163,6 +3168,12 @@ private class Parser {
             throw new ParseError(format("expected '%s' at byte %s", spelling, current_.offset));
         }
         advance();
+    }
+
+    private ParseError syntaxTokenError(Token token, string id) {
+        auto error = new ParseError("Syntax error in expression (near Id." ~ id ~ ")");
+        error.locate(source_, token.offset, token.text.length);
+        return error;
     }
 }
 
@@ -3465,6 +3476,8 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
             return SyntaxNode.group("expr.Implicit", []);
         auto id = syntaxExpressionAtomId(atom.token);
         if (id is null) {
+            if (atom.token.kind == TokenKind.doubleQuoted && atom.source.startsWith(`$"""`))
+                return null;
             auto word = syntaxWord([*atom], atoms.capture);
             if (word is null) return null;
             auto part = word.fields[0].value;
@@ -3576,12 +3589,41 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
     return null;
 }
 
+package enum SyntaxExpressionMode { test, testList, parameterDefault }
+
 package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
-        CaptureSyntaxParser capture, bool testList = false) {
+        CaptureSyntaxParser capture, SyntaxExpressionMode mode) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = true;
     parser.syntaxAtoms_.capture = capture;
-    auto expression = testList ? parser.parseGroupedExpression(TokenKind.eof, "end of expression") : parser.parse();
+    Expr expression;
+    final switch (mode) {
+    case SyntaxExpressionMode.test: expression = parser.parse(); break;
+    case SyntaxExpressionMode.testList:
+        expression = parser.parseGroupedExpression(TokenKind.eof, "end of expression");
+        break;
+    case SyntaxExpressionMode.parameterDefault:
+        // A parameter default uses the narrower expr production. Grouped
+        // comparisons and conditionals still parse as expression atoms.
+        expression = parser.parseBitOr();
+        if (parser.current_.kind != TokenKind.eof) {
+            auto token = parser.current_;
+            string id;
+            switch (token.kind) {
+            case TokenKind.ifKeyword: id = "Expr_If"; break;
+            case TokenKind.andKeyword: id = "Expr_And"; break;
+            case TokenKind.orKeyword: id = "Expr_Or"; break;
+            case TokenKind.less: id = "Arith_Less"; break;
+            case TokenKind.greater: id = "Arith_Great"; break;
+            default: break;
+            }
+            if (id.length) throw parser.syntaxTokenError(token, id);
+            auto error = new ParseError("Unexpected token in parameter default");
+            error.locate(source, token.offset, token.text.length);
+            throw error;
+        }
+        break;
+    }
     return syntaxExpressionNode(expression, parser.syntaxAtoms_);
 }
 
