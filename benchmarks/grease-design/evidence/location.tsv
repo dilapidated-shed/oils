@@ -1,0 +1,9 @@
+shell	sites	distinct_stderr	legacy_line_tags	total_stderr_bytes
+compiled	2	2	2	156
+compiled	4	4	4	312
+compiled	8	8	8	624
+compiled	16	16	16	1256
+D	2	1	0	62
+D	4	1	0	124
+D	8	1	0	248
+D	16	1	0	496

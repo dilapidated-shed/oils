@@ -1,0 +1,16 @@
+# File publication experiment. The observer supplies a fresh working directory.
+# Payload bytes are prepared locally. The last verdict arrives on stdin.
+if (len(ARGV) !== 2) { exit 2 }
+cd "$[ARGV[1]]"
+var prefix = ARGV[0]
+/bin/cp payload staged
+if (prefix !== '0') {
+  /usr/bin/head -c "$prefix" staged > visible
+}
+/usr/bin/printf ready
+read --raw-line
+if (_reply === 'commit') {
+  /bin/mv -f staged visible
+} else {
+  exit 23
+}

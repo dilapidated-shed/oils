@@ -1,0 +1,9 @@
+shell	mode	inputs	outputs	byte_exact	token_exact	net_bytes_removed
+compiled	substitution	8	1	1	8	18
+compiled	captureStdout	8	1	1	8	18
+compiled	captureAll	8	8	8	1	0
+compiled	readAll	8	8	8	1	0
+D	substitution	8	1	1	8	18
+D	captureStdout	8	1	1	8	18
+D	captureAll	8	8	8	1	0
+D	readAll	8	8	8	1	0
