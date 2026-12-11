@@ -18,7 +18,7 @@ import yshd.debug_frame : DebugFrame, DebugScope;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
-import yshd.syntax_tree : SyntaxNode, SyntaxField, completeSyntax, syntaxWord;
+import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -411,7 +411,11 @@ class YshExpression {
 
 private class ExpressionClosureExpr : Expr {
     Expr expression;
-    this(Expr expression) { this.expression = expression; }
+    bool quoted;
+    this(Expr expression, bool quoted = false) {
+        this.expression = expression;
+        this.quoted = quoted;
+    }
     override Value eval(Memory mem) {
         return Value.closure(ValueKind.expressionValue, new YshExpression(expression, mem));
     }
@@ -420,10 +424,12 @@ private class ExpressionClosureExpr : Expr {
 private class CommandClosureExpr : Expr {
     private string command_;
     private SpliceSyntax spliceSyntax_;
+    private SyntaxNode syntax_;
 
-    this(string command, SpliceSyntax spliceSyntax) {
+    this(string command, SpliceSyntax spliceSyntax, SyntaxNode syntax) {
         command_ = command;
         spliceSyntax_ = spliceSyntax;
+        syntax_ = syntax;
     }
     override Value eval(Memory mem) {
         import yshd.program : YshCommand;
@@ -473,11 +479,13 @@ private class CommandSubstitutionExpr : Expr {
     private string command_;
     private SpliceSyntax spliceSyntax_;
     private bool split_;
+    private SyntaxNode syntax_;
 
-    this(string command, SpliceSyntax spliceSyntax, bool split = false) {
+    this(string command, SpliceSyntax spliceSyntax, bool split, SyntaxNode syntax) {
         command_ = command;
         spliceSyntax_ = spliceSyntax;
         split_ = split;
+        syntax_ = syntax;
     }
     override Value eval(Memory mem) {
         import yshd.program : evaluateCommandSubstitution, evaluateSplitCommandSubstitution;
@@ -866,7 +874,7 @@ class ParsedArguments {
     private NamedCallArgument[] named_;
     private Expr block_;
     private bool lazy_;
-    private bool syntaxSemicolon_;
+    private size_t syntaxSemicolons_;
 
     Expr singleExpression() {
         if (positional_.length != 1 || positional_[0].spread ||
@@ -2456,6 +2464,11 @@ private class CompareExpr : Expr {
     }
 }
 
+private struct ExpressionSyntaxAtoms {
+    BraceWordPart[Expr] words;
+    CaptureSyntaxParser capture;
+}
+
 private class Parser {
     private string source_;
     private Lexer lexer_;
@@ -2464,7 +2477,7 @@ private class Parser {
     private size_t lastConsumedEnd_;
     private ShellOptions options_;
     private bool retainSyntaxAtoms_;
-    private BraceWordPart[Expr] syntaxAtoms_;
+    private ExpressionSyntaxAtoms syntaxAtoms_;
 
     private SpliceSyntax spliceSyntax_;
 
@@ -2488,7 +2501,7 @@ private class Parser {
 
     private Expr rememberAtom(Expr expression, Token token) {
         if (retainSyntaxAtoms_)
-            syntaxAtoms_[expression] = BraceWordPart(token, source_[token.offset .. lastConsumedEnd_]);
+            syntaxAtoms_.words[expression] = BraceWordPart(token, source_[token.offset .. lastConsumedEnd_]);
         return expression;
     }
 
@@ -2784,13 +2797,14 @@ private class Parser {
                 ++group;
                 if (group > (allowBlock ? 2 : 1))
                     throw new ParseError("too many typed-argument groups");
-                if (retainSyntaxAtoms_) arguments.syntaxSemicolon_ = true;
+                if (retainSyntaxAtoms_) arguments.syntaxSemicolons_ = group;
                 advance();
                 continue;
             }
             if (group == 2) {
                 if (arguments.block_ !is null) throw new ParseError("expected one block argument");
                 arguments.block_ = parseTest();
+                if (retainSyntaxAtoms_) break;
             } else if (current_.kind == TokenKind.ellipsis) {
                 if (deferEvaluation) throw new ParseError("Spread arguments in lazy calls are not translated");
                 advance();
@@ -2813,7 +2827,7 @@ private class Parser {
         return arguments;
     }
 
-    private string parseCommandFragment() {
+    private Expr parseCommandFragment(char prefix) {
         import yshd.program : commandFragmentClose, parseProgram;
         const start = current_.offset + 1;
         auto close = commandFragmentClose(source_, start, options_, &spliceSyntax_);
@@ -2822,10 +2836,25 @@ private class Parser {
         lexer_.skipScalarExpansion(close);
         current_ = lexer_.next();
         require(TokenKind.rightParen, ")");
-        if (validateNested_ || command.indexOf("<<") >= 0)
+        SyntaxNode[] children;
+        if (retainSyntaxAtoms_ || validateNested_ || command.indexOf("<<") >= 0)
             parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_,
-                null, HereDocumentPolicy.disallow);
-        return command;
+                null, HereDocumentPolicy.disallow, null, retainSyntaxAtoms_ ? &children : null);
+        SyntaxNode syntax;
+        if (retainSyntaxAtoms_) {
+            auto child = children.length ? syntaxCommandList(children) : SyntaxNode.group("command.NoOp", []);
+            if (child !is null) {
+                auto opening = prefix == '^' ? SyntaxNode.token("Left_CaretParen", "^(")
+                    : prefix == '@' ? SyntaxNode.token("Left_AtParen", "@(")
+                    : SyntaxNode.token("Left_DollarParen", "$(");
+                syntax = SyntaxNode.record("CommandSub", [
+                    SyntaxField("left_token", opening), SyntaxField("child", child),
+                    SyntaxField("right", SyntaxNode.token("Eof_RParen", ")")),
+                ]);
+            }
+        }
+        if (prefix == '^') return new CommandClosureExpr(command, spliceSyntax_, syntax);
+        return new CommandSubstitutionExpr(command, spliceSyntax_, prefix == '@', syntax);
     }
 
     private Expr parseAtom() {
@@ -2838,9 +2867,9 @@ private class Parser {
                 return new ExpressionClosureExpr(parseGroupedExpression(TokenKind.rightBracket, "]"));
             }
             if (current_.kind == TokenKind.doubleQuoted)
-                return new ExpressionClosureExpr(parseAtom());
+                return new ExpressionClosureExpr(parseAtom(), true);
             if (current_.kind == TokenKind.leftParen)
-                return new CommandClosureExpr(parseCommandFragment(), spliceSyntax_);
+                return parseCommandFragment('^');
             throw new ParseError("Expected [, double quote, or ( after ^");
         case TokenKind.slash:
             import yshd.eggex : parseEggex;
@@ -2924,7 +2953,7 @@ private class Parser {
                 lastConsumedEnd_ = token.offset + 2;
                 lexer_ = new Lexer(source_, false, lastConsumedEnd_, true, options_);
                 current_ = lexer_.next();
-                return new ShellParameterExpr(name);
+                return rememberAtom(new ShellParameterExpr(name), token);
             }
             advance();
             if (current_.kind == TokenKind.name)
@@ -2945,7 +2974,7 @@ private class Parser {
                     import yshd.program : validateDoubleQuoted;
                     validateDoubleQuoted(word, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
                 }
-                return new DoubleQuotedExpr(word, spliceSyntax_);
+                return rememberAtom(new DoubleQuotedExpr(word, spliceSyntax_), token);
             }
             if (current_.kind == TokenKind.doubleQuoted && current_.offset == token.offset + 1) {
                 auto content = current_.text;
@@ -2954,10 +2983,11 @@ private class Parser {
                     import yshd.program : validateDoubleQuoted;
                     validateDoubleQuoted(content, options_, &spliceSyntax_, HereDocumentPolicy.disallow, true);
                 }
-                return new DoubleQuotedExpr(content, spliceSyntax_, true);
+                return rememberAtom(new DoubleQuotedExpr(content, spliceSyntax_, true),
+                    Token(TokenKind.doubleQuoted, content, token.offset));
             }
             if (current_.kind == TokenKind.leftParen)
-                return new CommandSubstitutionExpr(parseCommandFragment(), spliceSyntax_);
+                return parseCommandFragment('$');
             require(TokenKind.leftBracket, "[");
             auto scalarChild = parseTest();
             require(TokenKind.rightBracket, "]");
@@ -2965,7 +2995,7 @@ private class Parser {
         case TokenKind.at:
             advance();
             if (current_.kind == TokenKind.leftParen && current_.offset == token.offset + 1)
-                return new CommandSubstitutionExpr(parseCommandFragment(), spliceSyntax_, true);
+                return parseCommandFragment('@');
             require(TokenKind.leftBracket, "[");
             auto arrayChild = parseTest();
             require(TokenKind.rightBracket, "]");
@@ -3333,7 +3363,7 @@ private SyntaxNode syntaxComparison(CompareOp op) {
     }
 }
 
-private SyntaxNode syntaxArgument(Expr expression, bool spread, BraceWordPart[Expr] atoms) {
+private SyntaxNode syntaxArgument(Expr expression, bool spread, ExpressionSyntaxAtoms atoms) {
     auto child = syntaxExpressionNode(expression, atoms);
     if (child is null || !spread) return child;
     return SyntaxNode.record("expr.Spread", [
@@ -3341,8 +3371,7 @@ private SyntaxNode syntaxArgument(Expr expression, bool spread, BraceWordPart[Ex
     ]);
 }
 
-private SyntaxNode syntaxFunctionArguments(ParsedArguments arguments, BraceWordPart[Expr] atoms) {
-    if (!arguments.syntaxSemicolon_ && arguments.named_.length) return null;
+private SyntaxNode syntaxArguments(ParsedArguments arguments, ExpressionSyntaxAtoms atoms) {
     SyntaxNode[] positional;
     foreach (argument; arguments.positional_) positional ~= syntaxArgument(argument.expression, argument.spread, atoms);
     if (!completeSyntax(positional)) return null;
@@ -3355,15 +3384,25 @@ private SyntaxNode syntaxFunctionArguments(ParsedArguments arguments, BraceWordP
         field ~= SyntaxField("value", value);
         named ~= SyntaxNode.record("NamedArg", field);
     }
-    auto fields = [SyntaxField("left", SyntaxNode.token("Op_LParen", "(")),
+    auto fields = [SyntaxField("left", arguments.lazy_ ? SyntaxNode.token("Op_LBracket", "[")
+        : SyntaxNode.token("Op_LParen", "(")),
         SyntaxField("pos_args", SyntaxNode.array(positional))];
-    if (arguments.syntaxSemicolon_) fields ~= SyntaxField("semi_tok", SyntaxNode.token("Op_Semi", ";"));
+    if (arguments.syntaxSemicolons_)
+        fields ~= SyntaxField("semi_tok", SyntaxNode.token("Op_Semi", ";"));
     fields ~= SyntaxField("named_args", SyntaxNode.array(named));
-    fields ~= SyntaxField("right", SyntaxNode.token("Op_RParen", ")"));
+    if (arguments.syntaxSemicolons_ == 2)
+        fields ~= SyntaxField("semi_tok2", SyntaxNode.token("Op_Semi", ";"));
+    if (arguments.block_ !is null) {
+        auto expression = syntaxExpressionNode(arguments.block_, atoms);
+        if (expression is null) return null;
+        fields ~= SyntaxField("block_expr", expression);
+    }
+    fields ~= SyntaxField("right", arguments.lazy_ ? SyntaxNode.token("Op_RBracket", "]")
+        : SyntaxNode.token("Op_RParen", ")"));
     return SyntaxNode.record("ArgList", fields);
 }
 
-private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, string spelling, BraceWordPart[Expr] atoms) {
+private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, string spelling, ExpressionSyntaxAtoms atoms) {
     auto object = syntaxExpressionNode(receiver, atoms);
     if (object is null) return null;
     return SyntaxNode.record("Attribute", [SyntaxField("obj", object),
@@ -3401,8 +3440,18 @@ private SyntaxNode syntaxTupleStart(BraceWordPart atom) {
     }
 }
 
-private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
-    if (auto atom = expr in atoms) {
+private SyntaxNode syntaxPrefixedDoubleQuote(SyntaxNode quoted, string id, string opening) {
+    SyntaxNode[] parts;
+    foreach (field; quoted.fields) parts ~= field.value;
+    return SyntaxNode.record("DoubleQuoted", [
+        SyntaxField("left", SyntaxNode.token(id, opening)),
+        SyntaxField("parts", SyntaxNode.array(parts)),
+        SyntaxField("right", SyntaxNode.token("Right_DoubleQuote", `"`)),
+    ]);
+}
+
+private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) {
+    if (auto atom = expr in atoms.words) {
         if (auto tuple = cast(ListExpr)expr) {
             auto left = syntaxTupleStart(*atom);
             if (left is null) return null;
@@ -3416,13 +3465,25 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
             return SyntaxNode.group("expr.Implicit", []);
         auto id = syntaxExpressionAtomId(atom.token);
         if (id is null) {
-            auto word = syntaxWord([*atom]);
-            return word is null ? null : word.fields[0].value;
+            auto word = syntaxWord([*atom], atoms.capture);
+            if (word is null) return null;
+            auto part = word.fields[0].value;
+            if (atom.token.kind == TokenKind.doubleQuoted && atom.source.startsWith(`$"`))
+                return syntaxPrefixedDoubleQuote(part, "Left_DollarDoubleQuote", `$"`);
+            return part;
         }
         return SyntaxNode.group("Const", [SyntaxNode.leaf(id), SyntaxNode.leaf("_")]);
     }
     if (auto variable = cast(VariableExpr)expr)
         return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
+    if (auto closure = cast(CommandClosureExpr)expr) return closure.syntax_;
+    if (auto substitution = cast(CommandSubstitutionExpr)expr) return substitution.syntax_;
+    if (auto closure = cast(ExpressionClosureExpr)expr) {
+        auto inner = syntaxExpressionNode(closure.expression, atoms);
+        if (inner is null) return null;
+        if (closure.quoted) inner = syntaxPrefixedDoubleQuote(inner, "Left_CaretDoubleQuote", `^"`);
+        return SyntaxNode.record("expr.Literal", [SyntaxField("inner", inner)]);
+    }
     if (auto unary = cast(UnaryExpr)expr) {
         auto op = syntaxOperator(unary.op_);
         auto operand = syntaxExpressionNode(unary.child_, atoms);
@@ -3508,7 +3569,7 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
             syntaxAttribute(method.receiver_, method.name_, "Expr_RDArrow", "=>", atoms);
     if (auto call = cast(CallExpr)expr) {
         auto functionNode = syntaxExpressionNode(call.callee_, atoms);
-        auto arguments = syntaxFunctionArguments(call.arguments_, atoms);
+        auto arguments = syntaxArguments(call.arguments_, atoms);
         if (functionNode is null || arguments is null) return null;
         return SyntaxNode.record("expr.FuncCall", [SyntaxField("func", functionNode), SyntaxField("args", arguments)]);
     }
@@ -3516,9 +3577,10 @@ private SyntaxNode syntaxExpressionNode(Expr expr, BraceWordPart[Expr] atoms) {
 }
 
 package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
-        bool testList = false) {
+        CaptureSyntaxParser capture, bool testList = false) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = true;
+    parser.syntaxAtoms_.capture = capture;
     auto expression = testList ? parser.parseGroupedExpression(TokenKind.eof, "end of expression") : parser.parse();
     return syntaxExpressionNode(expression, parser.syntaxAtoms_);
 }
@@ -3533,20 +3595,24 @@ size_t expressionAtomEnd(string source, ShellOptions options = null, const Splic
 }
 
 ParsedArguments parseTypedArguments(string source, bool validateNested = false, ShellOptions options = null,
-        const SpliceSyntax* spliceSyntax = null, SyntaxNode* singleSyntax = null) {
+        const SpliceSyntax* spliceSyntax = null, SyntaxNode* singleSyntax = null, SyntaxNode* argumentSyntax = null,
+        CaptureSyntaxParser capture = null) {
     auto parser = new Parser(source, validateNested, options, spliceSyntax);
-    parser.retainSyntaxAtoms_ = singleSyntax !is null;
+    parser.retainSyntaxAtoms_ = singleSyntax !is null || argumentSyntax !is null;
+    parser.syntaxAtoms_.capture = capture;
     bool deferEvaluation = parser.current_.kind == TokenKind.leftBracket;
     auto arguments = parser.parseArguments(!deferEvaluation, deferEvaluation);
     if (parser.current_.kind != TokenKind.eof) throw new ParseError("unexpected token after typed arguments");
     if (singleSyntax !is null) *singleSyntax = syntaxExpressionNode(arguments.singleExpression(), parser.syntaxAtoms_);
+    if (argumentSyntax !is null) *argumentSyntax = syntaxArguments(arguments, parser.syntaxAtoms_);
     return arguments;
 }
 
 string validateAssignmentTarget(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
-        SyntaxNode* syntax = null) {
+        SyntaxNode* syntax = null, CaptureSyntaxParser capture = null) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = syntax !is null;
+    parser.syntaxAtoms_.capture = capture;
     auto target = parser.parse();
     if (auto variable = cast(VariableExpr)target) {
         if (syntax !is null) *syntax = SyntaxNode.token("Expr_Name", variable.name_);

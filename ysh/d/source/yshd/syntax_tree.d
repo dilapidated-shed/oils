@@ -104,15 +104,17 @@ package SyntaxNode syntaxRedirectedCommand(SyntaxNode child, SyntaxNode[] redire
     return simple;
 }
 
-package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings) {
+package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings, SyntaxNode typed = null) {
     auto blame = words[0].wordStart;
     if (blame is null) return null;
-    return SyntaxNode.record("command.Simple", [
+    auto fields = [
         SyntaxField("blame_tok", blame),
         SyntaxField("more_env", SyntaxNode.array(bindings)),
         SyntaxField("words", SyntaxNode.array(words)),
-        SyntaxField("is_last_cmd", SyntaxNode.leaf("F")),
-    ]);
+    ];
+    if (typed !is null) fields ~= SyntaxField("typed_args", typed);
+    fields ~= SyntaxField("is_last_cmd", SyntaxNode.leaf("F"));
+    return SyntaxNode.record("command.Simple", fields);
 }
 
 package struct SyntaxShellBinding {
@@ -121,7 +123,7 @@ package struct SyntaxShellBinding {
     SyntaxNode value;
 }
 
-package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] bindings) {
+package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] bindings, SyntaxNode typed = null) {
     foreach (binding; bindings) if (binding.value is null) return null;
     SyntaxNode[] pairs;
     if (words.length) {
@@ -130,8 +132,9 @@ package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] b
             SyntaxField("name", SyntaxNode.leaf(binding.name)),
             SyntaxField("val", binding.value),
         ]);
-        return syntaxSimpleCommand(words, pairs);
+        return syntaxSimpleCommand(words, pairs, typed);
     }
+    if (typed !is null) return null;
     foreach (binding; bindings) {
         binding.left.trackIdentity = true;
         auto lhs = SyntaxNode.record("sh_lhs.Name", [
@@ -165,29 +168,40 @@ private bool variableName(string name) {
     return true;
 }
 
+package string parameterNameId(string name) {
+    if (!name.length) return null;
+    if (variableName(name)) return "VSub_Name";
+    bool decimal = true;
+    foreach (ch; name) decimal = decimal && '0' <= ch && ch <= '9';
+    if (decimal) return "VSub_Number";
+    if (name.length != 1) return null;
+    switch (name[0]) {
+    case '@': return "VSub_At";
+    case '*': return "VSub_Star";
+    case '?': return "VSub_QMark";
+    case '#': return "VSub_Pound";
+    case '$': return "VSub_Dollar";
+    case '!': return "VSub_Bang";
+    case '-': return "VSub_Hyphen";
+    default: return null;
+    }
+}
+
+package SyntaxNode syntaxBareParameter(string name) {
+    auto id = parameterNameId(name);
+    return id.length ? SyntaxNode.group("${", [SyntaxNode.leaf(id), SyntaxNode.leaf(name)]) : null;
+}
+
 /// Convert only simple substitutions whose entire spelling is retained.
 private SyntaxNode simpleVariable(string source) {
     if (source.length < 2 || source[0] != '$') return null;
     auto name = source[1 .. $];
-    if (variableName(name) || (name.length == 1 && '0' <= name[0] && name[0] <= '9'))
-        return SyntaxNode.group("$", [SyntaxNode.leaf(name)]);
-    if (name.length == 1) {
-        string id;
-        switch (name[0]) {
-        case '@': id = "VSub_At"; break;
-        case '*': id = "VSub_Star"; break;
-        case '?': id = "VSub_QMark"; break;
-        case '#': id = "VSub_Pound"; break;
-        case '$': id = "VSub_Dollar"; break;
-        case '!': id = "VSub_Bang"; break;
-        case '-': id = "VSub_Hyphen"; break;
-        default: return null;
-        }
-        return SyntaxNode.group("$", [SyntaxNode.leaf(id)]);
-    }
-    if (name[0] == '{' && name[$ - 1] == '}' && variableName(name[1 .. $ - 1]))
-        return SyntaxNode.group("$" ~ "{", [SyntaxNode.leaf("VSub_Name"), SyntaxNode.leaf(name[1 .. $ - 1])]);
-    return null;
+    if (name.length > 2 && name[0] == '{' && name[$ - 1] == '}')
+        return syntaxBareParameter(name[1 .. $ - 1]);
+    auto id = parameterNameId(name);
+    if (!id.length || (id == "VSub_Number" && name.length != 1)) return null;
+    return SyntaxNode.group("$", [SyntaxNode.leaf(
+        id == "VSub_Name" || id == "VSub_Number" ? name : id)]);
 }
 
 private SyntaxNode escapedLiteral(string spelling, string token = "Lit_EscapedChar") {
@@ -195,6 +209,26 @@ private SyntaxNode escapedLiteral(string spelling, string token = "Lit_EscapedCh
         SyntaxField("token", SyntaxNode.token(token, spelling)),
         SyntaxField("ch", SyntaxNode.leaf(spelling[1 .. $])),
     ]);
+}
+
+package SyntaxNode syntaxAnsiQuoted(string value) {
+    return SyntaxNode.record("SingleQuoted", [
+        SyntaxField("left", SyntaxNode.token("Left_DollarSingleQuote", "$'")),
+        SyntaxField("sval", SyntaxNode.leaf(value)),
+        SyntaxField("right", SyntaxNode.token("Right_SingleQuote", "'")),
+    ]);
+}
+
+private string parameterLiteralId(char ch, bool quoted) {
+    switch (ch) {
+    case '/': return "Lit_Slash";
+    case '#': return "Lit_Pound";
+    case '%': return "Lit_Percent";
+    case '$': return "Lit_Dollar";
+    case '~': return quoted ? null : "Lit_Tilde";
+    default:
+        return !quoted && "<>@!?+*".indexOf(ch) >= 0 ? "Lit_Other" : null;
+    }
 }
 
 /// These spellings have dedicated tokens even inside argument words.
@@ -238,14 +272,15 @@ package string literalId(string spelling) {
     }
 }
 
-private enum QuoteSyntax { doubleQuoted, hereDocument, strictHereDocument }
+private enum QuoteSyntax { doubleQuoted, parameterWord, hereDocument, strictHereDocument }
 package alias CaptureSyntaxParser = SyntaxNode delegate(string, bool, out size_t);
 
 /// Quoted literal tokens end at physical line boundaries. A substitution may
 /// span several lines, and here-document quotes remain literal.
 private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSyntax mode,
         CaptureSyntaxParser capture) {
-    const hereDocument = mode != QuoteSyntax.doubleQuoted;
+    const hereDocument = mode == QuoteSyntax.hereDocument || mode == QuoteSyntax.strictHereDocument;
+    const parameterWord = mode == QuoteSyntax.parameterWord;
     size_t start;
     size_t i;
     while (i < source.length) {
@@ -255,21 +290,33 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
             start = i;
             continue;
         }
-        if (ch != '$' && ch != '`' && ch != '\\' && !(hereDocument && ch == '"')) { ++i; continue; }
+        const parameterToken = parameterWord && "/#%\"".indexOf(ch) >= 0;
+        if (ch != '$' && ch != '`' && ch != '\\' && !(hereDocument && ch == '"') && !parameterToken) {
+            ++i;
+            continue;
+        }
         if (start < i) parts ~= SyntaxNode.token("Lit_Chars", source[start .. i]);
         auto end = i + 1;
         SyntaxNode part;
         const suffix = source[i .. $];
-        if (ch == '`' || suffix.startsWith("$(") || suffix.startsWith("$[")) {
+        if (ch == '`' || suffix.startsWith("$(") || suffix.startsWith("$[") ||
+                (capture !is null && suffix.startsWith("${")) ||
+                (parameterWord && (ch == '"' || suffix.startsWith("$'")))) {
             if (capture is null) return false;
             size_t consumed;
-            part = capture(suffix, true, consumed);
+            // Nested substitutions in a quoted parameter word use the
+            // unquoted sub-grammar. Quoted words have their own boundaries.
+            const nestedUnquoted = parameterWord && (ch == '`' || suffix.startsWith("${"));
+            part = capture(suffix, !nestedUnquoted, consumed);
             if (part is null) return false;
             end = i + consumed;
+        } else if (parameterToken) {
+            part = SyntaxNode.token(parameterLiteralId(ch, true), source[i .. end]);
         } else if (ch == '"') {
             part = SyntaxNode.token("Right_DoubleQuote", source[i .. end]);
         } else if (end == source.length) {
-            if (!hereDocument || (ch == '\\' && mode == QuoteSyntax.strictHereDocument)) return false;
+            if ((!hereDocument && !parameterWord) ||
+                    (ch == '\\' && mode == QuoteSyntax.strictHereDocument)) return false;
             part = SyntaxNode.token(ch == '$' ? "Lit_Dollar" : "Lit_BadBackslash", source[i .. end]);
         } else if (ch == '\\') {
             auto next = source[end];
@@ -277,12 +324,15 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
                 start = i = ++end;
                 continue;
             }
-            if (next == '"') {
+            if (parameterWord && (next == '"' || next == '}')) {
+                part = escapedLiteral(source[i .. ++end]);
+            } else if (next == '"') {
                 const spelling = source[i .. ++end];
                 part = hereDocument ? SyntaxNode.token("Lit_BackslashDoubleQuote", spelling)
                     : escapedLiteral(spelling, "Lit_BackslashDoubleQuote");
             } else if ("$`\\".indexOf(next) >= 0) part = escapedLiteral(source[i .. ++end]);
-            else if (mode == QuoteSyntax.hereDocument) part = SyntaxNode.token("Lit_BadBackslash", source[i .. end]);
+            else if (mode == QuoteSyntax.hereDocument || parameterWord)
+                part = SyntaxNode.token("Lit_BadBackslash", source[i .. end]);
             else return false;
         } else {
             auto next = source[end];
@@ -295,7 +345,7 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
             } else if ("0123456789@*?#$!-".indexOf(next) >= 0) {
                 ++end;
             }
-            if (hereDocument && end == i + 1 && next != '(' && next != '[')
+            if ((hereDocument || parameterWord) && end == i + 1 && next != '(' && next != '[')
                 part = SyntaxNode.token("Lit_Dollar", source[i .. end]);
             else part = simpleVariable(source[i .. end]);
             if (part is null) return false;
@@ -307,9 +357,15 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
     return true;
 }
 
-private SyntaxNode syntaxDoubleQuoted(string source, CaptureSyntaxParser capture) {
+package SyntaxNode syntaxDoubleQuoted(string source, CaptureSyntaxParser capture) {
     SyntaxNode[] parts;
     return syntaxQuotedParts(source, parts, QuoteSyntax.doubleQuoted, capture) ? SyntaxNode.group("DQ", parts) : null;
+}
+
+package SyntaxNode syntaxQuotedParameterWord(string source, CaptureSyntaxParser capture) {
+    SyntaxNode[] parts;
+    if (!syntaxQuotedParts(source, parts, QuoteSyntax.parameterWord, capture)) return null;
+    return SyntaxNode.group(parts.length ? "w" : "rhs_word.Empty", parts);
 }
 
 package SyntaxNode syntaxHereDocumentInput(string source, bool quoted, bool strictBackslash,
@@ -338,6 +394,7 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
     case "word_part.Splice":
     case "word_part.ArithSub":
     case "word_part.TildeSub":
+    case "BracedVarSub":
     case "CommandSub":
     case "ExprSub": return part.fields[0].value;
     case "${": return SyntaxNode.token("Left_DollarBrace", "${");
@@ -352,6 +409,7 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
 }
 
 package enum SyntaxTilde { leading, assignment, literal }
+package enum SyntaxWordMode { command, literalBraces, parameterOperand }
 
 private bool hasTokenId(SyntaxNode part, string id) {
     return part.left == "<" && part.fields[0].value.label == id;
@@ -405,23 +463,31 @@ private SyntaxNode[] syntaxTildes(SyntaxNode[] parts, SyntaxTilde mode) {
 
 /// Convert the actual parts returned by ProgramParser.readScalarWord.
 package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser capture = null,
-        SyntaxTilde tildeMode = SyntaxTilde.leading) {
+        SyntaxTilde tildeMode = SyntaxTilde.leading, SyntaxWordMode mode = SyntaxWordMode.command) {
     if (!parsed.length) return null;
+    const parameterOperand = mode == SyntaxWordMode.parameterOperand;
     SyntaxNode[] parts;
     string literal;
     void endLiteral() {
         if (!literal.length) return;
-        parts ~= SyntaxNode.token(literalId(literal), literal);
+        parts ~= SyntaxNode.token(parameterOperand ? "Lit_Chars" : literalId(literal), literal);
         literal = "";
     }
     size_t expectedOffset = parsed[0].token.offset;
-    foreach (part; parsed) {
+    for (size_t index; index < parsed.length; ++index) {
+        auto part = parsed[index];
         const spelling = part.source;
-        if (part.token.offset != expectedOffset) return null;
-        expectedOffset += spelling.length;
+        // The parameter lexer retains all text except line continuations.
+        if (part.token.offset != expectedOffset && !parameterOperand) return null;
+        if (parameterOperand && part.token.offset != expectedOffset) endLiteral();
+        expectedOffset = part.token.offset + spelling.length;
         SyntaxNode node;
         switch (part.token.kind) {
         case TokenKind.stringValue:
+            if (parameterOperand && spelling.startsWith("$'")) {
+                node = syntaxAnsiQuoted(part.token.text);
+                break;
+            }
             if (spelling.length < 2 || spelling[0] != '\'' || spelling.startsWith("'''")) return null;
             node = SyntaxNode.group("SQ", [SyntaxNode.leaf(part.token.text)]);
             break;
@@ -449,6 +515,15 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             break;
         case TokenKind.tilde: node = SyntaxNode.token("Lit_Tilde", spelling); break;
         case TokenKind.colon: node = SyntaxNode.token("Lit_Colon", spelling); break;
+        case TokenKind.star:
+        case TokenKind.starStar:
+            endLiteral();
+            foreach (_; spelling) parts ~= SyntaxNode.token("Lit_Star", "*");
+            continue;
+        case TokenKind.question: node = SyntaxNode.token("Lit_QMark", spelling); break;
+        case TokenKind.comma: node = SyntaxNode.token("Lit_Comma", spelling); break;
+        case TokenKind.bang: node = SyntaxNode.token("KW_Bang", spelling); break;
+        case TokenKind.caret:
         case TokenKind.plus:
         case TokenKind.percent:
             node = SyntaxNode.token("Lit_Other", spelling);
@@ -460,16 +535,45 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             } else node = SyntaxNode.token("Lit_Equals", spelling);
             break;
         case TokenKind.leftBracket:
+            if (variableName(literal)) {
+                node = SyntaxNode.token("Lit_ArrayLhsOpen", literal ~ spelling);
+                literal = "";
+            } else if (index + 1 < parsed.length && parsed[index + 1].token.offset == expectedOffset &&
+                    parsed[index + 1].token.kind == TokenKind.leftBracket) {
+                node = SyntaxNode.token("KW_DLeftBracket", "[[");
+                ++index;
+                ++expectedOffset;
+            } else node = SyntaxNode.token("Lit_LBracket", spelling);
+            break;
         case TokenKind.rightBracket:
-            if (parsed.length != 1) return null;
-            const id = spelling == "[" ? "Lit_LBracket" : "Lit_RBracket";
-            node = SyntaxNode.token(id, spelling);
+            // The two/three byte array assignment suffix is not a glob token.
+            if (index + 1 < parsed.length && parsed[index + 1].token.offset == expectedOffset &&
+                    (parsed[index + 1].token.kind == TokenKind.equal ||
+                     (parsed[index + 1].token.kind == TokenKind.plus && index + 2 < parsed.length &&
+                      parsed[index + 2].token.offset == expectedOffset + 1 &&
+                      parsed[index + 2].token.kind == TokenKind.equal))) return null;
+            node = SyntaxNode.token("Lit_RBracket", spelling);
             break;
         default:
+            if (parameterOperand && part.token.kind == TokenKind.name) {
+                foreach (i, ch; spelling) {
+                    if (auto id = parameterLiteralId(ch, false)) {
+                        endLiteral();
+                        parts ~= SyntaxNode.token(id, spelling[i .. i + 1]);
+                    } else {
+                        literal ~= ch;
+                        if (ch == '\n') endLiteral();
+                    }
+                }
+                continue;
+            }
             foreach (ch; spelling) {
                 if (ch == '/') {
                     endLiteral();
                     parts ~= SyntaxNode.token("Lit_Slash", "/");
+                } else if (mode == SyntaxWordMode.literalBraces && (ch == '{' || ch == '}')) {
+                    endLiteral();
+                    parts ~= SyntaxNode.token(ch == '{' ? "Lit_LBrace" : "Lit_RBrace", ch == '{' ? "{" : "}");
                 } else if (nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128) {
                     literal ~= ch;
                 } else return null;

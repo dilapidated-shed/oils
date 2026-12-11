@@ -11,6 +11,7 @@ import yshd.options : ShellOptions;
 import yshd.libc_patterns : regex_t, regmatch_t, regcomp, regexec, regfree,
     regerror, REG_EXTENDED, REG_ICASE, REG_NEWLINE, REG_NOTBOL, reg_errcode_t;
 import yshd.state : Memory, RegexMatch;
+import yshd.syntax_tree : SyntaxNode, SyntaxField;
 import yshd.value : Value, ValueKind, YshError, YshTypeError, FatalRuntimeError, YshRegex;
 
 private enum NodeKind { literal, primitive, sequence, alternate, repeat, group, splice, charClass }
@@ -272,6 +273,8 @@ private class EggexParser {
     private Lexer lexer;
     private Token token;
     private string source;
+    private bool retainSyntax;
+    private SyntaxNode[Node] syntax;
     this(string source, ShellOptions options = null) { this.source = source; lexer = new Lexer(source, false, 0, true, options); advance(); }
     private void advance() { token = lexer.next(); }
     private void require(TokenKind kind) {
@@ -295,12 +298,14 @@ private class EggexParser {
         return result;
     }
 
-    Eggex parse() {
+    Eggex parse(SyntaxNode* tree, SyntaxNode left) {
+        retainSyntax = tree !is null;
         require(TokenKind.slash);
         auto root = regex();
         int flags;
         string[] names;
         bool ereDialect = true;
+        string dialect;
         if (token.kind == TokenKind.semicolon) {
             advance();
             while (isName()) {
@@ -309,7 +314,7 @@ private class EggexParser {
             }
             if (token.kind == TokenKind.semicolon) {
                 advance();
-                auto dialect = name();
+                dialect = name();
                 ereDialect = dialect == "ERE";
                 // The reference accepts the preference syntactically; libc
                 // still lowers to ERE. It is not a different matching engine.
@@ -327,7 +332,164 @@ private class EggexParser {
             canonicalFlags = cast(string)normalized.idup;
         }
         if (token.kind != TokenKind.slash) throw new ParseError("Expected closing / in Eggex");
+        if (retainSyntax) {
+            *tree = null;
+            if (auto node = syntax.get(root, null)) {
+                if (left is null) left = SyntaxNode.token("Arith_Slash", "/");
+                else left.trackIdentity = true;
+                SyntaxNode[] flagsSyntax;
+                foreach (flag; names)
+                    flagsSyntax ~= SyntaxNode.record("EggexFlag", [
+                        SyntaxField("negated", SyntaxNode.leaf("F")),
+                        SyntaxField("flag", SyntaxNode.token("Expr_Name", flag)),
+                    ]);
+                auto fields = [SyntaxField("left", left), SyntaxField("regex", node),
+                    SyntaxField("flags", SyntaxNode.array(flagsSyntax))];
+                if (dialect.length) fields ~= SyntaxField("trans_pref", SyntaxNode.token("Expr_Name", dialect));
+                if (ereDialect) fields ~= SyntaxField("canonical_flags", SyntaxNode.leaf(canonicalFlags));
+                *tree = SyntaxNode.record("Eggex", fields);
+            }
+        }
         return new Eggex(root, flags, token.offset + 1, canonicalFlags, ereDialect);
+    }
+
+    // Retain source-only distinctions while parsing. Lowered Nodes conflate
+    // several spellings and never carry display fields during evaluation.
+    private Node recordSyntax(Node node, lazy SyntaxNode form) {
+        if (retainSyntax) {
+            if (auto result = form) syntax[node] = result;
+        }
+        return node;
+    }
+
+    private SyntaxNode syntaxChildren(string label, Node[] nodes) {
+        SyntaxNode[] children;
+        foreach (node; nodes) {
+            auto child = syntax.get(node, null);
+            if (child is null) return null;
+            children ~= child;
+        }
+        return SyntaxNode.record(label, [SyntaxField("children", SyntaxNode.array(children))]);
+    }
+
+    private SyntaxNode syntaxRepeat(Node node, SyntaxNode op) {
+        auto child = syntax.get(node, null);
+        if (child is null) return null;
+        return SyntaxNode.record("re.Repeat", [SyntaxField("child", child), SyntaxField("op", op)]);
+    }
+
+    private static SyntaxNode syntaxCount(string lower, string upper, bool comma) {
+        if (!comma) return SyntaxNode.token("Expr_DecInt", lower);
+        SyntaxField[] fields;
+        if (lower.length) fields ~= SyntaxField("left", SyntaxNode.token("Expr_DecInt", lower));
+        fields ~= [SyntaxField("lower", SyntaxNode.leaf(lower)), SyntaxField("upper", SyntaxNode.leaf(upper))];
+        if (upper.length) fields ~= SyntaxField("right", SyntaxNode.token("Expr_DecInt", upper));
+        return SyntaxNode.record("re_repeat.Range", fields);
+    }
+
+    private static SyntaxNode syntaxPrimitive(string spelling, string tokenId, string regexId) {
+        return SyntaxNode.record("re.Primitive", [
+            SyntaxField("blame_tok", SyntaxNode.token(tokenId, spelling)),
+            SyntaxField("id", SyntaxNode.leaf(regexId)),
+        ]);
+    }
+
+    private static SyntaxNode syntaxSplice(string spelling, string tokenId, string name, bool inClass = false) {
+        return SyntaxNode.record(inClass ? "class_literal_term.Splice" : "re.Splice", [
+            SyntaxField("name", SyntaxNode.token(tokenId, spelling)),
+            SyntaxField("var_name", SyntaxNode.leaf(name)),
+        ]);
+    }
+
+    private static SyntaxNode syntaxClassName(string name, bool negated) {
+        const perl = name == "d" || name == "w" || name == "s" || name == "word";
+        SyntaxField[] fields;
+        if (negated) fields ~= SyntaxField("negated", SyntaxNode.token("Expr_Bang", "!"));
+        fields ~= SyntaxField("name", SyntaxNode.leaf(name == "word" ? "w" : name));
+        return SyntaxNode.record(perl ? "PerlClass" : "PosixClass", fields);
+    }
+
+    private SyntaxNode syntaxGroup(Node child, bool capture, string captureName = "", string conversion = "") {
+        auto childSyntax = syntax.get(child, null);
+        if (childSyntax is null) return null;
+        auto fields = [SyntaxField("child", childSyntax)];
+        if (captureName.length) fields ~= SyntaxField("name", SyntaxNode.token("Expr_Name", captureName));
+        if (conversion.length) fields ~= SyntaxField("func_name", SyntaxNode.token("Expr_Name", conversion));
+        return SyntaxNode.record(capture ? "re.Capture" : "re.Group", fields);
+    }
+
+    private static SyntaxNode syntaxQuoteStart(string raw) {
+        bool prefixed = raw[0] != '\'';
+        auto prefix = prefixed ? raw[0 .. 1] : "";
+        bool triple = raw[prefix.length .. $].startsWith("'''");
+        auto quotes = triple ? "'''" : "'";
+        // Prefixes identify the different raw, Unicode and byte modes.
+        auto mode = prefix == "r" ? "R" : prefix == "u" ? "U" : prefix == "b" ? "B" : "";
+        return SyntaxNode.token("Left_" ~ mode ~ (triple ? "T" : "") ~ "SingleQuote", prefix ~ quotes);
+    }
+
+    private static SyntaxNode syntaxQuoted(string raw, string decoded) {
+        if (raw[0] == '\'' && !raw.startsWith("'''")) return SyntaxNode.group("SQ", [SyntaxNode.leaf(decoded)]);
+        return SyntaxNode.record("SingleQuoted", [
+            SyntaxField("left", syntaxQuoteStart(raw)),
+            SyntaxField("sval", SyntaxNode.leaf(decoded)),
+            SyntaxField("right", SyntaxNode.token("Right_SingleQuote", "'")),
+        ]);
+    }
+
+    private static SyntaxNode syntaxCharToken(string raw) {
+        if (raw.startsWith("\\u{")) return SyntaxNode.token("Char_UBraced", raw);
+        if (raw.startsWith("\\y")) return SyntaxNode.token("Char_YHex", raw);
+        if (raw.startsWith("\\x")) return SyntaxNode.token("Char_Hex", raw);
+        if (raw.length == 2 && raw[0] == '\\' && "\\\"'nrt".indexOf(raw[1]) >= 0)
+            return SyntaxNode.token("Char_OneChar", raw);
+        return null;
+    }
+
+    private static SyntaxNode syntaxLiteral(string raw, string decoded) {
+        auto blame = syntaxCharToken(raw);
+        if (blame is null) return null;
+        return SyntaxNode.record("re.LiteralChars", [
+            SyntaxField("blame_tok", blame),
+            SyntaxField("s", SyntaxNode.leaf(decoded)),
+        ]);
+    }
+
+    private static SyntaxNode syntaxCharCode(Token term, string raw) {
+        auto text = term.text;
+        const unicode = term.kind == TokenKind.charValue && raw.startsWith("\\u{");
+        if (text.length != 1 && !unicode) return null;
+        SyntaxNode blame;
+        if (term.kind == TokenKind.charValue) blame = syntaxCharToken(raw);
+        else if (term.kind == TokenKind.stringValue) blame = syntaxQuoteStart(raw);
+        else blame = SyntaxNode.token(term.kind == TokenKind.integer ? "Expr_DecInt" : "Expr_Name", raw);
+        if (blame is null) return null;
+        const code = unicode ? cast(uint)text.byDchar.front : cast(uint)cast(ubyte)text[0];
+        return SyntaxNode.record("CharCode", [
+            SyntaxField("blame_tok", blame),
+            SyntaxField("i", SyntaxNode.leaf(to!string(code))),
+            SyntaxField("u_braced", SyntaxNode.leaf(unicode ? "T" : "F")),
+        ]);
+    }
+
+    private static SyntaxNode syntaxCharRange(Token start, string startRaw, Token end, string endRaw) {
+        auto first = syntaxCharCode(start, startRaw);
+        auto last = syntaxCharCode(end, endRaw);
+        if (first is null || last is null) return null;
+        return SyntaxNode.record("CharRange", [SyntaxField("start", first), SyntaxField("end", last)]);
+    }
+
+    private SyntaxNode syntaxCharClass(Node node) {
+        SyntaxNode[] terms;
+        foreach (term; node.children) {
+            auto result = syntax.get(term, null);
+            if (result is null) return null;
+            terms ~= result;
+        }
+        return SyntaxNode.record("re.CharClassLiteral", [
+            SyntaxField("negated", SyntaxNode.leaf(node.negated ? "T" : "F")),
+            SyntaxField("terms", SyntaxNode.array(terms)),
+        ]);
     }
 
     private bool atomStart() {
@@ -347,7 +509,8 @@ private class EggexParser {
             if (!atomStart()) throw new ParseError("Expected alternative in Eggex");
             alternatives ~= sequence();
         }
-        return alternatives.length == 1 ? alternatives[0] : new Node(NodeKind.alternate, "", alternatives);
+        if (alternatives.length == 1) return alternatives[0];
+        return recordSyntax(new Node(NodeKind.alternate, "", alternatives), syntaxChildren("re.Alt", alternatives));
     }
 
     private Node sequence() {
@@ -359,8 +522,11 @@ private class EggexParser {
             if (token.kind == TokenKind.plus || token.kind == TokenKind.star ||
                     token.kind == TokenKind.question) {
                 auto operation = token.text;
+                auto id = token.kind == TokenKind.plus ? "Arith_Plus" :
+                    token.kind == TokenKind.star ? "Arith_Star" : "Arith_QMark";
                 advance();
-                node = new Node(NodeKind.repeat, operation, [node]);
+                node = recordSyntax(new Node(NodeKind.repeat, operation, [node]),
+                    syntaxRepeat(node, SyntaxNode.token(id, operation)));
             } else if (token.kind == TokenKind.leftBrace) {
                 advance();
                 string lowerBound, upperBound;
@@ -373,39 +539,59 @@ private class EggexParser {
                 if (lowerBound.length == 0 && upperBound.length == 0)
                     throw new ParseError("Expected repeat count in Eggex");
                 require(TokenKind.rightBrace);
-                node = new Node(NodeKind.repeat, "{" ~ lowerBound ~
-                    (comma ? "," ~ upperBound : "") ~ "}", [node]);
+                node = recordSyntax(new Node(NodeKind.repeat, "{" ~ lowerBound ~
+                    (comma ? "," ~ upperBound : "") ~ "}", [node]),
+                    syntaxRepeat(node, syntaxCount(lowerBound, upperBound, comma)));
             }
             nodes ~= node;
         }
-        return nodes.length == 1 ? nodes[0] : new Node(NodeKind.sequence, "", nodes);
+        if (nodes.length == 1) return nodes[0];
+        return recordSyntax(new Node(NodeKind.sequence, "", nodes),
+            nodes.length ? syntaxChildren("re.Seq", nodes) : null);
     }
 
     private Node atom() {
         auto kind = token.kind;
         auto text = token.text;
+        const end = lexer.offset;
+        auto raw = retainSyntax ? source[token.offset .. end] : "";
         advance();
-        if (kind == TokenKind.stringValue || kind == TokenKind.charValue)
-            return new Node(NodeKind.literal, text);
-        if (kind == TokenKind.dot || kind == TokenKind.caret || kind == TokenKind.dollar)
-            return new Node(NodeKind.primitive, text);
+        if (kind == TokenKind.stringValue)
+            return recordSyntax(new Node(NodeKind.literal, text), syntaxQuoted(raw, text));
+        if (kind == TokenKind.charValue)
+            return recordSyntax(new Node(NodeKind.literal, text), syntaxLiteral(raw, text));
+        if (kind == TokenKind.dot || kind == TokenKind.caret || kind == TokenKind.dollar) {
+            auto tokenId = kind == TokenKind.dot ? "Expr_Dot" : kind == TokenKind.caret ? "Arith_Caret" : "Expr_Dollar";
+            auto regexId = kind == TokenKind.dot ? "Eggex_Dot" : kind == TokenKind.caret ? "Eggex_Start" : "Eggex_End";
+            return recordSyntax(new Node(NodeKind.primitive, text), syntaxPrimitive(text, tokenId, regexId));
+        }
         if (kind == TokenKind.percent) {
+            auto symbolOffset = token.offset;
             auto symbol = name();
             if (symbol != "start" && symbol != "end") throw new ParseError("Invalid Eggex symbol");
-            return new Node(NodeKind.primitive, symbol == "start" ? "^" : "$");
+            const isStart = symbol == "start";
+            return recordSyntax(new Node(NodeKind.primitive, isStart ? "^" : "$"),
+                symbolOffset == end
+                    ? syntaxPrimitive("%" ~ symbol, "Expr_Symbol", isStart ? "Eggex_Start" : "Eggex_End") : null);
         }
-        if (kind == TokenKind.at) return new Node(NodeKind.splice, name());
+        if (kind == TokenKind.at) {
+            auto variable = name();
+            return recordSyntax(new Node(NodeKind.splice, variable), syntaxSplice("@", "Expr_At", variable));
+        }
         if (kind == TokenKind.name) {
-            if (text == "dot") return new Node(NodeKind.primitive, ".");
+            if (text == "dot")
+                return recordSyntax(new Node(NodeKind.primitive, "."), syntaxPrimitive(text, "Expr_Name", "Eggex_Dot"));
             auto cls = posixClass(text);
-            if (cls.length) return new Node(NodeKind.primitive, "[" ~ cls ~ "]");
-            if (text[0] >= 'A' && text[0] <= 'Z') return new Node(NodeKind.splice, text);
+            if (cls.length)
+                return recordSyntax(new Node(NodeKind.primitive, "[" ~ cls ~ "]"), syntaxClassName(text, false));
+            if (text[0] >= 'A' && text[0] <= 'Z')
+                return recordSyntax(new Node(NodeKind.splice, text), syntaxSplice(text, "Expr_Name", text));
             throw new ParseError("Not an Eggex character class: " ~ text);
         }
         if (kind == TokenKind.leftParen) {
             auto child = regex();
             require(TokenKind.rightParen);
-            return new Node(NodeKind.group, "", [child]);
+            return recordSyntax(new Node(NodeKind.group, "", [child]), syntaxGroup(child, false));
         }
         if (kind == TokenKind.less) {
             if (name() != "capture") throw new ParseError("Expected capture in Eggex");
@@ -413,14 +599,15 @@ private class EggexParser {
             if (isName() && token.text == "as") { advance(); group.name = name(); }
             if (token.kind == TokenKind.colon) { advance(); group.conversion = name(); }
             require(TokenKind.greater);
-            return group;
+            return recordSyntax(group, syntaxGroup(group.children[0], true, group.name, group.conversion));
         }
         if (kind == TokenKind.leftBracket) return charClass(false);
         if (kind == TokenKind.bang) {
             if (token.kind == TokenKind.leftBracket) { advance(); return charClass(true); }
-            auto cls = posixClass(name());
+            auto spelling = name();
+            auto cls = posixClass(spelling);
             if (cls.length == 0) throw new ParseError("Cannot negate this Eggex symbol");
-            return new Node(NodeKind.primitive, "[^" ~ cls ~ "]");
+            return recordSyntax(new Node(NodeKind.primitive, "[^" ~ cls ~ "]"), syntaxClassName(spelling, true));
         }
         throw new ParseError("Invalid Eggex atom");
     }
@@ -431,7 +618,9 @@ private class EggexParser {
         while (token.kind != TokenKind.rightBracket) {
             if (token.kind == TokenKind.at) {
                 advance();
-                result.children ~= new Node(NodeKind.splice, name());
+                auto variable = name();
+                result.children ~= recordSyntax(new Node(NodeKind.splice, variable),
+                    syntaxSplice(variable, "Expr_Name", variable, true));
                 continue;
             }
             bool negate = token.kind == TokenKind.bang;
@@ -439,6 +628,8 @@ private class EggexParser {
             auto kind = token.kind;
             auto text = token.text;
             auto tokenOffset = token.offset;
+            auto first = token;
+            auto firstRaw = retainSyntax ? source[tokenOffset .. lexer.offset] : "";
             if (kind != TokenKind.name && kind != TokenKind.integer &&
                     kind != TokenKind.stringValue && kind != TokenKind.charValue)
                 throw new ParseError("Invalid Eggex character class term");
@@ -447,7 +638,7 @@ private class EggexParser {
             if (cls.length) {
                 auto term = new Node(NodeKind.primitive, cls);
                 term.negated = negate;
-                result.children ~= term;
+                result.children ~= recordSyntax(term, syntaxClassName(text, negate));
                 continue;
             }
             if (negate) throw new ParseError("Cannot negate a character");
@@ -462,6 +653,7 @@ private class EggexParser {
                 if (text.byDchar.walkLength != 1) throw new ParseError("Range endpoint must be one character");
                 advance();
                 auto end = token;
+                auto endRaw = retainSyntax ? source[end.offset .. lexer.offset] : "";
                 if ((end.kind != TokenKind.name && end.kind != TokenKind.integer &&
                         end.kind != TokenKind.stringValue && end.kind != TokenKind.charValue) ||
                         end.text.byDchar.walkLength != 1)
@@ -470,14 +662,39 @@ private class EggexParser {
                 auto endTerm = new Node(NodeKind.literal, end.text);
                 endTerm.characterLiteral = end.kind == TokenKind.charValue;
                 endTerm.unicodeCharacter = endTerm.characterLiteral && source[end.offset .. end.offset + 2] == "\\u";
-                term = new Node(NodeKind.sequence, "", [term, endTerm]);
-            }
+                term = recordSyntax(new Node(NodeKind.sequence, "", [term, endTerm]),
+                    syntaxCharRange(first, firstRaw, end, endRaw));
+            } else recordSyntax(term, kind == TokenKind.stringValue ? syntaxQuoted(firstRaw, text) :
+                syntaxCharCode(first, firstRaw));
             result.children ~= term;
         }
         if (!result.children.length) throw new ParseError("Empty Eggex character class");
         advance();
-        return result;
+        return recordSyntax(result, syntaxCharClass(result));
     }
 }
 
-Eggex parseEggex(string source, ShellOptions options = null) { return (new EggexParser(source, options)).parse(); }
+Eggex parseEggex(string source, ShellOptions options = null) {
+    return (new EggexParser(source, options)).parse(null, null);
+}
+
+package Eggex parseEggex(string source, ShellOptions options, SyntaxNode* syntax, SyntaxNode left = null) {
+    return (new EggexParser(source, options)).parse(syntax, left);
+}
+
+unittest {
+    import yshd.pretty : formatSyntaxTree;
+
+    SyntaxNode tree;
+    auto slash = SyntaxNode.token("Arith_Slash", "/");
+    parseEggex(`/ dot* ('.cc' | '.h') ; reg_newline i /`, null, &tree, slash);
+    assert(tree.fields[0].value is slash && slash.trackIdentity);
+    assert(formatSyntaxTree(tree, 1024) ==
+        `(Eggex left:<Arith_Slash /> regex:(re.Seq children:[(re.Repeat child:(re.Primitive blame_tok:<Expr_Name dot> id:Eggex_Dot) op:<Arith_Star "*">) (re.Group child:(re.Alt children:[(SQ .cc) (SQ .h)]))]) flags:[(EggexFlag negated:F flag:<Expr_Name reg_newline>) (EggexFlag negated:F flag:<Expr_Name i>)] canonical_flags:in)`);
+
+    parseEggex(`/ [a-z word] {2,4} <capture @X %end as matched: Int> /`, null, &tree);
+    auto rendered = formatSyntaxTree(tree, 1024);
+    assert(rendered.indexOf(`(CharRange start:(CharCode blame_tok:<Expr_Name a> i:97 u_braced:F) end:(CharCode blame_tok:<Expr_Name z> i:122 u_braced:F)) (PerlClass name:w)`) >= 0);
+    assert(rendered.indexOf(`op:(re_repeat.Range left:<Expr_DecInt 2> lower:2 upper:4 right:<Expr_DecInt 4>)`) >= 0);
+    assert(rendered.indexOf(`(re.Capture child:(re.Seq children:[(re.Splice name:<Expr_At "@"> var_name:X) (re.Primitive blame_tok:<Expr_Symbol "%end"> id:Eggex_End)]) name:<Expr_Name matched> func_name:<Expr_Name Int>)`) >= 0);
+}

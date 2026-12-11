@@ -203,10 +203,16 @@ private class ArithmeticParser {
     }
     Node[2] slice() {
         Node[2] result;
-        result[0] = !token.text.length || token.text == ":" ? new Node(Kind.word, "0") : expression(0);
+        if (!token.text.length || token.text == ":") {
+            result[0] = new Node(Kind.word, "0");
+            result[0].empty = true;
+        } else result[0] = expression(0);
         if (token.text == ":") {
             advance();
-            result[1] = !token.text.length ? new Node(Kind.word, "0") : expression(0);
+            if (!token.text.length) {
+                result[1] = new Node(Kind.word, "0");
+                result[1].empty = true;
+            } else result[1] = expression(0);
         }
         require("");
         return result;
