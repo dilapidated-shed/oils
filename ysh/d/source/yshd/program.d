@@ -1071,12 +1071,7 @@ class ProgramParser {
     private ptrdiff_t lastQuoteOffset_ = -2;
     private ptrdiff_t lastDollarOffset_ = -2;
     private ptrdiff_t lastBraceRangeStart_ = -2;
-    private ptrdiff_t lastPipeAmpOffset_ = -2;
-    private size_t pipeAmpLineEnd_;
-    private bool pipeAmpAfterSibling_;
-    private ptrdiff_t lastHereDocumentOffset_ = -2;
-    private size_t hereDocumentLineEnd_;
-    private bool hereDocumentAfterSibling_;
+    private ptrdiff_t lastSiblingSeparatorOffset_ = -2;
     private bool validateAllLogicalLines_;
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
@@ -1570,7 +1565,14 @@ class ProgramParser {
     private size_t parseLogicalLine() {
         do {
             parseStatement();
-            while (current_.kind == TokenKind.semicolon) advance();
+            if (current_.kind == TokenKind.semicolon) {
+                advance();
+                if (current_.kind == TokenKind.semicolon) {
+                    auto error = new ParseError("Invalid word while parsing command");
+                    error.locate(source_, current_.offset);
+                    throw error;
+                }
+            }
         } while (current_.kind != TokenKind.newline && current_.kind != TokenKind.eof);
         return current_.offset;
     }
@@ -1624,40 +1626,52 @@ class ProgramParser {
         return (strictJoin && lastQuoteOffset_ > nextLine) || (strictDollar && lastDollarOffset_ > nextLine);
     }
 
-    private bool pipeAmpOnLine(size_t start) {
-        // Parse the complete logical line before any semicolon sibling can
-        // run, just as the reference does for a malformed pipeline.
-        if (lastPipeAmpOffset_ == -2) lastPipeAmpOffset_ = source_.lastIndexOf("|&");
-        if (cast(ptrdiff_t)start > lastPipeAmpOffset_) return false;
-        if (start < pipeAmpLineEnd_) return pipeAmpAfterSibling_;
-        auto line = source_[start .. $];
-        const newline = line.indexOf('\n');
-        if (newline >= 0) line = line[0 .. newline];
-        pipeAmpLineEnd_ = start + line.length;
-        const sibling = line.indexOf(';');
-        pipeAmpAfterSibling_ = sibling >= 0 && line[sibling + 1 .. $].indexOf("|&") >= 0;
-        return pipeAmpAfterSibling_;
+    // Skip only a quote whose delimiter is unambiguous and on this line.
+    private static size_t plainSingleLineQuoteLength(string source) {
+        const quote = source[0];
+        if (source.length >= 3 && source[1] == quote && source[2] == quote) return 0;
+        foreach (offset, ch; source[1 .. $]) {
+            if (ch == quote) return offset + 2;
+            if (ch == '\n' || ch == '\0' ||
+                    (quote == '"' && (ch == '\\' || ch == '$' || ch == '`'))) break;
+        }
+        return 0;
     }
 
-    private bool hereDocumentAfterSibling(size_t start) {
-        if (lastHereDocumentOffset_ == -2) lastHereDocumentOffset_ = source_.lastIndexOf("<<");
-        if (cast(ptrdiff_t)start > lastHereDocumentOffset_) return false;
-        if (start < hereDocumentLineEnd_) return hereDocumentAfterSibling_;
-        auto line = source_[start .. $];
-        const newline = line.indexOf('\n');
-        if (newline >= 0) line = line[0 .. newline];
-        hereDocumentLineEnd_ = start + line.length;
-        hereDocumentAfterSibling_ = false;
-        const sibling = line.indexOf(';');
-        if (sibling < 0) return false;
-        line = line[sibling + 1 .. $];
-        for (auto shift = line.indexOf("<<"); shift >= 0; shift = line.indexOf("<<")) {
-            auto next = cast(size_t)shift + 2;
-            if (next == line.length || line[next] != '<') {
-                hereDocumentAfterSibling_ = true;
+    // Search only for bytes that can require the real parser. Quoting,
+    // continuation and compound commands may hide a physical newline.
+    private bool sameLineSiblingPossible(size_t start) {
+        if (lastSiblingSeparatorOffset_ == -2) {
+            import std.algorithm : max;
+            lastSiblingSeparatorOffset_ = max(source_.lastIndexOf(';'), source_.lastIndexOf('&'));
+        }
+        if (cast(ptrdiff_t)start > lastSiblingSeparatorOffset_) return false;
+        if (multiline_) return true;
+        const end = cast(size_t)lastSiblingSeparatorOffset_ + 1;
+        for (size_t offset = start; offset < end; ++offset) {
+            switch (source_[offset]) {
+            case ';': case '&':
+            case '\\': case '`':
+            case '(': case '[': case '{': case '|':
                 return true;
+            case '\'': case '"':
+                if (offset != start && source_[offset - 1] != ' ' && source_[offset - 1] != '\t') return true;
+                const quoteLength = plainSingleLineQuoteLength(source_[offset .. $]);
+                if (!quoteLength) return true;
+                offset += quoteLength - 1;
+                break;
+            case '\xE2':
+                auto suffix = source_[offset .. $];
+                if (suffix.startsWith("⟦") || suffix.startsWith("∧") || suffix.startsWith("∨")) return true;
+                break;
+            case '\n':
+                return current_.kind == TokenKind.ellipsis || current_.kind == TokenKind.ifKeyword ||
+                    current_.kind == TokenKind.forKeyword || current_.kind == TokenKind.whileKeyword ||
+                    current_.kind == TokenKind.caseKeyword || current_.kind == TokenKind.procKeyword ||
+                    current_.kind == TokenKind.funcKeyword || current_.text == "until" ||
+                    current_.text == "function";
+            default: break;
             }
-            line = line[next + 1 .. $]; // A here-string has no delimiter.
         }
         return false;
     }
@@ -1667,27 +1681,33 @@ class ProgramParser {
     private void validateBeforeExecutingLine(bool alwaysValidate) {
         auto start = current_.offset;
         if (start < checkedSyntaxEnd_) return;
-        if (!alwaysValidate && !mayContainSplice(start) && !strictWordLineHasEffects(start) &&
-                !pipeAmpOnLine(start) && !hereDocumentAfterSibling(start)) {
+        if (!alwaysValidate && !sameLineSiblingPossible(start) && !mayContainSplice(start) &&
+                !strictWordLineHasEffects(start)) {
             if (lastBraceRangeStart_ == -2) lastBraceRangeStart_ = lastBraceRangeStart(source_);
             if (cast(ptrdiff_t)start > lastBraceRangeStart_) return;
         }
         auto suffix = source_[start .. $];
+        ProgramParser syntax;
         try {
-            auto syntax = new ProgramParser(suffix, true, returnMode_, false,
+            syntax = new ProgramParser(suffix, true, returnMode_, false,
                 parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_, true,
                 ParameterWordMode.none, false, documentPreview_, hereDocumentPolicy_, captureBoundaries_);
             syntax.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword_;
             checkedSyntaxEnd_ = start + syntax.parseLogicalLine();
-        } catch (ParseError error) {
-            const span = error.sourceSpan;
-            if (span.source.ptr == suffix.ptr) {
-                error.sourceSpan = typeof(error.sourceSpan).init;
-                error.locate(source_, start + span.offset, span.length);
-            }
-            throw error;
         } catch (YshError error) {
-            throw new ParseError(error.msg);
+            auto failure = cast(ParseError)error;
+            if (failure is null) {
+                failure = new ParseError(error.msg);
+                failure.sourceSpan = error.sourceSpan;
+            }
+            const span = error.sourceSpan;
+            if (span.source.ptr >= suffix.ptr && span.source.ptr + span.source.length <= suffix.ptr + suffix.length) {
+                failure.sourceSpan = typeof(span).init;
+                const offset = cast(size_t)(span.source.ptr - source_.ptr) + span.offset;
+                failure.locate(source_, offset, span.length);
+            }
+            failure.locate(source_, start + (syntax is null ? 0 : syntax.current_.offset));
+            throw failure;
         }
     }
 
@@ -11611,6 +11631,25 @@ package string parseHereDocumentDelimiter(string source, ShellOptions options,
         throw error;
     }
     return words[0];
+}
+
+unittest {
+    import std.exception : assertThrown;
+
+    foreach (rejected; [
+            "printf leaked; echo >",
+            "printf leaked; [[ -n ]]",
+            "printf leaked; var x = 1 +",
+            "printf leaked; ; echo skipped",
+            "printf leaked \\\n; echo >",
+            "if\n true\nthen printf leaked\nfi; echo >",
+        ]) {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        assertThrown!ParseError(executeProgram("printf 'kept\\n'\n" ~ rejected, mem));
+        output.rewind();
+        assert(output.readln() == "kept\n" && output.readln().length == 0);
+    }
 }
 
 unittest {
