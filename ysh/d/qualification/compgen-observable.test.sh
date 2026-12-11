@@ -94,3 +94,47 @@ compgen -f absent-directory/no-match
 ## stdout-json: ""
 ## stderr-json: ""
 ## status: 1
+
+#### completion resolves alias chains while preserving the typed command
+suggest() {
+  COMPREPLY=("$1:$2:$3:${COMP_ARGV[0]}")
+}
+complete -F suggest printf
+alias first='printf' second='first' compound='echo unused; second'
+compexport -c 'compound part'
+complete -W direct compound
+compexport -c 'compound dir'
+complete -D -W fallback
+compexport -c "'first' fall"
+## STDOUT:
+"compound printf:part:compound:compound "
+"compound direct "
+"'first' fallback "
+## END
+## stderr-json: ""
+## status: 0
+
+#### completion does not evaluate alias bodies
+alias dynamic='$(printf unexpected > witness; printf echo)'
+complete -D -W fallback
+compexport -c 'dynamic fall'
+test ! -e witness
+## stdout: "dynamic fallback "
+## stderr-json: ""
+## status: 0
+
+#### tilde and explicit user actions enumerate the current account
+account=$(id -un)
+compgen -A user -- "$account" | grep -Fxq -- "$account"
+printf 'named-action=%s\n' "$?"
+compgen -u -- "$account" | grep -Fxq -- "$account"
+printf 'short-action=%s\n' "$?"
+compexport -c "echo ~$account" | grep -Fxq -- "\"echo ~$account/\""
+printf 'tilde=%s\n' "$?"
+## STDOUT:
+named-action=0
+short-action=0
+tilde=0
+## END
+## stderr-json: ""
+## status: 0

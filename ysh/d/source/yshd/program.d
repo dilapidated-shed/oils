@@ -8,7 +8,7 @@ import std.file : FileException, chdir, read;
 import std.exception : ErrnoException;
 import std.format : format;
 import std.stdio : File;
-import std.string : indexOf, join, strip, startsWith;
+import std.string : indexOf, join, lastIndexOf, strip, startsWith;
 
 import yshd.command : Mutation, VarDecl, executeMutation, executeVarDecl;
 import yshd.command_lookup : BuiltinKind, builtinKind, hasProcedure,
@@ -25,7 +25,7 @@ import yshd.io_ysh : WriteEncoding, encodeDataValue, renderEcho,
 import yshd.io_stream : openNoclobberOutput, openReadWriteRedirect;
 import yshd.pretty : prettyValue, prettyCell, asdlValue, terminalWidth, formatSyntaxTree;
 import yshd.syntax_tree : SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList, syntaxOperators,
-    syntaxSentence, syntaxWord;
+    syntaxSentence, syntaxWord, syntaxHereDocumentInput, syntaxRedirectedCommand;
 import yshd.lexer : LexError, Lexer, Token, TokenKind, HereDocument, HereDocumentPreview, readBacktickCommand,
     HereDocumentPolicy, ExpressionHereDocumentError, expressionHereDocument, missingHereDocument, ParameterWordMode,
     isRedirectOperator;
@@ -1004,7 +1004,7 @@ class ProgramParser {
     private bool fixedSpliceSyntax_;
     private bool spliceSearchInitialized_;
     private ptrdiff_t lastAtOffset_;
-    private size_t checkedSpliceEnd_;
+    private size_t checkedSyntaxEnd_;
     private bool validateAllLogicalLines_;
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
@@ -1229,17 +1229,29 @@ class ProgramParser {
         } else validateExpression(source);
     }
 
+    private bool quotedLineHasEffects(size_t start) {
+        if (parserOptions_ is null || !parserOptions_.get("no_parse_word_join")) return false;
+        auto line = source_[start .. $];
+        auto newline = line.indexOf('\n');
+        if (newline >= 0) line = line[0 .. newline];
+        if (line.indexOf('\'') < 0 && line.indexOf('"') < 0) return false;
+        foreach (prefix; [";", "$(", "`", "<(", ">("]) if (line.indexOf(prefix) >= 0) return true;
+        return false;
+    }
+
     // Syntax errors belong to the same logical line as earlier sibling
     // commands. Keep the source suffix intact for continuations and here docs.
     private void validateBeforeExecutingLine(bool alwaysValidate) {
         auto start = current_.offset;
-        if (start < checkedSpliceEnd_ || (!alwaysValidate && !mayContainSplice(start))) return;
+        if (start < checkedSyntaxEnd_ ||
+                (!alwaysValidate && !mayContainSplice(start) && !quotedLineHasEffects(start))) return;
         auto suffix = source_[start .. $];
         try {
             auto syntax = new ProgramParser(suffix, true, returnMode_, false,
-                parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
+                parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_, true,
+                ParameterWordMode.none, false, documentPreview_, hereDocumentPolicy_, captureBoundaries_);
             syntax.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword_;
-            checkedSpliceEnd_ = start + syntax.parseLogicalLine();
+            checkedSyntaxEnd_ = start + syntax.parseLogicalLine();
         } catch (ParseError error) {
             const span = error.sourceSpan;
             if (span.source.ptr == suffix.ptr) {
@@ -2528,6 +2540,7 @@ class ProgramParser {
             bool moveDescriptor;
         }
         Redirection[] redirects;
+        SyntaxNode[] redirectSyntax;
         bool leadingRedirect;
         string commandSource;
         SourceGap[] sourceGaps;
@@ -2595,6 +2608,12 @@ class ProgramParser {
                         throw error;
                     }
                 }
+                if (retainSyntaxTree_) {
+                    const spelling = document.stripTabs ? "<<-" : "<<";
+                    auto argument = syntaxHereRedirectArgument(statementSource, token.offset + spelling.length,
+                        *document);
+                    redirectSyntax ~= syntaxRedirect(spelling, descriptor, descriptorVariable, argument);
+                }
                 redirects ~= Redirection(descriptor, kind, false, document.body, true, !document.quoted,
                     false, descriptorVariable);
                 continue;
@@ -2607,6 +2626,7 @@ class ProgramParser {
                 false, documentPreview_, hereDocumentPolicy_);
             const fileOnly = needsRedirectPath(kind);
             bool duplicate = !fileOnly && kind != TokenKind.clobber && operandParser.current_.kind == TokenKind.amp;
+            const joinedDuplicate = duplicate && operandParser.current_.offset == 0;
             if (duplicate) operandParser.advance();
             auto rawStart = operandStart + operandParser.current_.offset;
             const operandLength = duplicate
@@ -2621,9 +2641,20 @@ class ProgramParser {
             }
             size_t wordEnd;
             auto trackCompletion = historyTrail_ !is null && historyTrail_.completing;
+            BraceWordPart[] syntaxParts;
             auto parts = operandParser.readCommandWord(null, false, WordUse.argument, true,
-                trackCompletion ? &wordEnd : null);
+                trackCompletion ? &wordEnd : null, retainSyntaxTree_ ? &syntaxParts : null);
             if (parts.length != 1) throw new YshError("redirect requires exactly one operand");
+            if (retainSyntaxTree_) {
+                auto argument = duplicate && !joinedDuplicate ? null : syntaxWord(syntaxParts);
+                if (argument !is null && kind == TokenKind.tripleLess)
+                    argument = SyntaxNode.record("redir_param.HereWord", [
+                        SyntaxField("w", argument),
+                        SyntaxField("is_multiline", SyntaxNode.leaf(operandParser.lastWordTriple_ ? "T" : "F")),
+                    ]);
+                redirectSyntax ~= syntaxRedirect(joinedDuplicate ? token.text ~ "&" : token.text,
+                    descriptor, descriptorVariable, argument);
+            }
             auto end = operandStart + operandParser.current_.offset;
             if (trackCompletion && !duplicate && kind != TokenKind.tripleLess) {
                 historyTrail_.redirectPath = historyWordSpan(statementStart + rawStart,
@@ -2648,7 +2679,17 @@ class ProgramParser {
         if (redirectedCommand !is null) *redirectedCommand = commandSource;
 
         if (syntaxOnly_) {
-            if (strip(commandSource).length) {
+            if (retainSyntaxTree_) {
+                SyntaxNode child;
+                if (strip(commandSource).length) {
+                    SyntaxNode[] children;
+                    .parseProgram(commandSource, returnMode_, parserOptions_, variableChecker_, attributeScope_, multiline_,
+                        leadingRedirect, &spliceSyntax_, documentPreview_, hereDocumentPolicy_, null, &children);
+                    if (children.length == 1) child = children[0];
+                } else child = SyntaxNode.group("command.NoOp", []);
+                auto tree = syntaxRedirectedCommand(child, redirectSyntax);
+                if (tree !is null) syntaxCommands_ ~= tree;
+            } else if (strip(commandSource).length) {
                 if (historyTrail_ !is null) parseHistoryFragment(commandSource, statementStart, returnMode_,
                     attributeScope_, multiline_, leadingRedirect);
                 else .parseProgram(commandSource, returnMode_, parserOptions_, variableChecker_, attributeScope_, multiline_,
@@ -2888,6 +2929,57 @@ class ProgramParser {
 
         consumeStatement();
         return true;
+    }
+
+    private SyntaxNode syntaxHereRedirectArgument(string source, size_t wordStart, const HereDocument document) {
+        auto parser = new ProgramParser(source[wordStart .. document.wordEnd], true, returnMode_, false,
+            parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
+        BraceWordPart[] parts;
+        parser.readCommandWord(null, false, WordUse.argument, true, null, &parts);
+        auto delimiter = syntaxWord(parts);
+        const strictBackslash = parserOptions_ !is null && parserOptions_.get("no_parse_backslash");
+        auto input = syntaxHereDocumentInput(document.body, document.quoted, strictBackslash);
+        if (delimiter is null || input is null) return null;
+
+        auto fields = [SyntaxField("here_begin", delimiter)];
+        if (document.endOffset > document.bodyStart) {
+            auto consumed = source[document.bodyStart .. document.endOffset];
+            const contentEnd = consumed.length - (consumed[$ - 1] == '\n');
+            const lastLine = consumed[0 .. contentEnd].lastIndexOf('\n');
+            auto terminator = consumed[cast(size_t)(lastLine + 1) .. $];
+            while (document.stripTabs && terminator.startsWith("\t")) terminator = terminator[1 .. $];
+            fields ~= SyntaxField("here_end_tok", SyntaxNode.token("Undefined_Tok", terminator));
+        }
+        fields ~= SyntaxField("stdin_parts", input);
+        return SyntaxNode.record("redir_param.HereDoc", fields);
+    }
+
+    private static SyntaxNode syntaxRedirect(string spelling, int descriptor, string variable, SyntaxNode argument) {
+        if (argument is null) return null;
+        string id;
+        switch (spelling) {
+        case "<": id = "Redir_Less"; break;
+        case ">": id = "Redir_Great"; break;
+        case "<<": id = "Redir_DLess"; break;
+        case "<<-": id = "Redir_DLessDash"; break;
+        case "<<<": id = "Redir_TLess"; break;
+        case ">>": id = "Redir_DGreat"; break;
+        case ">&": id = "Redir_GreatAnd"; break;
+        case "<&": id = "Redir_LessAnd"; break;
+        case "<>": id = "Redir_LessGreat"; break;
+        case ">|": id = "Redir_Clobber"; break;
+        case "&>": id = "Redir_AndGreat"; break;
+        case "&>>": id = "Redir_AndDGreat"; break;
+        default: return null;
+        }
+        auto location = variable.length
+            ? SyntaxNode.record("redir_loc.VarName", [SyntaxField("name", SyntaxNode.leaf(variable))])
+            : SyntaxNode.record("redir_loc.Fd", [SyntaxField("fd", SyntaxNode.leaf(to!string(descriptor)))]);
+        return SyntaxNode.record("Redir", [
+            SyntaxField("op", SyntaxNode.token(id, spelling)),
+            SyntaxField("loc", location),
+            SyntaxField("arg", argument),
+        ]);
     }
 
     private void consumeStatement() {
@@ -4940,8 +5032,9 @@ class ProgramParser {
         case "variable": return CompletionAction.variable;
         case "export": return CompletionAction.exported;
         case "function": return CompletionAction.procedure;
+        case "user": return CompletionAction.user;
         case "alias", "binding", "helptopic", "job",
-                "keyword", "setopt", "shopt", "signal", "stopped", "user":
+                "keyword", "setopt", "shopt", "signal", "stopped":
             throw new YshError("Untranslated compgen action: " ~ name);
         default: throw new UsageError("compgen: invalid action " ~ name);
         }
@@ -4989,8 +5082,9 @@ class ProgramParser {
                 case 'd': actions ~= CompletionAction.directory; break;
                 case 'e': actions ~= CompletionAction.exported; break;
                 case 'f': actions ~= CompletionAction.file; break;
+                case 'u': actions ~= CompletionAction.user; break;
                 case 'v': actions ~= CompletionAction.variable; break;
-                case 'F', 'C', 'X', 'a', 'j', 'k', 'u':
+                case 'F', 'C', 'X', 'a', 'j', 'k':
                     throw new YshError("Untranslated compgen flag: -" ~ flag);
                 default: throw new UsageError("compgen: invalid flag -" ~ flag);
                 }
@@ -5160,15 +5254,13 @@ class ProgramParser {
         return command[cast(size_t)(command.lastIndexOf('/') + 1) .. $];
     }
 
-    private static CompletionSpec completionSpecFor(string[] argv, Memory mem) {
-        if (argv.length == 1) return mem.completionSpecs.get("__first", null);
-        auto spec = mem.completionSpecs.get(argv[0], null);
-        if (spec is null) spec = mem.completionSpecs.get(completionBaseName(argv[0]), null);
-        return spec is null ? mem.completionSpecs.get("__fallback", null) : spec;
+    private static CompletionSpec namedCompletionSpec(string command, Memory mem) {
+        auto spec = mem.completionSpecs.get(command, null);
+        return spec is null ? mem.completionSpecs.get(completionBaseName(command), null) : spec;
     }
 
-    private string[] runCompletionFunction(YshProc proc, string[] argv, string line, size_t cursor, Memory mem,
-            out bool retry) {
+    private string[] runCompletionFunction(YshProc proc, string command, string[] argv, string line,
+            size_t cursor, Memory mem, out bool retry) {
         import yshd.completion : completionLegacyWords;
         auto legacyWords = completionLegacyWords(argv);
         mem.setGlobal("COMPREPLY", completionArray(null));
@@ -5178,12 +5270,12 @@ class ProgramParser {
         mem.setGlobal("COMP_CWORD", Value.str(to!string(legacyWords.length - 1)));
         mem.setGlobal("COMP_POINT", Value.str(to!string(cursor)));
 
-        auto command = completionBaseName(argv[0]);
-        auto before = mem.completionSpecs.get(command, null);
+        auto name = completionBaseName(command);
+        auto before = mem.completionSpecs.get(name, null);
         try {
-            auto result = proc.invoke([argv[0], argv[$ - 1], argv.length > 1 ? argv[$ - 2] : ""], mem);
+            auto result = proc.invoke([command, argv[$ - 1], argv.length > 1 ? argv[$ - 2] : ""], mem);
             if (result.integerValue == 124) {
-                retry = mem.completionSpecs.get(command, null) !is before;
+                retry = mem.completionSpecs.get(name, null) !is before;
                 return [];
             }
         } catch (Errexit error) {
@@ -5206,7 +5298,7 @@ class ProgramParser {
         return [];
     }
 
-    private auto registeredCompletion(CompletionSpec spec, string[] argv, CompletionRequest request,
+    private auto registeredCompletion(CompletionSpec spec, string command, string[] argv, CompletionRequest request,
             Memory mem, out CompletionOptions options, out bool retry) {
         import yshd.completion : CompletionAction, CompletionCandidate, completionActionCandidates;
         import yshd.pattern : matchesFnmatchPattern;
@@ -5228,7 +5320,7 @@ class ProgramParser {
             auto previous = mem.completionOptions;
             mem.completionOptions = options;
             scope (exit) mem.completionOptions = previous;
-            auto words = runCompletionFunction(spec.callback, argv, request.line, request.end, mem, retry);
+            auto words = runCompletionFunction(spec.callback, command, argv, request.line, request.end, mem, retry);
             if (retry) return matches;
             foreach (word; words)
                 append(CompletionCandidate(word, false, true));
@@ -5250,16 +5342,7 @@ class ProgramParser {
         return matches;
     }
 
-    private string[] completionMatches(CompletionRequest request, Memory mem) {
-        import std.algorithm : all;
-        import std.string : lastIndexOf, representation;
-        import yshd.completion : CompletionCandidate, CompletionAction, completionCommands,
-            completionActionCandidates, quoteCompletion;
-        import yshd.completion_files : completionIsDirectory, completionPaths;
-        // The dummy byte makes the word at the cursor visible to the same
-        // nonexecuting command parser that tracks history word positions.
-        const line = request.line[0 .. request.end];
-        auto source = line ~ "x";
+    private static HistoryWordTrail completionTrail(string source, Memory mem) {
         auto trail = new HistoryWordTrail;
         trail.completing = true;
         try {
@@ -5271,6 +5354,45 @@ class ProgramParser {
             // Incomplete syntax is ordinary here. Retain its successfully
             // parsed completion position.
         }
+        return trail;
+    }
+
+    private string completionAliasTarget(string source, HistoryWordTrail trail, Memory mem) {
+        if (!mem.options.get("expand_aliases")) return null;
+        import std.algorithm : canFind;
+        import std.string : representation;
+        bool[string] expanded;
+        while (trail.words.length) {
+            auto word = trail.words[0];
+            if (word.end == source.length) break;
+            auto raw = source[word.start .. word.end];
+            auto definition = raw in mem.aliases;
+            if (definition is null || raw in expanded) break;
+            if (raw.representation.canFind!(ch => "'\"\\$`".indexOf(cast(char)ch) >= 0)) break;
+            expanded[raw] = true;
+            // Reparse the alias with the untouched arguments and completion
+            // byte. No commands or substitutions in the alias are run.
+            source = *definition ~ " " ~ source[word.end .. $];
+            trail = completionTrail(source, mem);
+        }
+        if (!expanded.length || !trail.words.length) return null;
+        auto word = trail.words[0];
+        auto end = word.end == source.length ? word.end - 1 : word.end;
+        return completionWord(source[word.start .. end], mem);
+    }
+
+    private string[] completionMatches(CompletionRequest request, Memory mem) {
+        import std.algorithm : all;
+        import std.string : lastIndexOf, representation;
+        import yshd.completion : CompletionCandidate, CompletionAction, completionCommands,
+            completionActionCandidates, completionUserNames, quoteCompletion;
+        import yshd.completion_files : completionIsDirectory, completionPaths;
+        import yshd.tilde : tildeUserByte;
+        // The dummy byte makes the word at the cursor visible to the same
+        // nonexecuting command parser that tracks history word positions.
+        const line = request.line[0 .. request.end];
+        auto source = line ~ "x";
+        auto trail = completionTrail(source, mem);
 
         string[] matches;
         try {
@@ -5288,19 +5410,31 @@ class ProgramParser {
                     auto prefix = raw[1 .. $];
                     foreach (name; mem.completionVariableNames(prefix))
                         matches ~= line ~ name[prefix.length .. $];
+                } else if (raw.startsWith("~") && raw[1 .. $].representation.all!(ch => tildeUserByte(cast(char)ch))) {
+                    auto prefix = raw[1 .. $];
+                    foreach (name; completionUserNames(prefix, mem))
+                        matches ~= line ~ quoteCompletion(name[prefix.length .. $]) ~ "/";
                 } else {
                     const column = start - cast(size_t)(line[0 .. start].lastIndexOf('\n') + 1);
                     auto head = line[0 .. column];
                     string[] argv;
                     foreach (word; trail.words)
                         argv ~= completionWord(line[word.start .. word.end < line.length ? word.end : line.length], mem);
+                    auto command = argv[0];
+                    if (argv.length > 1 && namedCompletionSpec(command, mem) is null) {
+                        auto target = completionAliasTarget(source, trail, mem);
+                        if (target !is null && namedCompletionSpec(target, mem) !is null)
+                            command = target;
+                    }
                     CompletionOptions options;
                     CompletionCandidate[] candidates;
                     bool retry;
                     do {
-                        auto spec = completionSpecFor(argv, mem);
+                        auto spec = argv.length == 1 ? mem.completionSpecs.get("__first", null) :
+                            namedCompletionSpec(command, mem);
+                        if (spec is null && argv.length > 1) spec = mem.completionSpecs.get("__fallback", null);
                         if (spec !is null)
-                            candidates = registeredCompletion(spec, argv, request, mem, options, retry);
+                            candidates = registeredCompletion(spec, command, argv, request, mem, options, retry);
                         else {
                             retry = false;
                             options = new CompletionOptions;
@@ -7322,6 +7456,28 @@ class ProgramParser {
             .text(syntaxOnly_);
     }
 
+    private static bool acceptsQuotedAssignmentPrefix(string prefix) {
+        while (prefix.endsWith("\\\n")) prefix = prefix[0 .. $ - 2];
+        if (!prefix.endsWith("=")) return false;
+        prefix = prefix[0 .. $ - 1];
+        if (prefix.endsWith("+")) {
+            prefix = prefix[0 .. $ - 1];
+            if (!prefix.length || !asciiIdentifierStart(prefix[0])) return false;
+            foreach (ch; prefix) if (!asciiIdentifierContinue(ch)) return false;
+            return true;
+        }
+        while (prefix.endsWith("\\\n")) prefix = prefix[0 .. $ - 2];
+        if (!prefix.length) return false;
+        bool decimal = true;
+        foreach (char ch; prefix) {
+            if (!asciiIdentifierContinue(ch) && ch != '.' && ch != '-' && cast(ubyte)ch < 128)
+                return false;
+            decimal = decimal && ch >= '0' && ch <= '9';
+        }
+        // One- and two-digit command words are Lit_Number, not Lit_Chars.
+        return !decimal || prefix.length > 2;
+    }
+
     private ShellWord readScalarWord(Memory mem, bool pattern = false, bool regex = false,
             bool literalBraces = false, BraceWordPart[]* sourceParts = null,
             bool preserveArrays = false, size_t* sourceEnd = null, TildeMode tildeMode = TildeMode.leading,
@@ -7329,11 +7485,15 @@ class ProgramParser {
         if (spliceSyntax_.enabled && lexer_.atParameterWordTopLevel && current_.kind == TokenKind.at &&
                 lexer_.canOpenLeadingAtExtendedGlob) throw new ParseError("Unexpected token after @()");
         auto end = current_.offset;
+        const wordStart = end;
         ShellWord result;
         bool consumed;
         size_t parts;
         bool tripleQuoted;
-        bool hasBrace, hasQuote, allowQuotedJoin;
+        bool hasBrace, allowQuotedJoin, prefixedSingleQuote;
+        size_t quoteOffset = size_t.max;
+        size_t quoteCount;
+        Token lastPart;
         bool tildeAllowed = tildeMode != TildeMode.literal && assignmentEquals == size_t.max;
         bool afterBareTilde;
         const assignmentTildes = tildeMode == TildeMode.assignment;
@@ -7352,13 +7512,26 @@ class ProgramParser {
                     attachedBrace || current_.kind == TokenKind.at ||
                     (regex && !isEndStatement(current_.kind)))) break;
             auto part = current_;
-            if (!parts) allowQuotedJoin = part.kind == TokenKind.tilde ||
-                (part.kind == TokenKind.stringValue && part.text.length == 0 && source_[part.offset] == '\'');
+            lastPart = part;
+            if (!parts) {
+                allowQuotedJoin = part.kind == TokenKind.tilde ||
+                    (part.kind == TokenKind.stringValue && part.text.length == 0 && source_[part.offset] == '\'');
+                prefixedSingleQuote = part.kind == TokenKind.stringValue && !pattern &&
+                    !lexer_.atParameterWordTopLevel && "rub".indexOf(source_[part.offset]) >= 0;
+            } else if (prefixedSingleQuote) {
+                auto error = new ParseError("Unexpected token after YSH single-quoted string");
+                error.locate(source_, part.offset, debugWordLength(source_, part));
+                throw error;
+            }
             if (part.kind == TokenKind.name && (part.text == "{" || part.text == "}")) {
                 hasBrace = true;
                 braceBalance += part.text == "{" ? 1 : -1;
             }
-            hasQuote = hasQuote || part.kind == TokenKind.stringValue || part.kind == TokenKind.doubleQuoted;
+            if (part.kind == TokenKind.stringValue || part.kind == TokenKind.doubleQuoted ||
+                    (part.kind == TokenKind.dollar && source_[part.offset .. $].startsWith("$\""))) {
+                quoteOffset = part.offset;
+                ++quoteCount;
+            }
             ++parts;
             if ((current_.kind == TokenKind.stringValue || current_.kind == TokenKind.doubleQuoted) &&
                     lexer_.offset - current_.offset >= 6) {
@@ -7429,8 +7602,18 @@ class ProgramParser {
         if (hasBrace && parts > 1 && parserOptions_ !is null) {
             if (braceBalance && parserOptions_.get("parse_brace"))
                 throw new ParseError("Word has unbalanced { }.  Maybe add a space or quote it like \\{");
-            if (hasQuote && !allowQuotedJoin && parserOptions_.get("no_parse_word_join"))
-                throw new ParseError("Invalid quoted word part in YSH (OILS-ERR-17)");
+        }
+        if (parts > 1 && quoteCount && !allowQuotedJoin && parserOptions_ !is null &&
+                parserOptions_.get("no_parse_word_join")) {
+            const loneQuotedTail = quoteCount == 1 && quoteOffset == lastPart.offset;
+            const plainQuote = source_[lastPart.offset] == '\'' || source_[lastPart.offset] == '"' ||
+                source_[lastPart.offset] == '$';
+            if (!loneQuotedTail || !plainQuote || pattern || lexer_.atParameterWordTopLevel ||
+                    !acceptsQuotedAssignmentPrefix(source_[wordStart .. quoteOffset])) {
+                auto error = new ParseError("Invalid quoted word part in YSH (OILS-ERR-17)");
+                error.locate(source_, lastPart.offset, debugWordLength(source_, lastPart));
+                throw error;
+            }
         }
         lastWordTriple_ = tripleQuoted;
         if (sourceEnd !is null) *sourceEnd = end;
@@ -9638,6 +9821,20 @@ unittest {
     auto loop = syntaxTreeText(`for arg in one two; do echo "$arg"; done`, new ShellOptions());
     assert(loop.indexOf("iterable:(for_iter.Words") >= 0 && loop.indexOf(`semi_tok:<Op_Semi ";">`) >= 0);
     assertThrown!ParseError(syntaxTreeText("echo $(echo unsupported) | cat", options));
+    assert(syntaxTreeText(">out", options) == `
+(command.Redirect
+  child:(command.NoOp)
+  redirects:[
+    (Redir op:<Redir_Great ">"> loc:(redir_loc.Fd fd:1) arg:(w <Lit_Chars out>))
+  ]
+)`[1 .. $]);
+    auto redirected = syntaxTreeText("echo hello >out 2>&1", options);
+    assert(redirected.indexOf("blame_tok:<Lit_Chars echo>") >= 0);
+    assert(redirected.indexOf(`op:<Redir_GreatAnd ">&">`) >= 0);
+    auto here = syntaxTreeText("cat <<-EOF\n\tline $word\n\tEOF\n", options);
+    assert(here.indexOf(`op:<Redir_DLessDash "<<-">`) >= 0);
+    assert(here.indexOf(`here_end_tok:<Undefined_Tok "EOF\n">`) >= 0);
+    assert(here.indexOf("($ word)") >= 0);
 }
 
 private final class DependencyScan {

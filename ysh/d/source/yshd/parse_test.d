@@ -16,6 +16,28 @@ version (unittest) {
     }
 
     unittest {
+        import std.exception : assertThrown;
+        import yshd.expr : ParseError;
+        import yshd.options : ShellOptions;
+        import yshd.state : ReturnMode;
+        auto options = new ShellOptions(true);
+        foreach (word; ["abc''", `""abc`, `"a"$HOME`, `$HOME"a"`, "--flag=u'a'",
+                "--flag+='a'", "1='a'", "r''abc"]) {
+            auto command = "echo " ~ word;
+            assertThrown!ParseError(parseProgram(command, ReturnMode.shell, options), command);
+        }
+        foreach (word; ["''abc", "--flag='a'", "NAME+='a'", "123='a'", "~/'a'",
+                "name\\\n='a'", "r'abc'"])
+            parseProgram("echo " ~ word, ReturnMode.shell, options);
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        assertThrown!ParseError(executeProgram(`echo unreachable; echo ""concatenated`, mem));
+        output.rewind();
+        assert(output.readln().length == 0);
+    }
+
+    unittest {
         foreach (source; ["! true >/dev/null", "if ! false >/dev/null 2>&1; then :; fi",
                 "! true | false", "! { echo hidden; false; } >/dev/null",
                 "! cat >/dev/null <<'EOF'\nliteral $undefined [body]\nEOF\n"])
