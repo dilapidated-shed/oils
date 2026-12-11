@@ -26,4 +26,4 @@ compare spec/builtin-completion.test.sh 32-34 compgen-fallback-original 6
 compare ysh/d/qualification/compgen.test.sh 0-13 compgen-word-list 28
 compare ysh/d/qualification/compgen-files.test.sh 0-9 compgen-files 20
 compare ysh/d/qualification/compgen-names.test.sh 0-5 compgen-names 12
-compare ysh/d/qualification/compgen-observable.test.sh 0-8 compgen-observable 18
+compare ysh/d/qualification/compgen-observable.test.sh 0-11 compgen-observable 24

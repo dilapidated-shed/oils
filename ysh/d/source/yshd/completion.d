@@ -2,7 +2,8 @@ module yshd.completion;
 
 import std.algorithm : min, sort;
 import std.conv : to;
-import std.string : indexOf, split, startsWith;
+import std.string : fromStringz, indexOf, split, startsWith;
+import core.sys.posix.pwd : endpwent, getpwent, setpwent;
 
 import yshd.command_lookup : completionBuiltinNames, invokableObject;
 import yshd.completion_files : completionPaths;
@@ -54,7 +55,7 @@ CompletionRequest parseCompletionRequest(string[] args) {
 }
 
 enum CompletionAction {
-    aliases, builtins, command, directory, exported, file, procedure, keyword, variable
+    aliases, builtins, command, directory, exported, file, procedure, keyword, user, variable
 }
 
 enum completionKeywords = "⟦ [[ ¬ ! for while until do done in case esac if fi then else elif function time " ~
@@ -102,6 +103,7 @@ private CompletionAction actionByName(string name) {
     case "file": return CompletionAction.file;
     case "function": return CompletionAction.procedure;
     case "keyword": return CompletionAction.keyword;
+    case "user": return CompletionAction.user;
     case "variable": return CompletionAction.variable;
     default: throw new UsageError("complete: unsupported action " ~ name);
     }
@@ -146,6 +148,7 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
             case 'e': spec.actions ~= CompletionAction.exported; break;
             case 'f': spec.actions ~= CompletionAction.file; break;
             case 'k': spec.actions ~= CompletionAction.keyword; break;
+            case 'u': spec.actions ~= CompletionAction.user; break;
             case 'v': spec.actions ~= CompletionAction.variable; break;
             default: throw new UsageError("complete: invalid flag -" ~ ch);
             }
@@ -174,12 +177,25 @@ CompletionCandidate[] completionActionCandidates(CompletionAction action, string
     case CompletionAction.file: names = completionPaths(prefix, false); path = true; break;
     case CompletionAction.procedure: names = completionProcedureNames(mem); break;
     case CompletionAction.keyword: names = completionKeywords.split(); break;
+    case CompletionAction.user: names = completionUserNames(prefix, mem); break;
     case CompletionAction.variable: names = mem.completionVariableNames(prefix); break;
     }
     CompletionCandidate[] matching;
     foreach (name; names)
         if (name.startsWith(prefix)) matching ~= CompletionCandidate(name, path);
     return matching;
+}
+
+string[] completionUserNames(string prefix, Memory mem) {
+    mem.requireImpure("Account database lookups");
+    setpwent();
+    scope (exit) endpwent();
+    string[] matches;
+    while (auto account = getpwent()) {
+        auto name = account.pw_name.fromStringz();
+        if (name.startsWith(prefix)) matches ~= name.idup;
+    }
+    return matches;
 }
 
 // The reference's AdjustArg keeps each run of break characters in a

@@ -28,7 +28,9 @@ version (unittest) {
             }
             assert [calls === 3]
             assert [hits === ['glob', 'expr']]
+            shopt --unset no_parse_word_join
             case ('*suffix') { "*"?uffix { call hits->append('mixed') } }
+            shopt --set no_parse_word_join
             case ('ax') { [a-c]? { call hits->append('class') } }
             assert [hits === ['glob', 'expr', 'mixed', 'class']]
             case (true) { (else) { call hits->append('else') } (true) { false } }

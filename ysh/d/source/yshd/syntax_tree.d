@@ -19,6 +19,8 @@ package final class SyntaxNode {
     string left = "(";
     string right = ")";
     SyntaxField[] fields;
+    // The contents of a word and the token that anchors it are independent.
+    SyntaxNode wordStart;
 
     static SyntaxNode leaf(string contents) {
         auto node = new SyntaxNode;
@@ -84,6 +86,25 @@ package SyntaxNode syntaxOperators(string command, SyntaxNode[] children, Syntax
     return SyntaxNode.record(command, fields);
 }
 
+package SyntaxNode syntaxRedirectedCommand(SyntaxNode child, SyntaxNode[] redirects) {
+    if (child is null || !completeSyntax(redirects)) return null;
+    auto redirectField = SyntaxField("redirects", SyntaxNode.array(redirects));
+    if (child.label != "C")
+        return SyntaxNode.record("command.Redirect", [SyntaxField("child", child), redirectField]);
+
+    auto blame = child.fields[0].value.wordStart;
+    if (blame is null) return null;
+    SyntaxNode[] words;
+    foreach (field; child.fields) words ~= field.value;
+    return SyntaxNode.record("command.Simple", [
+        SyntaxField("blame_tok", blame),
+        SyntaxField("more_env", SyntaxNode.array([])),
+        SyntaxField("words", SyntaxNode.array(words)),
+        SyntaxField("is_last_cmd", SyntaxNode.leaf("F")),
+        redirectField,
+    ]);
+}
+
 private bool nameStart(char ch) {
     return ch == '_' || 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z';
 }
@@ -123,9 +144,9 @@ private SyntaxNode simpleVariable(string source) {
     return null;
 }
 
-private SyntaxNode escapedLiteral(string spelling) {
+private SyntaxNode escapedLiteral(string spelling, string token = "Lit_EscapedChar") {
     return SyntaxNode.record("word_part.EscapedLiteral", [
-        SyntaxField("token", SyntaxNode.token("Lit_EscapedChar", spelling)),
+        SyntaxField("token", SyntaxNode.token(token, spelling)),
         SyntaxField("ch", SyntaxNode.leaf(spelling[1 .. $])),
     ]);
 }
@@ -171,42 +192,96 @@ private string literalId(string spelling) {
     }
 }
 
-/// The shell lexer validates the whole quoted token and preserves its spelling.
-/// In this view, only literal runs and simple variable parts have a translation.
-package SyntaxNode syntaxDoubleQuoted(string source) {
-    SyntaxNode[] parts;
+private enum QuoteSyntax { doubleQuoted, hereDocument, strictHereDocument }
+
+/// Here-document input follows double-quote tokenization one physical line
+/// at a time, with literal quotes.
+private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSyntax mode) {
+    const hereDocument = mode != QuoteSyntax.doubleQuoted;
     size_t start;
     size_t i;
     while (i < source.length) {
         auto ch = source[i];
-        if (ch == '`' || ch == '\n') return null;
-        if (ch != '$' && ch != '\\') { ++i; continue; }
+        if (ch == '`' || (!hereDocument && ch == '\n')) return false;
+        if (ch != '$' && ch != '\\' && !(hereDocument && ch == '"')) { ++i; continue; }
         if (start < i) parts ~= SyntaxNode.token("Lit_Chars", source[start .. i]);
         auto end = i + 1;
-        if (end == source.length) return null;
-        auto next = source[end];
         SyntaxNode part;
-        if (ch == '\\') {
-            if ("$`\\\"".indexOf(next) < 0) return null;
-            part = escapedLiteral(source[i .. ++end]);
+        if (ch == '"') {
+            part = SyntaxNode.token("Right_DoubleQuote", source[i .. end]);
+        } else if (end == source.length) {
+            if (!hereDocument || (ch == '\\' && mode == QuoteSyntax.strictHereDocument)) return false;
+            part = SyntaxNode.token(ch == '$' ? "Lit_Dollar" : "Lit_BadBackslash", source[i .. end]);
+        } else if (ch == '\\') {
+            auto next = source[end];
+            if (hereDocument && next == '\n') {
+                start = i = ++end;
+                continue;
+            }
+            if (next == '"') {
+                const spelling = source[i .. ++end];
+                part = hereDocument ? SyntaxNode.token("Lit_BackslashDoubleQuote", spelling)
+                    : escapedLiteral(spelling, "Lit_BackslashDoubleQuote");
+            } else if ("$`\\".indexOf(next) >= 0) part = escapedLiteral(source[i .. ++end]);
+            else if (mode == QuoteSyntax.hereDocument) part = SyntaxNode.token("Lit_BadBackslash", source[i .. end]);
+            else return false;
         } else {
+            auto next = source[end];
             if (next == '{') {
                 auto close = source[end .. $].indexOf('}');
-                if (close < 0) return null;
+                if (close < 0) return false;
                 end += close + 1;
             } else if (nameStart(next)) {
                 do { ++end; } while (end < source.length && nameContinue(source[end]));
-            } else {
+            } else if ("0123456789@*?#$!-".indexOf(next) >= 0) {
                 ++end;
             }
-            part = simpleVariable(source[i .. end]);
-            if (part is null) return null;
+            if (hereDocument && end == i + 1 && next != '(' && next != '[')
+                part = SyntaxNode.token("Lit_Dollar", source[i .. end]);
+            else part = simpleVariable(source[i .. end]);
+            if (part is null) return false;
         }
         parts ~= part;
         start = i = end;
     }
     if (start < i) parts ~= SyntaxNode.token("Lit_Chars", source[start .. i]);
-    return SyntaxNode.group("DQ", parts);
+    return true;
+}
+
+package SyntaxNode syntaxDoubleQuoted(string source) {
+    SyntaxNode[] parts;
+    return syntaxQuotedParts(source, parts, QuoteSyntax.doubleQuoted) ? SyntaxNode.group("DQ", parts) : null;
+}
+
+package SyntaxNode syntaxHereDocumentInput(string source, bool quoted, bool strictBackslash) {
+    SyntaxNode[] parts;
+    auto mode = strictBackslash ? QuoteSyntax.strictHereDocument : QuoteSyntax.hereDocument;
+    while (source.length) {
+        const newline = source.indexOf('\n');
+        const end = newline < 0 ? source.length : newline + 1;
+        const line = source[0 .. end];
+        if (quoted) parts ~= SyntaxNode.token("Lit_Chars", line);
+        else if (!syntaxQuotedParts(line, parts, mode)) return null;
+        source = source[end .. $];
+    }
+    return SyntaxNode.array(parts);
+}
+
+private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
+    if (part.left == "<") return part;
+    switch (part.label) {
+    case "SQ": return SyntaxNode.token("Left_SingleQuote", "'");
+    case "DQ": return SyntaxNode.token("Left_DoubleQuote", "\"");
+    case "word_part.EscapedLiteral": return part.fields[0].value;
+    case "${": return SyntaxNode.token("Left_DollarBrace", "${");
+    case "$":
+        string id = part.fields[0].value.label;
+        if (nameStart(source.source[1])) id = "VSub_DollarName";
+        else if ('0' <= source.source[1] && source.source[1] <= '9') id = "VSub_Number";
+        return SyntaxNode.token(id, source.source);
+    default:
+        return null;
+    }
 }
 
 /// Convert the actual parts returned by ProgramParser.readScalarWord.
@@ -257,5 +332,7 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed) {
         parts ~= node;
     }
     endLiteral();
-    return SyntaxNode.group("w", parts);
+    auto word = SyntaxNode.group("w", parts);
+    if (parts.length) word.wordStart = syntaxWordStart(parsed[0], parts[0]);
+    return word;
 }
