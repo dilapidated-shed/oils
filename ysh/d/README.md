@@ -172,7 +172,10 @@ return status 2 before writing a partial report when they encounter a form
 outside their translated grammar. `--ast-format abbrev-text -n` prints
 abbreviated trees for supported commands and expressions, including redirects,
 nested substitutions, arithmetic, `if` branches, plain shell assignments,
-command environment bindings, tilde prefixes, procedures, and functions.
+command environment bindings, tilde prefixes, procedures, and functions. It
+also prints retained shell function bodies, control-flow commands, legacy and
+expression `case` arms, common Eggex patterns, typed command arguments and
+closures, and shell parameter expansions in words and expressions.
 
 The October 27 checkpoint's 39 CLI/module suites, 38 library suites, original
 owner smoke and producer controls remain historical evidence. The final
