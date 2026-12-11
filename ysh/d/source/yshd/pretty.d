@@ -282,11 +282,15 @@ private Doc asdlLeaf(string value) {
     return doc;
 }
 
-private Doc syntaxDoc(SyntaxNode node) {
+private Doc syntaxDoc(SyntaxNode node, ref size_t[SyntaxNode] seen) {
+    if (node.trackIdentity) {
+        if (auto reference = node in seen) return text(format("...0x%x", *reference));
+        seen[node] = 0x1000 + seen.length;
+    }
     if (node.kind == SyntaxNodeKind.leaf) return asdlLeaf(node.label);
     Doc[] children;
     foreach (field; node.fields) {
-        auto child = syntaxDoc(field.value);
+        auto child = syntaxDoc(field.value, seen);
         children ~= field.name is null ? child : concat([text(field.name ~ ":"), child]);
     }
     if (node.kind == SyntaxNodeKind.array)
@@ -296,7 +300,10 @@ private Doc syntaxDoc(SyntaxNode node) {
         node.label.length ? " " : "", 2);
 }
 
-package string formatSyntaxTree(SyntaxNode root, size_t width) { return render(syntaxDoc(root), width); }
+package string formatSyntaxTree(SyntaxNode root, size_t width) {
+    size_t[SyntaxNode] seen;
+    return render(syntaxDoc(root, seen), width);
+}
 
 private class AsdlEncoder {
     bool[Object] active;

@@ -43,6 +43,34 @@ version (unittest) {
     }
 
     unittest {
+        import std.exception : assertThrown;
+        import yshd.expr : ParseError;
+        import yshd.options : ShellOptions;
+        import yshd.state : ReturnMode;
+        auto options = new ShellOptions(true);
+        foreach (source; [`echo $`, `echo "$"`, `echo "${absent:-$}"`, `echo ${absent:-$}`,
+                `echo "\z"`, "cat <<EOF\n$\nEOF\n"])
+            assertThrown!ParseError(parseProgram(source, ReturnMode.shell, options), source);
+        foreach (source; [`echo '$'`, `echo \$`, `echo "\$"`, `echo $"hello"`, "cat <<'EOF'\n$\nEOF\n"])
+            parseProgram(source, ReturnMode.shell, options);
+        options.set("no_parse_dollar", false);
+        options.set("no_parse_backslash", false);
+        foreach (source; [`echo $`, `echo "$"`, `echo ${absent:-$}`, `echo "\z"`])
+            parseProgram(source, ReturnMode.shell, options);
+        assertThrown!ParseError(parseProgram(`var s = "$"`, ReturnMode.shell, options));
+        assertThrown!ParseError(parseProgram(`var s = "\z"`, ReturnMode.shell, options));
+
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        foreach (source; [`echo unreachable; echo $`, `echo unreachable | echo $`,
+                "echo unreachable |\n echo $", "echo unreachable; \\\necho $"])
+            assertThrown!ParseError(executeProgram(source, mem), source);
+        output.rewind();
+        assert(output.readln().length == 0);
+    }
+
+    unittest {
         foreach (source; ["! true >/dev/null", "if ! false >/dev/null 2>&1; then :; fi",
                 "! true | false", "! { echo hidden; false; } >/dev/null",
                 "! cat >/dev/null <<'EOF'\nliteral $undefined [body]\nEOF\n"])

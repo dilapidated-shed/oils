@@ -454,15 +454,18 @@ private class ShellParameterExpr : Expr {
 private class DoubleQuotedExpr : Expr {
     private string content_;
     private SpliceSyntax spliceSyntax_;
+    private bool quotedExpression_;
 
-    this(string content, SpliceSyntax spliceSyntax) {
+    this(string content, SpliceSyntax spliceSyntax, bool quotedExpression = false) {
         content_ = content;
         spliceSyntax_ = spliceSyntax;
+        quotedExpression_ = quotedExpression;
     }
 
     override Value eval(Memory mem) {
         import yshd.program : evaluateDoubleQuotedExpression;
-        return Value.str(evaluateDoubleQuotedExpression(content_, mem, &spliceSyntax_, HereDocumentPolicy.disallow));
+        return Value.str(evaluateDoubleQuotedExpression(content_, mem, &spliceSyntax_,
+            HereDocumentPolicy.disallow, quotedExpression_));
     }
 }
 
@@ -2889,9 +2892,9 @@ private class Parser {
             advance();
             if (validateNested_) {
                 import yshd.program : validateDoubleQuoted;
-                validateDoubleQuoted(token.text, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
+                validateDoubleQuoted(token.text, options_, &spliceSyntax_, HereDocumentPolicy.disallow, true);
             }
-            return rememberAtom(new DoubleQuotedExpr(token.text, spliceSyntax_), token);
+            return rememberAtom(new DoubleQuotedExpr(token.text, spliceSyntax_, true), token);
         case TokenKind.stringValue:
         case TokenKind.charValue:
             advance();
@@ -2949,9 +2952,9 @@ private class Parser {
                 advance();
                 if (validateNested_) {
                     import yshd.program : validateDoubleQuoted;
-                    validateDoubleQuoted(content, options_, &spliceSyntax_, HereDocumentPolicy.disallow);
+                    validateDoubleQuoted(content, options_, &spliceSyntax_, HereDocumentPolicy.disallow, true);
                 }
-                return new DoubleQuotedExpr(content, spliceSyntax_);
+                return new DoubleQuotedExpr(content, spliceSyntax_, true);
             }
             if (current_.kind == TokenKind.leftParen)
                 return new CommandSubstitutionExpr(parseCommandFragment(), spliceSyntax_);

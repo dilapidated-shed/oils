@@ -2,7 +2,7 @@ module yshd.source_rewrite;
 
 import std.algorithm.sorting : sort;
 import std.array : appender;
-import std.string : indexOf;
+import std.string : indexOf, stripLeft;
 
 import yshd.braces : BraceWordPart, detectBraceWord;
 import yshd.expr : ParseError;
@@ -13,7 +13,7 @@ package struct RewriteWord {
     BraceWordPart[] parts;
 }
 
-package enum QuotedRewriteKind { simple, braced, command, backtick }
+package enum QuotedRewriteKind { simple, braced, command, backtick, expression }
 
 package struct QuotedRewritePart {
     QuotedRewriteKind kind;
@@ -31,20 +31,37 @@ package final class SourceRewrite {
 
     private string original;
     private Edit[] edits;
+    private bool clipToCursor;
+    private size_t cursor;
 
-    this(string original) { this.original = original; }
+    this(string original, bool clipToCursor = false) {
+        this.original = original;
+        this.clipToCursor = clipToCursor;
+    }
 
     bool isOriginal(string source) const {
         return source.ptr == original.ptr && source.length == original.length;
     }
 
-    void replace(string source, size_t start, size_t end, string text) {
-        if (start > end || end > source.length || source.ptr < original.ptr ||
+    void reach(string source, size_t end) {
+        if (!clipToCursor) return;
+        auto position = originalOffset(source, end);
+        if (position > cursor) cursor = position;
+    }
+
+    private size_t originalOffset(string source, size_t index) {
+        if (index > source.length || source.ptr < original.ptr ||
                 source.ptr + source.length > original.ptr + original.length)
             throw new ParseError("Source rewrite lost the original byte range");
+        return cast(size_t)(source.ptr - original.ptr) + index;
+    }
+
+    void replace(string source, size_t start, size_t end, string text, bool observeEnd = true) {
+        if (start > end) throw new ParseError("Source rewrite lost the original byte range");
+        auto position = originalOffset(source, end);
+        if (observeEnd && clipToCursor && position > cursor) cursor = position;
         if (source[start .. end] == text) return;
-        auto offset = cast(size_t)(source.ptr - original.ptr);
-        edits ~= Edit(offset + start, offset + end, text);
+        edits ~= Edit(position - (end - start), position, text);
     }
 
     void unsupported(string source, size_t offset, string form) {
@@ -57,14 +74,30 @@ package final class SourceRewrite {
     string finish() {
         sort!((a, b) => a.start < b.start || (a.start == b.start && a.end < b.end))(edits);
         auto output = appender!string;
+        auto end = clipToCursor ? cursor : original.length;
+        if (clipToCursor) {
+            auto tail = original[end .. $].stripLeft;
+            if (tail.length && tail[0] == '#' && tail.indexOf('\n') < 0)
+                unsupported(tail, 0, "a backtick capture with a final comment and no newline");
+        }
         size_t start;
         foreach (edit; edits) {
             if (edit.start < start) throw new ParseError("Overlapping byte ranges in source rewrite");
+            if (edit.start > end) break;
             output.put(original[start .. edit.start]);
-            output.put(edit.text);
-            start = edit.end;
+            auto replacement = edit.text;
+            if (edit.end > end) {
+                // A rewrite of a whole word can include identical suffix bytes
+                // that the reference cursor does not print inside backticks.
+                auto suffix = original[end .. edit.end];
+                if (suffix.length > replacement.length || replacement[$ - suffix.length .. $] != suffix)
+                    unsupported(original, end, "a clipped backtick word replacement");
+                replacement = replacement[0 .. $ - suffix.length];
+            }
+            output.put(replacement);
+            start = edit.end < end ? edit.end : end;
         }
-        output.put(original[start .. $]);
+        output.put(original[start .. end]);
         return output.data;
     }
 
@@ -86,11 +119,12 @@ package final class SourceRewrite {
             if (assignments != words.length) unsupported(first, 0, "environment prefix assignments");
             foreach (index, ref word; words) {
                 const equal = assignmentNameEnd(word.spelling);
+                reach(word.spelling, equal + 1);
                 auto rhs = assignmentValue(word, equal + 1, inspectQuote, rewriteBacktick);
                 auto prefix = index == 0 ? "setvar " : "";
                 auto comma = index + 1 < words.length ? "," : "";
                 replace(word.spelling, 0, word.spelling.length,
-                    prefix ~ word.spelling[0 .. equal] ~ " = " ~ rhs ~ comma);
+                    prefix ~ word.spelling[0 .. equal] ~ " = " ~ rhs ~ comma, false);
             }
             return;
         }
@@ -107,7 +141,7 @@ package final class SourceRewrite {
             --end;
         }
         foreach (word; words[begin .. end])
-            replace(word.spelling, 0, word.spelling.length, rewriteWord(word, inspectQuote, rewriteBacktick));
+            replace(word.spelling, 0, word.spelling.length, rewriteWord(word, inspectQuote, rewriteBacktick), false);
     }
 
     private string assignmentValue(RewriteWord word, size_t rhsStart,
@@ -159,6 +193,10 @@ package final class SourceRewrite {
     private string rewriteWord(RewriteWord word, QuotedRewritePart[] delegate(string) inspectQuote,
             string delegate(string) rewriteBacktick) {
         if (!word.parts.length || detectBraceWord(word.parts).present) return word.spelling;
+        if (clipToCursor && word.parts[0].token.kind == TokenKind.tilde && terminalTilde(word.spelling)) {
+            reach(word.spelling, 0);
+            return word.spelling;
+        }
         auto output = appender!string;
         size_t start;
         foreach (part; word.parts) {
@@ -170,18 +208,30 @@ package final class SourceRewrite {
                 if (spelling.length != 2 || spelling[0] != '\\')
                     unsupported(spelling, 0, "a multi-byte shell escape");
                 output.put("'" ~ spelling[1 .. $] ~ "'");
+                reach(spelling, spelling.length);
                 break;
             case TokenKind.dollar:
                 output.put(specialParameter(spelling));
+                reach(spelling, skippedDollarPart(spelling) ? 0 : spelling.length);
                 break;
             case TokenKind.doubleQuoted:
                 output.put(rewriteDoubleQuote(part, word.spelling == spelling, inspectQuote, rewriteBacktick));
                 break;
             case TokenKind.backtickSubstitution:
                 output.put(backtick(spelling, rewriteBacktick));
+                reach(spelling, spelling.length);
+                break;
+            case TokenKind.extendedGlobOpen:
+                output.put(spelling);
+                reach(spelling, 0);
+                break;
+            case TokenKind.stringValue:
+                output.put(spelling);
+                reach(spelling, spelling.length - 1);
                 break;
             default:
                 output.put(spelling);
+                reach(spelling, spelling.length);
                 break;
             }
             start = offset + spelling.length;
@@ -194,6 +244,20 @@ package final class SourceRewrite {
         if (spelling == "$@" || spelling == "$*") return "$[join(ARGV)]";
         if (spelling == "$#") return "$Argc";
         return spelling;
+    }
+
+    private static bool skippedDollarPart(string spelling) {
+        return spelling.length >= 2 && ("?$!-[".indexOf(spelling[1]) >= 0 ||
+            spelling.length >= 3 && spelling[1 .. 3] == "((");
+    }
+
+    private static bool terminalTilde(string spelling) {
+        // OSH combines a leading tilde and a terminal Lit_Chars username.
+        foreach (byte_; spelling[1 .. $]) {
+            if (!(byte_ >= 0x80 || byte_ >= 'a' && byte_ <= 'z' || byte_ >= 'A' && byte_ <= 'Z' ||
+                    byte_ >= '0' && byte_ <= '9' || "_.-".indexOf(byte_) >= 0)) return false;
+        }
+        return true;
     }
 
     private string backtick(string spelling, string delegate(string) rewriteBacktick) {
@@ -213,18 +277,32 @@ package final class SourceRewrite {
         if (wholeWord && expansions.length == 1 && expansions[0].start == 0 && expansions[0].end == quoted.length) {
             final switch (expansions[0].kind) {
             case QuotedRewriteKind.simple:
-                if (quoted == "$@") return "@ARGV";
                 auto name = quoted[1];
-                if (name >= 'a' && name <= 'z' || name >= 'A' && name <= 'Z' || name == '_' ||
-                        name >= '0' && name <= '9') return quoted;
+                if (quoted == "$@" || name >= 'a' && name <= 'z' || name >= 'A' && name <= 'Z' || name == '_' ||
+                        name >= '0' && name <= '9') {
+                    reach(spelling, spelling.length);
+                    return quoted == "$@" ? "@ARGV" : quoted;
+                }
                 break;
             case QuotedRewriteKind.braced:
             case QuotedRewriteKind.command:
+                reach(spelling, spelling.length);
                 return quoted;
             case QuotedRewriteKind.backtick:
+                reach(spelling, spelling.length);
                 return backtick(quoted, rewriteBacktick);
+            case QuotedRewriteKind.expression:
+                break;
             }
         }
+        auto end = quoted.length ? spelling.length - 1 : 0;
+        if (expansions.length && expansions[$ - 1].end == quoted.length) {
+            auto last = expansions[$ - 1];
+            if (last.kind == QuotedRewriteKind.expression ||
+                    last.kind == QuotedRewriteKind.simple && skippedDollarPart(quoted[last.start .. last.end]))
+                end = last.start + 1;
+        }
+        reach(spelling, end);
         return "\"" ~ rewriteInterior(quoted, expansions, rewriteBacktick) ~ "\"";
     }
 

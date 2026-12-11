@@ -165,6 +165,14 @@ Native `compgen` generates word-list, file, directory, variable, and environment
 name candidates. It preserves action order and duplicate matches. Directory
 fallbacks and extra directory matches follow the original completion rules.
 
+The native `--tool tokens` command reports source bytes and offsets for simple
+commands, pipelines, logical lists and ordinary redirects. `--tool ysh-ify`
+rewrites supported shell syntax without executing the input. Both commands
+return status 2 before writing a partial report when they encounter a form
+outside their translated grammar. `--ast-format abbrev-text -n` prints
+abbreviated trees for supported commands and expressions, including redirects,
+nested substitutions, arithmetic and `if` branches.
+
 The October 27 checkpoint's 39 CLI/module suites, 38 library suites, original
 owner smoke and producer controls remain historical evidence. The final
 November 19 help runtime's actual Icky Lua producer and all thirteen controls pass.
