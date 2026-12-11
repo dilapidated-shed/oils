@@ -32,7 +32,12 @@ version (unittest) {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         mem.options.set("ysh:all", true);
-        assertThrown!ParseError(executeProgram(`echo unreachable; echo ""concatenated`, mem));
+        foreach (source; [`echo unreachable; echo ""concatenated`,
+                `echo unreachable | echo ""concatenated`,
+                "echo unreachable |\n echo \"\"concatenated",
+                "echo $(\n echo unreachable\n)\"\"concatenated",
+                "echo unreachable; \\\necho \"\"concatenated"])
+            assertThrown!ParseError(executeProgram(source, mem), source);
         output.rewind();
         assert(output.readln().length == 0);
     }

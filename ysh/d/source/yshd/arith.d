@@ -10,10 +10,12 @@ import std.string : indexOf, strip;
 import yshd.expr : ParseError;
 import yshd.options : ShellOptions;
 import yshd.state : Memory, ReturnMode;
+import yshd.syntax_tree : CaptureSyntaxParser, SyntaxField, SyntaxNode, syntaxWord;
 import yshd.value : Value, ValueKind, YshDict, YshError, FatalRuntimeError, UnsetVariableError;
 
 private bool nameStart(char ch) { return ch == '_' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z'; }
-private bool namePart(char ch) { return nameStart(ch) || ch >= '0' && ch <= '9'; }
+private bool digit(char ch) { return ch >= '0' && ch <= '9'; }
+private bool namePart(char ch) { return nameStart(ch) || digit(ch); }
 private bool validName(string text) {
     if (!text.length || !nameStart(text[0])) return false;
     foreach (ch; text) if (!namePart(ch)) return false;
@@ -133,6 +135,7 @@ private class Node {
     string text;
     Node first, second, third;
     bool postfix;
+    bool empty;
     this(Kind kind, string text, Node first = null, Node second = null, Node third = null) {
         this.kind = kind; this.text = text; this.first = first; this.second = second; this.third = third;
     }
@@ -177,7 +180,11 @@ private class ArithmeticParser {
         advance();
     }
     Node parse() {
-        if (!token.text.length) return new Node(Kind.word, "0");
+        if (!token.text.length) {
+            auto empty = new Node(Kind.word, "0");
+            empty.empty = true;
+            return empty;
+        }
         auto result = expression(0);
         if (token.text.length) throw new ParseError("Unexpected token in shell arithmetic: " ~ token.text);
         return result;
@@ -186,8 +193,10 @@ private class ArithmeticParser {
         Node[3] result;
         foreach (i; 0 .. 3) {
             auto delimiter = i < 2 ? ";" : "";
-            result[i] = token.text == delimiter
-                ? new Node(Kind.word, i == 1 ? "1" : "0") : expression(0);
+            if (token.text == delimiter) {
+                result[i] = new Node(Kind.word, i == 1 ? "1" : "0");
+                result[i].empty = true;
+            } else result[i] = expression(0);
             require(delimiter);
         }
         return result;
@@ -245,6 +254,135 @@ private class ArithmeticParser {
         }
         return left;
     }
+}
+
+private SyntaxNode arithmeticWordSyntax(string source, CaptureSyntaxParser capture) {
+    import yshd.braces : BraceWordPart;
+    import yshd.lexer : ShellToken = Token, TokenKind;
+
+    SyntaxNode[] parts;
+    size_t position;
+    while (position < source.length) {
+        auto start = position++;
+        auto ch = source[start];
+        string id;
+        if (nameStart(ch)) {
+            while (position < source.length && namePart(source[position])) ++position;
+            id = "Lit_ArithVarLike";
+        } else if (digit(ch)) {
+            while (position < source.length && digit(source[position])) ++position;
+            id = "Lit_Digits";
+        } else if (ch == '#') id = "Lit_Pound";
+        else if (ch == '@') id = "Lit_At";
+        if (id.length) {
+            parts ~= SyntaxNode.token(id, source[start .. position]);
+            continue;
+        }
+
+        SyntaxNode part;
+        if (ch == '`' || (ch == '$' && position < source.length && "([".indexOf(source[position]) >= 0)) {
+            size_t consumed;
+            const end = ch == '$' && source[position] == '[' ? delimitedEnd(source, position, ']') : source.length;
+            part = capture(source[start .. end], false, consumed);
+            position = start + consumed;
+        } else {
+            TokenKind kind;
+            string content;
+            if (ch == '\'' || ch == '"') {
+                position = quotedEnd(source, start);
+                kind = ch == '\'' ? TokenKind.stringValue : TokenKind.doubleQuoted;
+                content = source[start + 1 .. position - 1];
+            } else if (ch == '$' && position < source.length) {
+                kind = TokenKind.dollar;
+                if (source[position] == '{') position = delimitedEnd(source, position, '}');
+                else if (nameStart(source[position])) {
+                    do { ++position; } while (position < source.length && namePart(source[position]));
+                } else ++position;
+            } else return null;
+            auto word = syntaxWord([BraceWordPart(ShellToken(kind, content, start), source[start .. position])], capture);
+            if (word !is null) part = word.fields[0].value;
+        }
+        if (part is null) return null;
+        parts ~= part;
+    }
+    return SyntaxNode.group("w", parts);
+}
+
+private string arithmeticOperatorId(string spelling) {
+    switch (spelling) {
+    case ",": return "Arith_Comma";
+    case "+": return "Arith_Plus";
+    case "-": return "Arith_Minus";
+    case "*": return "Arith_Star";
+    case "/": return "Arith_Slash";
+    case "%": return "Arith_Percent";
+    case "++": return "Arith_DPlus";
+    case "--": return "Arith_DMinus";
+    case "**": return "Arith_DStar";
+    case "[": return "Arith_LBracket";
+    case "<=": return "Arith_LessEqual";
+    case "<": return "Arith_Less";
+    case ">=": return "Arith_GreatEqual";
+    case ">": return "Arith_Great";
+    case "==": return "Arith_DEqual";
+    case "!=": return "Arith_NEqual";
+    case "&&": return "Arith_DAmp";
+    case "||": return "Arith_DPipe";
+    case "!": return "Arith_Bang";
+    case ">>": return "Arith_DGreat";
+    case "<<": return "Arith_DLess";
+    case "&": return "Arith_Amp";
+    case "|": return "Arith_Pipe";
+    case "^": return "Arith_Caret";
+    case "~": return "Arith_Tilde";
+    case "=": return "Arith_Equal";
+    case "+=": return "Arith_PlusEqual";
+    case "-=": return "Arith_MinusEqual";
+    case "*=": return "Arith_StarEqual";
+    case "/=": return "Arith_SlashEqual";
+    case "%=": return "Arith_PercentEqual";
+    case ">>=": return "Arith_DGreatEqual";
+    case "<<=": return "Arith_DLessEqual";
+    case "&=": return "Arith_AmpEqual";
+    case "^=": return "Arith_CaretEqual";
+    case "|=": return "Arith_PipeEqual";
+    default: assert(false, "Unknown arithmetic syntax operator");
+    }
+}
+
+private SyntaxNode arithmeticSyntax(Node node, CaptureSyntaxParser capture) {
+    if (node.empty) return SyntaxNode.group(node.text == "1" ? "arith_expr.EmptyOne" : "arith_expr.EmptyZero", []);
+    if (node.kind == Kind.variable) return SyntaxNode.token("Lit_ArithVarLike", node.text);
+    if (node.kind == Kind.word) return arithmeticWordSyntax(node.text, capture);
+
+    auto first = arithmeticSyntax(node.first, capture);
+    if (first is null) return null;
+    if (node.kind == Kind.unary || node.kind == Kind.increment) {
+        auto spelling = node.text;
+        auto id = arithmeticOperatorId(spelling);
+        if (node.postfix) id = spelling == "++" ? "Node_PostDPlus" : "Node_PostDMinus";
+        else if (spelling == "+") id = "Node_UnaryPlus";
+        else if (spelling == "-") id = "Node_UnaryMinus";
+        auto label = node.kind == Kind.unary ? "arith_expr.Unary" : "arith_expr.UnaryAssign";
+        return SyntaxNode.record(label, [SyntaxField("op_id", SyntaxNode.leaf(id)), SyntaxField("child", first)]);
+    }
+
+    auto second = arithmeticSyntax(node.second, capture);
+    if (second is null) return null;
+    if (node.kind == Kind.conditional) {
+        auto third = arithmeticSyntax(node.third, capture);
+        if (third is null) return null;
+        return SyntaxNode.record("arith_expr.TernaryOp", [
+            SyntaxField("cond", first), SyntaxField("true_expr", second), SyntaxField("false_expr", third),
+        ]);
+    }
+    auto id = arithmeticOperatorId(node.text);
+    if (node.kind == Kind.assignment) return SyntaxNode.record("arith_expr.BinaryAssign", [
+        SyntaxField("op_id", SyntaxNode.leaf(id)), SyntaxField("left", first), SyntaxField("right", second),
+    ]);
+    return SyntaxNode.record("arith_expr.Binary", [
+        SyntaxField("op", SyntaxNode.token(id, node.text)), SyntaxField("left", first), SyntaxField("right", second),
+    ]);
 }
 
 /// Arithmetic words are scalar: no field splitting or pathname expansion.
@@ -555,6 +693,7 @@ class ShellArithmetic {
     private this(Node root) { this.root = root; }
     BigInt evaluate(Memory mem) { return (new ArithmeticContext(mem)).eval(root); }
     string evaluateIndex(Value array, Memory mem) { return (new ArithmeticContext(mem)).indexKey(root, array); }
+    package SyntaxNode syntaxNode(CaptureSyntaxParser capture) { return arithmeticSyntax(root, capture); }
 }
 
 ShellArithmetic parseShellArithmetic(string source, ShellOptions options = null) {

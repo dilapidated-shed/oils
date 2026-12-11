@@ -536,7 +536,7 @@ def run_inherited(session, only_fixture, require_reference_parity=False):
 
 
 FOCUSED_SUITES = {
-    "compgen": (11, ("native-osh", "osh")),
+    "compgen": (18, ("native-osh", "osh")),
     "word-eval": (68, ("native-osh", "osh")),
     "startup-eval": (13, ("ysh-d", "ysh")),
 }

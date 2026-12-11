@@ -2,6 +2,7 @@ module yshd.completion;
 
 import std.algorithm : min, sort;
 import std.conv : to;
+import std.stdio : File;
 import std.string : fromStringz, indexOf, split, startsWith;
 import core.sys.posix.pwd : endpwent, getpwent, setpwent;
 
@@ -55,7 +56,8 @@ CompletionRequest parseCompletionRequest(string[] args) {
 }
 
 enum CompletionAction {
-    aliases, builtins, command, directory, exported, file, procedure, keyword, user, variable
+    aliases, binding, builtins, command, directory, exported, file, helpTopic,
+    jobs, keyword, procedure, setOption, shellOption, signal, user, variable
 }
 
 enum completionKeywords = "⟦ [[ ¬ ! for while until do done in case esac if fi then else elif function time " ~
@@ -69,6 +71,8 @@ struct CompletionCandidate {
 
 final class CompletionOptions {
     bool filenames, nospace, defaultFiles, fallbackDirectories, extraDirectories;
+    private string[] configuredNames;
+    private bool[string] configuredValues;
 
     void set(string name, bool enabled, string builtinName) {
         switch (name) {
@@ -80,6 +84,18 @@ final class CompletionOptions {
         case "plusdirs": extraDirectories = enabled; break;
         default: throw new UsageError(builtinName ~ ": invalid option " ~ name);
         }
+        if (name !in configuredValues) configuredNames ~= name;
+        configuredValues[name] = enabled;
+    }
+
+    void applyTo(CompletionOptions target) {
+        foreach (name; configuredNames) target.set(name, configuredValues[name], "compopt");
+    }
+
+    void print(File output) {
+        output.write("  (");
+        foreach (name; configuredNames) output.write(" ", name, "=", configuredValues[name] ? "1" : "0");
+        output.writeln(" )");
     }
 }
 
@@ -91,22 +107,104 @@ final class CompletionSpec {
     bool hasWords, hasFilter, externalAction;
 
     this() { options = new CompletionOptions; }
+
+    void print(File output) {
+        options.print(output);
+        output.write("  actions: ");
+        if (callback !is null) output.write("[ShellFuncAction ", callback.name, "] ");
+        if (externalAction) output.write("???CompletionAction ");
+        foreach (action; actions) output.write(completionActionDescription(action));
+        if (hasWords) output.write("DynamicWordsAction ");
+        output.writeln();
+        output.writeln("  extra: ", options.extraDirectories ? "FileSystemAction " : "");
+        output.write("  else: ");
+        if (options.defaultFiles) output.write("FileSystemAction ");
+        if (options.fallbackDirectories) output.write("FileSystemAction ");
+        output.writeln();
+        output.writeln("  predicate: ", hasFilter ? "GlobPredicate " : "DefaultPredicate ");
+        output.writeln("  prefix: ", prefix);
+        // The reference's diagnostic prints the configured prefix on both lines.
+        output.writeln("  suffix: ", prefix);
+    }
 }
 
-private CompletionAction actionByName(string name) {
+private string completionActionDescription(CompletionAction action) {
+    final switch (action) {
+    case CompletionAction.aliases: return "DynamicStrDictAction ";
+    case CompletionAction.command:
+        return "FixedWordsAction DynamicStrDictAction DynamicProcDictAction FixedWordsAction " ~
+            "FileSystemAction ExternalCommandAction ";
+    case CompletionAction.directory, CompletionAction.file: return "FileSystemAction ";
+    case CompletionAction.exported: return "???CompletionAction ";
+    case CompletionAction.procedure: return "DynamicProcDictAction ";
+    case CompletionAction.user: return "UserAction ";
+    case CompletionAction.variable: return "VariablesAction ";
+    case CompletionAction.binding, CompletionAction.builtins, CompletionAction.helpTopic,
+            CompletionAction.jobs, CompletionAction.keyword, CompletionAction.setOption,
+            CompletionAction.shellOption, CompletionAction.signal:
+        return "FixedWordsAction ";
+    }
+}
+
+void printCompletionSpecs(Memory mem) {
+    auto commands = mem.completionSpecs.dup;
+    if ("__fallback" !in commands) {
+        auto spec = new CompletionSpec;
+        spec.actions = [CompletionAction.file];
+        commands["__fallback"] = spec;
+    }
+    if ("__first" !in commands) {
+        auto spec = new CompletionSpec;
+        spec.actions = [CompletionAction.command];
+        commands["__first"] = spec;
+    }
+    auto names = commands.keys;
+    sort(names);
+    auto output = mem.errorFile;
+    output.writeln("[Commands]");
+    foreach (name; names) {
+        output.writeln(name, ":");
+        commands[name].print(output);
+    }
+    output.writeln("[Patterns]\n");
+}
+
+CompletionAction namedCompletionAction(string name, string builtinName) {
     switch (name) {
     case "alias": return CompletionAction.aliases;
+    case "binding": return CompletionAction.binding;
     case "builtin": return CompletionAction.builtins;
     case "command": return CompletionAction.command;
     case "directory": return CompletionAction.directory;
     case "export": return CompletionAction.exported;
     case "file": return CompletionAction.file;
     case "function": return CompletionAction.procedure;
+    case "helptopic": return CompletionAction.helpTopic;
+    case "job", "stopped": return CompletionAction.jobs;
     case "keyword": return CompletionAction.keyword;
+    case "setopt": return CompletionAction.setOption;
+    case "shopt": return CompletionAction.shellOption;
+    case "signal": return CompletionAction.signal;
     case "user": return CompletionAction.user;
     case "variable": return CompletionAction.variable;
-    default: throw new UsageError("complete: unsupported action " ~ name);
+    default: throw new UsageError(builtinName ~ ": invalid action " ~ name);
     }
+}
+
+YshProc findCompletionFunction(string name, Memory mem, string builtinName) {
+    auto value = mem.builtins.shellFunctions.find(name);
+    if (value !is null && value.kind == ValueKind.procValue) {
+        auto callback = cast(YshProc)value.callableValue;
+        if (callback !is null && callback.shellCompatible) return callback;
+    }
+    throw new UsageError(builtinName ~ ": shell function " ~ name ~ " not found");
+}
+
+bool completionFilterMatches(string filter, string candidate) {
+    import yshd.pattern : matchesFnmatchPattern;
+    const exclude = !filter.startsWith("!");
+    auto pattern = exclude ? filter : filter[1 .. $];
+    return matchesFnmatchPattern(pattern, candidate, false) != exclude;
 }
 
 CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] commands) {
@@ -131,22 +229,16 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
             case 'S': spec.suffix = argument(ch); break;
             case 'X': spec.filter = argument(ch); spec.hasFilter = true; break;
             case 'C': argument(ch); spec.externalAction = true; break;
-            case 'F':
-                auto name = argument(ch);
-                auto value = mem.builtins.shellFunctions.find(name);
-                spec.callback = null;
-                if (value !is null && value.kind == ValueKind.procValue)
-                    spec.callback = cast(YshProc)value.callableValue;
-                if (spec.callback is null || !spec.callback.shellCompatible)
-                    throw new UsageError("complete: shell function " ~ name ~ " not found");
-                break;
+            case 'F': spec.callback = findCompletionFunction(argument(ch), mem, "complete"); break;
             case 'o': spec.options.set(argument(ch), flag[0] == '-', "complete"); break;
-            case 'A': spec.actions ~= actionByName(argument(ch)); break;
+            case 'A': spec.actions ~= namedCompletionAction(argument(ch), "complete"); break;
             case 'a': spec.actions ~= CompletionAction.aliases; break;
+            case 'b': spec.actions ~= CompletionAction.binding; break;
             case 'c': spec.actions ~= CompletionAction.command; break;
             case 'd': spec.actions ~= CompletionAction.directory; break;
             case 'e': spec.actions ~= CompletionAction.exported; break;
             case 'f': spec.actions ~= CompletionAction.file; break;
+            case 'j': spec.actions ~= CompletionAction.jobs; break;
             case 'k': spec.actions ~= CompletionAction.keyword; break;
             case 'u': spec.actions ~= CompletionAction.user; break;
             case 'v': spec.actions ~= CompletionAction.variable; break;
@@ -165,18 +257,31 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
 }
 
 CompletionCandidate[] completionActionCandidates(CompletionAction action, string prefix, Memory mem) {
+    import yshd.help_data : canonicalTopicMetadata;
+    import yshd.option_data : optionSpecs;
+
     if (action == CompletionAction.command) return completionCommands(prefix, mem);
     string[] names;
     bool path;
     final switch (action) {
     case CompletionAction.command: assert(0);
-    case CompletionAction.aliases: names = mem.aliases.keys; break;
+    case CompletionAction.aliases: names = mem.aliases.keys; sort(names); break;
+    case CompletionAction.binding: names = ["vi-delete"]; break;
     case CompletionAction.builtins: names = completionBuiltinNames(); break;
     case CompletionAction.directory: names = completionPaths(prefix, true); path = true; break;
     case CompletionAction.exported: names = mem.completionExportNames(); break;
     case CompletionAction.file: names = completionPaths(prefix, false); path = true; break;
+    case CompletionAction.helpTopic: names = canonicalTopicMetadata().keys; sort(names); break;
+    case CompletionAction.jobs: names = ["jobs-not-implemented"]; break;
+    case CompletionAction.keyword: names = completionKeywords.split(); sort(names); break;
     case CompletionAction.procedure: names = completionProcedureNames(mem); break;
-    case CompletionAction.keyword: names = completionKeywords.split(); break;
+    case CompletionAction.setOption, CompletionAction.shellOption:
+        auto builtinName = action == CompletionAction.setOption ? "set" : "shopt";
+        foreach (ref option; optionSpecs)
+            if (option.builtin == builtinName) names ~= option.name;
+        sort(names);
+        break;
+    case CompletionAction.signal: names = ["TODO:signals"]; break;
     case CompletionAction.user: names = completionUserNames(prefix, mem); break;
     case CompletionAction.variable: names = mem.completionVariableNames(prefix); break;
     }

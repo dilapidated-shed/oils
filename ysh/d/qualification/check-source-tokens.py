@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Compare native token reports with the Python Grease CLI."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def observe(shell, directory, *args, stdin=b""):
+    process = subprocess.run(
+        [shell, "--tool", "tokens", *args],
+        cwd=directory, input=stdin, capture_output=True, timeout=10,
+    )
+    return process.returncode, process.stdout, process.stderr
+
+
+def validate(reference, native, directory, mode):
+    source = '# heading\n  answer=42 echo "hello ${name}" \\\n  | cat ∨ echo elsewhere\n'
+    path = directory / "input source.grease"
+    path.write_text(source, encoding="utf-8")
+    empty = directory / "empty source.grease"
+    empty.write_bytes(b"")
+    cases = [
+        ("command", ("-c", source), b"", 0),
+        ("stdin", (), source.encode("utf-8"), 0),
+        ("file", (path,), b"", 0),
+        ("empty command", ("-c", ""), b"", 0),
+        ("empty stdin", (), b"", 0),
+        ("empty file", (empty,), b"", 0),
+        ("synthetic source", ("--location-str", "empty source", "-c", ""), b"", 0),
+        ("quoted word", ("-c", "echo --flag='two words' r'a'"), b"", 0),
+        ("noexec precedence", ("-n", "--ast-format", "none", "-c", "echo plain"), b"", 0),
+        ("no evaluation", ("-c", "touch unwanted"), b"", 0),
+        ("literal dollar", ("-c", 'echo "$"'), b"", 2 if mode == "ysh" else 0),
+    ]
+    for name, args, stdin, status in cases:
+        expected = observe(reference, directory, *args, stdin=stdin)
+        assert expected[0] == status, (mode, name, expected)
+        actual = observe(native, directory, *args, stdin=stdin)
+        assert actual == expected, (mode, name, actual, expected)
+        assert not (directory / "unwanted").exists(), (mode, name)
+
+    unsupported = ("echo first\necho $(touch unwanted)", "echo first\necho >unwanted")
+    for source in unsupported:
+        expected = observe(reference, directory, "-c", source)
+        assert expected[0] == 0 and expected[1], (mode, source, expected)
+        status, stdout, stderr = observe(native, directory, "-c", source)
+        assert status == 2 and not stdout and b"Token output is not yet translated" in stderr, (
+            mode, source, status, stdout, stderr,
+        )
+        assert not (directory / "unwanted").exists(), (mode, source)
+    return len(cases) + len(unsupported)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("native", type=Path)
+    parser.add_argument("--reference-bin-dir", type=Path, default=Path("bin"))
+    args = parser.parse_args()
+    binary = args.native.resolve()
+    references = args.reference_bin_dir.resolve()
+    with tempfile.TemporaryDirectory() as work:
+        count = 0
+        for mode in ("osh", "ysh"):
+            directory = Path(work) / mode
+            directory.mkdir()
+            native = directory / (mode + "-d")
+            native.symlink_to(binary)
+            count += validate(references / mode, native, directory, mode)
+    print(f"source tokens: {count} paired CLI cases passed")
+
+
+if __name__ == "__main__":
+    main()
