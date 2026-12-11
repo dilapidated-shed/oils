@@ -18,6 +18,7 @@ import yshd.debug_frame : DebugFrame, DebugScope;
 import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
+import yshd.program : CaptureBoundaries;
 import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
@@ -2477,6 +2478,7 @@ private class Parser {
     private size_t lastConsumedEnd_;
     private ShellOptions options_;
     private bool retainSyntaxAtoms_;
+    private CaptureBoundaries syntaxCaptures_;
     private ExpressionSyntaxAtoms syntaxAtoms_;
 
     private SpliceSyntax spliceSyntax_;
@@ -2839,7 +2841,7 @@ private class Parser {
         SyntaxNode[] children;
         if (retainSyntaxAtoms_ || validateNested_ || command.indexOf("<<") >= 0)
             parseProgram(command, ReturnMode.shell, options_, null, false, false, false, &spliceSyntax_,
-                null, HereDocumentPolicy.disallow, null, retainSyntaxAtoms_ ? &children : null);
+                null, HereDocumentPolicy.disallow, syntaxCaptures_, retainSyntaxAtoms_ ? &children : null);
         SyntaxNode syntax;
         if (retainSyntaxAtoms_) {
             auto child = children.length ? syntaxCommandList(children) : SyntaxNode.group("command.NoOp", []);
@@ -3592,10 +3594,11 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
 package enum SyntaxExpressionMode { test, testList, parameterDefault }
 
 package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
-        CaptureSyntaxParser capture, SyntaxExpressionMode mode) {
+        CaptureSyntaxParser capture, SyntaxExpressionMode mode, CaptureBoundaries captures = null) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = true;
     parser.syntaxAtoms_.capture = capture;
+    parser.syntaxCaptures_ = captures;
     Expr expression;
     final switch (mode) {
     case SyntaxExpressionMode.test: expression = parser.parse(); break;
@@ -3638,10 +3641,11 @@ size_t expressionAtomEnd(string source, ShellOptions options = null, const Splic
 
 ParsedArguments parseTypedArguments(string source, bool validateNested = false, ShellOptions options = null,
         const SpliceSyntax* spliceSyntax = null, SyntaxNode* singleSyntax = null, SyntaxNode* argumentSyntax = null,
-        CaptureSyntaxParser capture = null) {
+        CaptureSyntaxParser capture = null, CaptureBoundaries captures = null) {
     auto parser = new Parser(source, validateNested, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = singleSyntax !is null || argumentSyntax !is null;
     parser.syntaxAtoms_.capture = capture;
+    if (parser.retainSyntaxAtoms_) parser.syntaxCaptures_ = captures;
     bool deferEvaluation = parser.current_.kind == TokenKind.leftBracket;
     auto arguments = parser.parseArguments(!deferEvaluation, deferEvaluation);
     if (parser.current_.kind != TokenKind.eof) throw new ParseError("unexpected token after typed arguments");
@@ -3651,10 +3655,11 @@ ParsedArguments parseTypedArguments(string source, bool validateNested = false, 
 }
 
 string validateAssignmentTarget(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
-        SyntaxNode* syntax = null, CaptureSyntaxParser capture = null) {
+        SyntaxNode* syntax = null, CaptureSyntaxParser capture = null, CaptureBoundaries captures = null) {
     auto parser = new Parser(source, true, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = syntax !is null;
     parser.syntaxAtoms_.capture = capture;
+    if (parser.retainSyntaxAtoms_) parser.syntaxCaptures_ = captures;
     auto target = parser.parse();
     if (auto variable = cast(VariableExpr)target) {
         if (syntax !is null) *syntax = SyntaxNode.token("Expr_Name", variable.name_);

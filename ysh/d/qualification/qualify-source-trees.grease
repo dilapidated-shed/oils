@@ -1,0 +1,79 @@
+#!/usr/bin/env grease
+set -eu -o pipefail
+var directory = $(dirname "$0")
+var root = $(realpath "$directory/../../..")
+var native = "$root/ysh/d/.build/ysh-d"
+mkdir -p "$root/ysh/d/.build/qualification"
+var output = $(mktemp -d "$root/ysh/d/.build/qualification/source-trees.XXXXXX")
+mkdir "$output/tmp"
+ln -s "$native" "$output/tmp/osh-d"
+ln -s "$native" "$output/tmp/ysh-d"
+printf 'case\tmode\tstatus\n' > "$output/cases.tsv"
+
+proc compare (name, mode, source, status, witness; normalizeIdentity = false) {
+  var caseDir = "$output/$name"
+  mkdir "$caseDir"
+  printf '%s' "$source" > "$caseDir/source"
+  for label in (['native', 'reference']) {
+    var binary = "$output/tmp/$mode-d"
+    if (label === 'reference') { setvar binary = "$root/bin/$mode" }
+    var observed = 0
+    # Run from a private working directory so executing source would leave a
+    # visible trace. Keep the source itself on argv as one inert argument.
+    cd "$output/tmp" {
+      if timeout 10 "$binary" -n --ast-format abbrev-text -c "$source" > "$caseDir/$label.stdout" 2> "$caseDir/$label.stderr" {
+        setvar observed = 0
+      } else { setvar observed = $? }
+    }
+    printf '%s\n' "$observed" > "$caseDir/$label.status"
+  }
+  cmp "$caseDir/reference.status" "$caseDir/native.status"
+  if (normalizeIdentity) {
+    # These assignment cases print two references to a single token.
+    for label in (['native', 'reference']) {
+      var identities = $(grep -oE 'left:\.\.\.0x[0-9a-f]+' "$caseDir/$label.stdout")
+      test "$(printf '%s\n' "$identities" | wc -l)" -eq 2
+      test "$(printf '%s\n' "$identities" | sort -u | wc -l)" -eq 1
+      sed -E 's/left:\.\.\.0x[0-9a-f]+/left:...token/g' "$caseDir/$label.stdout" > "$caseDir/$label.normalized"
+    }
+    diff -u "$caseDir/reference.normalized" "$caseDir/native.normalized"
+  } else {
+    diff -u "$caseDir/reference.stdout" "$caseDir/native.stdout"
+  }
+  diff -u "$caseDir/reference.stderr" "$caseDir/native.stderr"
+  test "$(cat "$caseDir/native.status")" -eq "$status"
+  if test "$status" -eq 0 {
+    test ! -s "$caseDir/native.stderr"
+    grep -F -q -- "$witness" "$caseDir/native.stdout"
+  } else {
+    test ! -s "$caseDir/native.stdout"
+    grep -F -q -- "$witness" "$caseDir/native.stderr"
+  }
+  test ! -e "$output/tmp/sentinel"
+  printf '%s\t%s\t%s\n' "$name" "$mode" "$status" >> "$output/cases.tsv"
+}
+
+compare parameter-and-closure ysh 'cmd ("${word:-$(touch sentinel)}"; form=^(echo hi))' 0 'typed_args:(ArgList'
+compare function-case ysh 'run() { case ("${kind:-a}") { ("a") { echo yes } (else) { return 1 } }; }' 0 'case_arg.YshExpr'
+compare retained-case osh 'case "$item" in (*.o|*.a) echo build ;;& *) echo other ;; esac' 0 'Op_DSemiAmp'
+compare malformed-closure ysh 'cmd (^ (touch sentinel))' 2 'Syntax error in expression (near Id.Arith_Caret)'
+compare literal-block ysh '    cmd { touch sentinel; }' 0 'code_str:"          touch sentinel; "'
+compare pipeline-block ysh 'echo yes | cmd { touch sentinel; }' 0 'code_str:"                 touch sentinel; "'
+compare redirected-block ysh b'  cmd >sentinel (42) {\n  echo hi\n  }' 0 'block:(LiteralBlock'
+compare captured-block ysh 'echo $(cmd { touch sentinel; })' 0 'code_str:"             touch sentinel; "'
+compare extglob-nesting ysh 'echo pre+(one|?(two|three))suffix ,(||)' 0 'word_part.ExtGlob'
+compare extglob-capture ysh 'echo ,(foo,bar|[ab]|*suffix|$(touch sentinel)) >sentinel' 0 'word_part.ExtGlob'
+compare extglob-case osh 'case x in ,(a|b)) echo y ;; esac' 0 'word_part.ExtGlob'
+compare unfinished-extglob ysh 'echo ,(a|☃' 2 'Unexpected EOF reading extended glob that began here'
+compare conditional-precedence osh '[[ ! ( $left < $right ) || -n "$value" && 12 == a* ]]' 0 'bool_expr.LogicalOr'
+compare conditional-aliases osh '⟦ -f ~/file ∧ ¬ ${name:-test} = a?[bc] ⟧' 0 'bool_expr.LogicalNot'
+compare conditional-regex osh '[[ $name =~ ^(alpha|beta)[0-9]+$ ]]' 0 'word_part.BashRegexGroup'
+compare conditional-capture osh '[[ x =~ $(touch sentinel) ]] >sentinel' 0 'bool_expr.Binary'
+compare redirected-append osh 'a+=word >sentinel' 0 'assign_op.PlusEqual' (true)
+compare array-extglob osh 'arr=(,(a|b) ,(c|d))' 0 'InitializerWord.ArrayWord' (true)
+
+var revision = $(git -C "$root" rev-parse HEAD)
+var diffDigest = $(git -C "$root" diff HEAD --binary | sha256sum | cut -d ' ' -f 1)
+printf 'schema\tgrease-d-source-tree-comparison-v1\nsource_revision\t%s\ntracked_diff_sha256\t%s\n' "$revision" "$diffDigest" > "$output/receipt.tsv"
+sha256sum "$0" "$native" "$root/bin/osh" "$root/bin/ysh" "$output/cases.tsv" > "$output/sha256sums.txt"
+cat "$output/cases.tsv"

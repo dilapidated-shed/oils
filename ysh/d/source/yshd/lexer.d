@@ -251,6 +251,7 @@ class Lexer {
         bool shellCommands;
         bool expressionPreview;
         bool shellArray;
+        size_t extendedGlobOffset;
     }
     private Boundary[] boundaries_;
     private Token previousToken_;
@@ -443,7 +444,9 @@ class Lexer {
     }
 
     private Token enterExtendedGlob(Token opener) {
-        boundaries_ ~= Boundary(TokenKind.extendedGlobClose, false, false, false, false, true);
+        auto boundary = Boundary(TokenKind.extendedGlobClose, false, false, false, false, true);
+        boundary.extendedGlobOffset = opener.offset;
+        boundaries_ ~= boundary;
         previousToken_ = opener;
         commandStart_ = false;
         return opener;
@@ -719,9 +722,13 @@ class Lexer {
     private bool beginsExtendedGlob() const {
         if (position_ + 1 >= input_.length || input_[position_ + 1] != '(' ||
                 ",@*+?!".indexOf(input_[position_]) < 0) return false;
-        if (atParameterWordTopLevel && input_[position_] == ',') {
-            // VSub_ArgUnquoted gives a longer literal priority over ',('.
-            return position_ + 2 == input_.length || parameterLiteralStop(input_[position_ + 2]);
+        if (input_[position_] == ',') {
+            // In these lexical modes a longer literal wins over the opener.
+            const after = position_ + 2;
+            if (after < input_.length) {
+                if (inExtendedGlobArm) return extendedGlobLiteralStop(input_[after]);
+                if (atParameterWordTopLevel) return parameterLiteralStop(input_[after]);
+            }
         }
         if (input_[position_] != '@') return true;
         // `$@` is a scalar-word fragment followed by a parenthesis.
@@ -776,6 +783,16 @@ class Lexer {
         return "$`~/}\"'\0\\#%<>@!?+*".indexOf(ch) >= 0;
     }
 
+    private static bool extendedGlobLiteralStop(char ch) {
+        return "\\$`|\"')@*+!?\0".indexOf(ch) >= 0;
+    }
+
+    private LexError unfinishedExtendedGlob() {
+        auto error = new LexError("Unexpected EOF reading extended glob that began here");
+        error.locate(input_, boundaries_[$ - 1].extendedGlobOffset, 2);
+        return error;
+    }
+
     private Token nextPatternWordToken() {
         // These words preserve spaces and shell operators as pattern bytes.
         // Only an arm uses | and ) as delimiters. A replacement's pattern
@@ -784,7 +801,7 @@ class Lexer {
         while (startsWith("\\\n")) position_ += 2;
         auto start = position_;
         if (start == input_.length) {
-            if (arm) throw new LexError("Unexpected EOF reading extended glob");
+            if (arm) throw unfinishedExtendedGlob();
             return Token(TokenKind.eof, "", start);
         }
         auto ch = input_[start];
@@ -805,11 +822,14 @@ class Lexer {
             return Token(TokenKind.parameterSlash, "/", start);
         }
         if (ch == '\\') {
-            if (start + 1 == input_.length) throw new LexError("Unexpected EOF reading extended glob escape");
+            if (start + 1 == input_.length) {
+                if (arm) throw unfinishedExtendedGlob();
+                throw new LexError("Unexpected EOF reading extended glob escape");
+            }
             return shellEscapeToken();
         }
         if (ch == '$') {
-            if (options_ !is null && options_.get("no_parse_dollar")) return nextPlainToken();
+            if (!arm && options_ !is null && options_.get("no_parse_dollar")) return nextPlainToken();
             if (start + 1 < input_.length) {
                 const next = input_[start + 1];
                 if (identifierStart(next) || asciiDigit(next) ||
@@ -821,8 +841,10 @@ class Lexer {
             return nextPlainToken();
         ++position_;
         if (arm) {
-            while (position_ < input_.length && "\\$|'\"`),@*+?!".indexOf(input_[position_]) < 0)
-                ++position_;
+            if (!extendedGlobLiteralStop(ch)) {
+                while (position_ < input_.length && input_[position_ - 1] != '\n' &&
+                        !extendedGlobLiteralStop(input_[position_])) ++position_;
+            }
         } else {
             while (position_ < input_.length && !parameterLiteralStop(input_[position_])) ++position_;
         }
@@ -2032,7 +2054,8 @@ unittest {
 
     auto literals = new Lexer(",($.|$|x\\`)", true);
     assert(literals.next().kind == Kind.extendedGlobOpen);
-    assert(literals.next().text == "$." && literals.next().kind == Kind.extendedGlobPipe);
+    assert(literals.next().text == "$" && literals.next().text == "." &&
+        literals.next().kind == Kind.extendedGlobPipe);
     assert(literals.next().text == "$" && literals.next().kind == Kind.extendedGlobPipe);
     assert(literals.next().text == "x" && literals.next().text == "`");
     assert(literals.next().kind == Kind.extendedGlobClose);

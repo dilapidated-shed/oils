@@ -175,7 +175,12 @@ nested substitutions, arithmetic, `if` branches, plain shell assignments,
 command environment bindings, tilde prefixes, procedures, and functions. It
 also prints retained shell function bodies, control-flow commands, legacy and
 expression `case` arms, common Eggex patterns, typed command arguments and
-closures, and shell parameter expansions in words and expressions.
+closures, and shell parameter expansions in words and expressions. Additional
+covered forms include literal command blocks, retained conditionals, extended
+globs, and single retained assignments with indexing, append, or an unkeyed
+array initializer. The source tree qualification compares exact CLI output
+and status for representative forms and verifies that inspection has no file
+effects.
 
 The October 27 checkpoint's 39 CLI/module suites, 38 library suites, original
 owner smoke and producer controls remain historical evidence. The final

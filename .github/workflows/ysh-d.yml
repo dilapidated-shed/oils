@@ -445,6 +445,9 @@ jobs:
       - name: Compare native source token reports with Grease
         run: python3 ysh/d/qualification/check-source-tokens.py ysh/d/.build/ysh-d
 
+      - name: Compare native abbreviated syntax trees with Grease
+        run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-source-trees.grease
+
       - name: Qualify retained hash and shared executable cache through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-hash.grease
 
