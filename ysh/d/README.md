@@ -1,5 +1,8 @@
 # YSH in D
 
+See [Trying Grease with a programmer’s keyboard](semantic-keys.md) for
+the experimental operators, intentional pattern fixes and independent tests.
+
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
 The December 10 [hosted full-suite run](https://github.com/dilapidated-shed/oils/actions/runs/48587603654)

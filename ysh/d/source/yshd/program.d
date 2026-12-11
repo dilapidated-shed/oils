@@ -8624,7 +8624,7 @@ class ProgramParser {
                     word.append(part.token.text, true);
                     break;
                 default:
-                    word.append(part.source, false);
+                    word.appendLiteral(part.source);
                     break;
                 }
             }
@@ -8886,7 +8886,10 @@ class ProgramParser {
                     if (part.kind == TokenKind.rightParen && regexDepth) --regexDepth;
                 }
                 end += literalTokenLength(current_);
-                result.append(source_[current_.offset .. end], false);
+                auto spelling = source_[current_.offset .. end];
+                if (pattern || lexer_.atParameterWordTopLevel || lexer_.inExtendedGlobArm)
+                    result.append(spelling, false);
+                else result.appendLiteral(spelling);
                 consumed = true;
                 advance();
             }

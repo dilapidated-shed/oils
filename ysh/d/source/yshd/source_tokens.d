@@ -384,6 +384,13 @@ package final class SourceTokenTape {
                 literalStart = start;
             }
             switch (part.token.kind) {
+            case TokenKind.name:
+                if (part.source == "✱") {
+                    literal(output, source_[literalStart .. start]);
+                    emit(output, "Lit_PathStar", part.source);
+                    literalStart = past;
+                }
+                break;
             case TokenKind.stringValue: case TokenKind.doubleQuoted: case TokenKind.charValue:
             case TokenKind.dollar:
                 literal(output, source_[literalStart .. start]);
@@ -400,7 +407,7 @@ package final class SourceTokenTape {
                     quote(output, part.source, true);
                     afterQuote = output.length;
                 } else if (part.token.kind == TokenKind.charValue) {
-                    if (part.source.length != 2 || part.source[0] != '\\') unsupported(start);
+                    if ((part.source.length != 2 && part.source != "\\✱") || part.source[0] != '\\') unsupported(start);
                     emit(output, "Lit_EscapedChar", part.source);
                 } else if (variable(output, part.source) != part.source.length) unsupported(start);
                 literalStart = past;
