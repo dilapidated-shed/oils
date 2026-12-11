@@ -22,10 +22,16 @@ private struct SourceToken {
     string bytes;
 }
 
-private struct SourceWord {
+private struct SourceSpan {
     size_t start;
     size_t end;
     BraceWordPart[] parts;
+    string kind;
+}
+
+private struct MaskedSource {
+    string parsed;
+    string original;
 }
 
 private enum GapState { lineStart, afterWord, operand }
@@ -47,22 +53,66 @@ private bool literalByte(char ch) {
 package final class SourceTokenTape {
     private string source_;
     private ShellOptions options_;
-    private SourceWord[] words_;
+    private SourceSpan[] spans_;
+    private MaskedSource[] maskedSources_;
 
     this(string source, ShellOptions options) {
         source_ = source;
         options_ = options;
     }
 
+    private static bool isSlice(string fragment, string parent) {
+        return fragment.ptr >= parent.ptr &&
+            fragment.ptr + fragment.length <= parent.ptr + parent.length;
+    }
+
+    private string originalBytes(string fragment) const {
+        if (isSlice(fragment, source_)) return fragment;
+        foreach_reverse (mapping; maskedSources_) {
+            if (!isSlice(fragment, mapping.parsed)) continue;
+            auto start = cast(size_t)(fragment.ptr - mapping.parsed.ptr);
+            return mapping.original[start .. start + fragment.length];
+        }
+        return null;
+    }
+
     bool contains(string fragment) const {
-        return fragment.ptr >= source_.ptr &&
-            fragment.ptr + fragment.length <= source_.ptr + source_.length;
+        return originalBytes(fragment).ptr !is null;
+    }
+
+    // Command parsing masks redirects with spaces. They occupy the same byte
+    // ranges in token mode, so unaffected word slices can be mapped directly.
+    void pushMaskedSource(string parsed, string source) {
+        auto original = originalBytes(source);
+        assert(original.ptr !is null && parsed.length == original.length);
+        maskedSources_ ~= MaskedSource(parsed, original);
+    }
+
+    void popMaskedSource() {
+        maskedSources_ = maskedSources_[0 .. $ - 1];
     }
 
     void word(string spelling, BraceWordPart[] parts) {
-        if (!contains(spelling) || !spelling.length || !parts.length) return;
-        auto start = cast(size_t)(spelling.ptr - source_.ptr);
-        words_ ~= SourceWord(start, start + spelling.length, parts);
+        auto original = originalBytes(spelling);
+        if (!original.length || !parts.length) return;
+        auto start = offset(original);
+        if (original.ptr != spelling.ptr) {
+            if (original != spelling) unsupported(start);
+            parts = parts.dup;
+            foreach (ref part; parts) {
+                if (!isSlice(part.source, spelling)) unsupported(start);
+                part.source = originalBytes(part.source);
+            }
+        }
+        spans_ ~= SourceSpan(start, start + original.length, parts);
+    }
+
+    void token(string spelling, string kind) {
+        auto original = originalBytes(spelling);
+        if (!original.length) return;
+        auto start = offset(original);
+        if (!kind.length || original != spelling) unsupported(start);
+        spans_ ~= SourceSpan(start, start + original.length, null, kind);
     }
 
     private void unsupported(size_t offset) {
@@ -72,7 +122,7 @@ package final class SourceTokenTape {
     }
 
     private size_t offset(string source) const {
-        assert(contains(source));
+        assert(isSlice(source, source_));
         return cast(size_t)(source.ptr - source_.ptr);
     }
 
@@ -311,7 +361,7 @@ package final class SourceTokenTape {
         emit(output, doubleQuoted ? "Right_DoubleQuote" : "Right_SingleQuote", bytes[$ - 1 .. $]);
     }
 
-    private void renderWord(ref SourceToken[] output, SourceWord word) {
+    private void renderWord(ref SourceToken[] output, SourceSpan word) {
         size_t cursor = word.start;
         size_t literalStart = cursor;
         size_t firstToken = output.length;
@@ -389,15 +439,16 @@ package final class SourceTokenTape {
     }
 
     SourceTokenReport report() {
-        sort!((left, right) => left.start < right.start)(words_);
+        sort!((left, right) => left.start < right.start)(spans_);
         SourceToken[] tokens;
         size_t cursor;
         GapState state;
-        foreach (word; words_) {
-            if (word.start < cursor) unsupported(word.start);
-            gap(tokens, source_[cursor .. word.start], state);
-            renderWord(tokens, word);
-            cursor = word.end;
+        foreach (span; spans_) {
+            if (span.start < cursor) unsupported(span.start);
+            gap(tokens, source_[cursor .. span.start], state);
+            if (span.kind.length) emit(tokens, span.kind, source_[span.start .. span.end]);
+            else renderWord(tokens, span);
+            cursor = span.end;
             state = GapState.afterWord;
         }
         gap(tokens, source_[cursor .. $], state);

@@ -21,6 +21,8 @@ package final class SyntaxNode {
     SyntaxField[] fields;
     // The contents of a word and the token that anchors it are independent.
     SyntaxNode wordStart;
+    // Match ASDL's repeated-object display where the parser shares a node.
+    bool trackIdentity;
 
     static SyntaxNode leaf(string contents) {
         auto node = new SyntaxNode;
@@ -346,6 +348,13 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
         case TokenKind.charValue:
             if (spelling.length != 2 || spelling[0] != '\\') return null;
             node = escapedLiteral(spelling);
+            break;
+        case TokenKind.leftBracket:
+        case TokenKind.rightBracket:
+        case TokenKind.equal:
+            if (parsed.length != 1) return null;
+            const id = spelling == "[" ? "Lit_LBracket" : spelling == "]" ? "Lit_RBracket" : "Lit_Equals";
+            node = SyntaxNode.token(id, spelling);
             break;
         default:
             foreach (ch; spelling) {

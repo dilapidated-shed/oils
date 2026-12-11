@@ -245,6 +245,7 @@ class Lexer {
         bool extendedGlob;
         bool shellCommands;
         bool expressionPreview;
+        bool shellArray;
     }
     private Boundary[] boundaries_;
     private Token previousToken_;
@@ -260,6 +261,11 @@ class Lexer {
     package CaptureBoundaries captureBoundaries;
     package size_t captureReadEnd;
     package bool retainedCasePattern;
+
+    package void enterShellArrayLiteral() {
+        assert(boundaries_.length && boundaries_[$ - 1].close == TokenKind.rightParen);
+        boundaries_[$ - 1].shellArray = true;
+    }
 
     this(string input, bool emitNewlines = false, size_t startOffset = 0, bool recognizeHereDocuments = true,
             ShellOptions options = null, HereDocument[] inheritedDocuments = [], size_t priorDocumentEnd = 0,
@@ -462,7 +468,8 @@ class Lexer {
         bool declarationBody = declarationHeader_ && !expressionDepth_ && token.kind == TokenKind.leftBrace;
         if ((token.kind == TokenKind.leftBrace || token.kind == TokenKind.rightBrace) &&
                 !boundary.expression && !boundary.parameter && !substitution &&
-                (retainedCasePattern || (emitNewlines_ && !expressionCommand_ && !expressionDepth_ &&
+                (retainedCasePattern || (emitNewlines_ && !expressionCommand_ &&
+                    (!expressionDepth_ || boundary.shellArray) &&
                     !declarationBody && braceInWord(token.offset)))) token.kind = TokenKind.name;
         token.wordBracket = emitNewlines_ && options_ !is null && !options_.get("parse_bracket") &&
             !expressionCommand_ && !bracketArguments_ && !boundary.expression && !substitution && !conditional &&
@@ -796,10 +803,13 @@ class Lexer {
             if (start + 1 == input_.length) throw new LexError("Unexpected EOF reading extended glob escape");
             return shellEscapeToken();
         }
-        if (ch == '$' && start + 1 < input_.length) {
-            auto afterDollar = input_[start + 1];
-            if (identifierStart(afterDollar) || asciiDigit(afterDollar) ||
-                    "!?@#$*-{[(\"'".indexOf(afterDollar) >= 0) return nextPlainToken();
+        if (ch == '$') {
+            if (options_ !is null && options_.get("no_parse_dollar")) return nextPlainToken();
+            if (start + 1 < input_.length) {
+                const next = input_[start + 1];
+                if (identifierStart(next) || asciiDigit(next) ||
+                        "!?@#$*-{[(\"'".indexOf(next) >= 0) return nextPlainToken();
+            }
         }
         if (ch == '\'' || ch == '"' || ch == '`') return nextPlainToken();
         if (ch == '@' && startsWith("@("))

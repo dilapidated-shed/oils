@@ -33,6 +33,11 @@ def validate(reference, native, directory, mode):
         ("noexec precedence", ("-n", "--ast-format", "none", "-c", "echo plain"), b"", 0),
         ("no evaluation", ("-c", "touch unwanted"), b"", 0),
         ("literal dollar", ("-c", 'echo "$"'), b"", 2 if mode == "ysh" else 0),
+        ("redirect only", ("-c", ">unwanted"), b"", 0),
+        ("interleaved redirects", ("-c", 'echo 2>&1 left >"unwanted" right'), b"", 0),
+        ("redirects in pipeline", ("-c", "cat 2\\\n<file | echo {fd}>unwanted done"), b"", 0),
+        ("combined output redirect", ("-c", "echo both &>>unwanted"), b"", 0),
+        ("here string", ("-c", 'cat <<<"$word"'), b"", 0),
     ]
     for name, args, stdin, status in cases:
         expected = observe(reference, directory, *args, stdin=stdin)
@@ -41,7 +46,11 @@ def validate(reference, native, directory, mode):
         assert actual == expected, (mode, name, actual, expected)
         assert not (directory / "unwanted").exists(), (mode, name)
 
-    unsupported = ("echo first\necho $(touch unwanted)", "echo first\necho >unwanted")
+    unsupported = (
+        "echo first\necho $(touch unwanted)",
+        "echo first\necho >$(touch unwanted)",
+        "echo first\ncat <<EOF\ncontent\nEOF\n",
+    )
     for source in unsupported:
         expected = observe(reference, directory, "-c", source)
         assert expected[0] == 0 and expected[1], (mode, source, expected)
