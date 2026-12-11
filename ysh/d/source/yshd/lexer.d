@@ -612,8 +612,10 @@ class Lexer {
         document.operatorOffset = offset;
         auto cursor = position_;
         if (cursor < input_.length && input_[cursor] == '-') { document.stripTabs = true; ++cursor; }
+        auto wordStart = cursor;
         string delimiter;
         bool sawWord;
+        bool inspectWord, dynamicWord;
         char quote = 0;
         while (cursor < input_.length) {
             auto ch = input_[cursor];
@@ -631,7 +633,18 @@ class Lexer {
             if (!sawWord && ch == '#') break; // A comment cannot supply the delimiter word.
             if (!quote && (ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' ||
                     ch == '|' || ch == '&' || ch == '<' || ch == '>')) break;
+            if (!sawWord) wordStart = cursor;
             sawWord = true;
+            if (quote != '\'' && ch == '$') {
+                inspectWord = true;
+                if (cursor + 1 < input_.length) {
+                    const next = input_[cursor + 1];
+                    dynamicWord = dynamicWord || identifierStart(next) ||
+                        "0123456789?!@#$*-{([".indexOf(next) >= 0;
+                }
+            } else if (quote != '\'' && ch == '`') {
+                inspectWord = dynamicWord = true;
+            }
             ++cursor;
             if (ch == quote && quote) { quote = 0; document.quoted = true; }
             else if (!quote && (ch == '\'' || ch == '"')) { quote = ch; document.quoted = true; }
@@ -649,6 +662,12 @@ class Lexer {
         if (!sawWord || quote) {
             position_ = cursor;
             throw new LexError("invalid here document delimiter");
+        }
+        if (inspectWord || document.quoted) {
+            import yshd.program : parseHereDocumentDelimiter;
+            size_t wordEnd;
+            delimiter = parseHereDocumentDelimiter(input_[wordStart .. $], options_, spliceSyntax, dynamicWord, wordEnd);
+            cursor = wordStart + wordEnd;
         }
         document.wordEnd = cursor;
         if (captureBoundaries !is null) {

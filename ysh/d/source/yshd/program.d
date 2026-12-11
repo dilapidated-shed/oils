@@ -53,7 +53,7 @@ import yshd.bracket : unaryTestOperators, fileBinaryOperators, evaluateUnaryTest
     evaluateFileComparison;
 import yshd.eggex : Eggex, parseEggex;
 import yshd.value : Value, ValueKind, YshDict, UsageError, FatalRuntimeError, UnsetVariableError,
-    StructuredError, YshError, YshTypeError, ClosedDescriptorError, WordExpansionFailure, kindName,
+    SourceErrorSpan, StructuredError, YshError, YshTypeError, ClosedDescriptorError, WordExpansionFailure, kindName,
     stringify, toBool, exactlyEqual, shellArrayKeys, shellArrayValues;
 
 private class IfCommand {
@@ -1035,6 +1035,9 @@ class ProgramParser {
     private ptrdiff_t lastPipeAmpOffset_ = -2;
     private size_t pipeAmpLineEnd_;
     private bool pipeAmpAfterSibling_;
+    private ptrdiff_t lastHereDocumentOffset_ = -2;
+    private size_t hereDocumentLineEnd_;
+    private bool hereDocumentAfterSibling_;
     private bool validateAllLogicalLines_;
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
@@ -1580,12 +1583,36 @@ class ProgramParser {
         return pipeAmpAfterSibling_;
     }
 
+    private bool hereDocumentAfterSibling(size_t start) {
+        if (lastHereDocumentOffset_ == -2) lastHereDocumentOffset_ = source_.lastIndexOf("<<");
+        if (cast(ptrdiff_t)start > lastHereDocumentOffset_) return false;
+        if (start < hereDocumentLineEnd_) return hereDocumentAfterSibling_;
+        auto line = source_[start .. $];
+        const newline = line.indexOf('\n');
+        if (newline >= 0) line = line[0 .. newline];
+        hereDocumentLineEnd_ = start + line.length;
+        hereDocumentAfterSibling_ = false;
+        const sibling = line.indexOf(';');
+        if (sibling < 0) return false;
+        line = line[sibling + 1 .. $];
+        for (auto shift = line.indexOf("<<"); shift >= 0; shift = line.indexOf("<<")) {
+            auto next = cast(size_t)shift + 2;
+            if (next == line.length || line[next] != '<') {
+                hereDocumentAfterSibling_ = true;
+                return true;
+            }
+            line = line[next + 1 .. $]; // A here-string has no delimiter.
+        }
+        return false;
+    }
+
     // Syntax errors belong to the same logical line as earlier sibling
     // commands. Keep the source suffix intact for continuations and here docs.
     private void validateBeforeExecutingLine(bool alwaysValidate) {
         auto start = current_.offset;
         if (start < checkedSyntaxEnd_) return;
-        if (!alwaysValidate && !mayContainSplice(start) && !strictWordLineHasEffects(start) && !pipeAmpOnLine(start)) {
+        if (!alwaysValidate && !mayContainSplice(start) && !strictWordLineHasEffects(start) &&
+                !pipeAmpOnLine(start) && !hereDocumentAfterSibling(start)) {
             if (lastBraceRangeStart_ == -2) lastBraceRangeStart_ = lastBraceRangeStart(source_);
             if (cast(ptrdiff_t)start > lastBraceRangeStart_) return;
         }
@@ -11212,6 +11239,64 @@ void validateShellWords(string source, ShellOptions options = null, const Splice
         if (parser.current_.kind == TokenKind.newline) { parser.advance(); continue; }
         if (parser.current_.kind == TokenKind.newline) parser.advance();
         else parser.readCommandWord(null);
+    }
+}
+
+/// Read a delimiter with the same quote and escape grammar as any shell
+/// word. The isolated word parser cannot register outer here-documents.
+package string parseHereDocumentDelimiter(string source, ShellOptions options,
+        const SpliceSyntax* spliceSyntax, bool dynamicWord, out size_t end) {
+    auto parser = new ProgramParser(source, true, ReturnMode.shell, true, options,
+        null, false, false, spliceSyntax);
+    auto first = parser.current_;
+    BraceWordPart[] parts;
+    string[] words;
+    try { words = parser.readCommandWord(null, false, WordUse.argument, false, &end, &parts); }
+    catch (ParseError error) {
+        if (error.msg.endsWith("(OILS-ERR-17)")) {
+            // The reference underlines the quoted part when bare text follows it.
+            foreach_reverse (part; parts) {
+                if (part.token.kind != TokenKind.stringValue && part.token.kind != TokenKind.doubleQuoted) continue;
+                error.sourceSpan = SourceErrorSpan(source, part.token.offset, 1);
+                break;
+            }
+        }
+        throw error;
+    }
+    if (dynamicWord) {
+        auto error = new ParseError("Invalid here doc delimiter");
+        error.locate(source, first.offset, ProgramParser.debugWordLength(source, first));
+        throw error;
+    }
+    return words[0];
+}
+
+unittest {
+    import std.exception : collectException;
+
+    foreach (ysh; [false, true]) {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", ysh);
+        foreach (delimiter; ["$name", "\"${name}\"", "$(printf END)"]) {
+            auto source = "printf leaked; cat <<" ~ delimiter ~ "\nbody\nEND\n";
+            auto error = collectException!ParseError(executeProgram(source, mem));
+            assert(error !is null && error.msg == "Invalid here doc delimiter");
+            assert(error.sourceSpan.source.ptr + error.sourceSpan.offset == source.ptr + 21);
+            output.rewind();
+            assert(output.readln().length == 0);
+        }
+        auto source = "printf ready; cat <<'E'ND\n$HOME\nEND\n";
+        auto error = collectException!ParseError(executeProgram(source, mem));
+        output.rewind();
+        if (ysh) {
+            assert(error !is null && error.msg.endsWith("(OILS-ERR-17)"));
+            assert(error.sourceSpan.source.ptr + error.sourceSpan.offset == source.ptr + 20);
+            assert(output.readln().length == 0);
+        } else {
+            assert(error is null);
+            assert(output.readln() == "ready$HOME\n");
+        }
     }
 }
 
