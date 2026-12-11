@@ -507,8 +507,8 @@ int runSourceJob(string[] stages, Memory mem,
             background ? TraceProcessKind.fork : TraceProcessKind.forkWait, [], mem);
     if (background) {
         mem.lastBackgroundPid = job.pidForWait();
-        if (mem.jobs.terminal !is null)
-            mem.errorFile.writef("[%%%d] PID %d Started\n", job.id, job.group);
+        if (mem.options.get("interactive"))
+            mem.errorFile.writef("[%%%d] PID %d Started\n", job.id, job.pidForWait());
         return 0;
     }
     return mem.jobs.waitFor(job, mem, false);

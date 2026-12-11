@@ -196,6 +196,10 @@ still runs the last stage so builtins can update shell state. Shell-aware
 completion and terminal job control remain partial, including suspension of
 pipelines with Ctrl-Z.
 
+Interactive sessions report completed background processes and pipelines before
+the next prompt, including after a blank line. An explicit `wait` still returns
+the reaped job's exit status.
+
 `ENV` is a YSH object. `propView(ENV)` exposes its current properties for
 reading and editing. A command prefix adds a layer over the previous `ENV`,
 and child processes inherit string values from those layers. Shell settings

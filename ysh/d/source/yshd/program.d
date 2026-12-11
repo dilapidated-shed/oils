@@ -10103,9 +10103,11 @@ int executeInteractiveCommand(string source, Memory mem,
             mem.diagnostic("ysh-d: " ~ parsed.error);
             continue;
         }
-        // Execute the validated line and its here-documents without exposing
-        // any following input to the executor's lexical lookahead.
-        if (!parsed.hasCommand || mem.options.get("noexec")) continue;
+        if (!parsed.hasCommand) {
+            mem.jobs.pollInteractive(mem);
+            continue;
+        }
+        if (mem.options.get("noexec")) continue;
         if (interrupted) {
             // Without line editing, the reference reads through the complete
             // command, then consumes SIGINT before executing its first leaf.
@@ -10113,6 +10115,9 @@ int executeInteractiveCommand(string source, Memory mem,
             status = mem.lastStatus = 130;
             continue;
         }
+        scope (success) mem.jobs.pollInteractive(mem);
+        // Execute the validated line and its here-documents without exposing
+        // any following input to the executor's lexical lookahead.
         try {
             executeProgram(line, mem);
             status = mem.lastStatus;

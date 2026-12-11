@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 
 def identity(label):
     message = f"{label} {os.getpid()} {os.getpgrp()} {os.tcgetpgrp(0)}\n"
@@ -39,6 +40,12 @@ if len(sys.argv) > 1:
         recorded = Path("background.tmp")
         recorded.write_text(f"{os.getpid()} {os.getpgrp()} {os.tcgetpgrp(0)}\n")
         recorded.rename("background.identity")
+    elif label == "notice":
+        deadline = time.monotonic() + 2
+        while not Path("release-notice").exists():
+            assert time.monotonic() < deadline, "notification worker was never released"
+            time.sleep(0.005)
+        sys.exit(7)
     else:
         identity(label)
     sys.exit(0)
@@ -155,7 +162,7 @@ with terminal() as (shell_pid, master, expect, send, finish, cleanup):
     resumed = tuple(map(int, expect(rb"resumed (\d+) (\d+) (\d+)\r\n").groups()))
     assert resumed == (worker_pid, worker_pid, worker_pid), resumed
     send(b"\x03")
-    expect(PROMPT)
+    assert expect(rb"\[%1\].* Done\r\n|" + PROMPT).group(0) == PROMPT
     assert os.tcgetpgrp(master) == shell_pid
     send(b'write -- "$?"' + ENTER)
     expect(rb"\r\n130\r\n" + PROMPT)
@@ -189,6 +196,53 @@ with terminal() as (shell_pid, master, expect, send, finish, cleanup):
     finish()
 print("foreground and background fork groups")
 
+def expect_done(expect, send, job_id, kind, pid):
+    notice = rb"\[%%%d\] %s %d Done\r\n" % (job_id, kind, pid)
+    event = notice + b"|" + PROMPT
+    Path("release-notice").touch()
+    deadline = time.monotonic() + PHASE_TIMEOUT
+    while True:
+        assert time.monotonic() < deadline, "blank lines did not report job completion"
+        send(ENTER)
+        if expect(event).group(0).startswith(b"[%"):
+            expect(PROMPT)
+            break
+        time.sleep(0.005)
+    send(ENTER)
+    assert expect(event).group(0) == PROMPT, "job completion was reported again"
+    Path("release-notice").unlink()
+
+
+with terminal() as (_, _, expect, send, finish, cleanup):
+    expect(PROMPT)
+    send(b"shopt -u errexit" + ENTER)
+    expect(PROMPT)
+    send(b"fork { python3 foreground-worker.py notice }" + ENTER)
+    pid = int(expect(rb"\[%1\] PID (\d+) Started\r\n").group(1))
+    cleanup.append(pid)
+    expect(PROMPT)
+    send(b"false" + ENTER)
+    expect(PROMPT)
+    expect_done(expect, send, 1, b"PID", pid)
+    send(b'write -- "last=$?"; jobs; wait $!; write -- "waited=$?"' + ENTER)
+    expect(rb"\r\nlast=1\r\n%%1 %d  Exited [^\r\n]+\r\nwaited=7\r\n" % pid + PROMPT)
+
+    send(b"shopt -u no_parse_osh" + ENTER)
+    expect(PROMPT)
+    send(b"python3 foreground-worker.py notice | true &" + ENTER)
+    job_id, last = map(int, expect(rb"\[%(\d+)\] PID (\d+) Started\r\n").groups())
+    expect(PROMPT)
+    send(b"jobs -p" + ENTER)
+    group = int(expect(rb"\r\n(\d+)\r\n" + PROMPT).group(1))
+    cleanup.append(group)
+    assert group != last, (group, last)
+    expect_done(expect, send, job_id, b"PGID", group)
+    send(b'wait $!; write -- "waited=$?"' + ENTER)
+    expect(rb"\r\nwaited=0\r\n" + PROMPT)
+    send(b"\x04")
+    finish()
+print("background completion and wait status")
+
 with terminal(nested=True) as (_, master, expect, send, finish, cleanup):
     shell_pid, original = map(int, expect(rb"nested (\d+) (\d+)\r\n").groups())
     cleanup.append(shell_pid)
@@ -203,6 +257,7 @@ print("restore original terminal group")
 ## STDOUT:
 stop, resume, interrupt
 foreground and background fork groups
+background completion and wait status
 restore original terminal group
 ## END
 ## stderr-json: ""

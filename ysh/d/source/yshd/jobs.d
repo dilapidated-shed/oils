@@ -65,6 +65,7 @@ class Job {
     int group;
     bool visible;
     bool consumed;
+    private bool foreground;
 
     this(int[] pids, int group, bool visible, string[] descriptions) {
         this.pids = pids;
@@ -170,6 +171,7 @@ class JobTable {
 
     private struct WaitEvent {
         Job job;
+        bool observed;
         int exitedPid;
         int exitStatus;
     }
@@ -181,6 +183,7 @@ class JobTable {
             auto result = waitpid(pid, &raw, (wantStops ? WUNTRACED : 0) | (noHang ? WNOHANG : 0));
             if (result == 0) return 0;
             if (result > 0) {
+                event.observed = true;
                 import yshd.process : reportChildSignal;
                 if (WIFEXITED(raw) || WIFSIGNALED(raw)) {
                     event.exitedPid = result;
@@ -200,7 +203,15 @@ class JobTable {
                     throw new YshError("reaped an unregistered shell child " ~ to!string(result), 127);
                 if (mem !is null) {
                     reportChildSignal(raw, mem);
-                    if (event.exitedPid) mem.trace.processEnd(result, event.exitStatus, mem);
+                    if (event.exitedPid) {
+                        auto job = event.job;
+                        if (job !is null && job.visible && !job.foreground && job.done() &&
+                                mem.options.get("interactive")) {
+                            auto kind = job.pids.length > 1 ? "PGID" : "PID";
+                            mem.errorFile.writef("[%%%d] %s %d Done\n", job.id, kind, job.pids[0]);
+                        }
+                        mem.trace.processEnd(result, event.exitStatus, mem);
+                    }
                 }
                 return 0;
             }
@@ -211,6 +222,16 @@ class JobTable {
                 continue;
             }
             throw new YshError("waitpid failed: " ~ to!string(strerror(errno)), 2);
+        }
+    }
+
+    /// Report child transitions before the next interactive prompt. Leave the
+    /// reaped job in the table so an explicit wait can still read its status.
+    void pollInteractive(Memory mem) {
+        if (!ownsAllChildren) return;
+        while (true) {
+            WaitEvent event;
+            if (waitOne(-1, event, mem, true, true) != 0 || !event.observed) return;
         }
     }
 
@@ -418,7 +439,7 @@ class JobTable {
                 if (job.pids.length > 1 && i == 0) continue;
                 auto id = i == 0 ? "%" ~ to!string(job.id) : "  ";
                 auto state = job.states[i] == ChildState.running ? "Running"
-                    : job.states[i] == ChildState.done ? "Done" : "Stopped";
+                    : job.states[i] == ChildState.done ? "Exited" : "Stopped";
                 mem.outputFile.writef("%s %d %7s [subprog] %s\n", id, pid, state, job.descriptions[i]);
             }
         }
@@ -434,6 +455,8 @@ class JobTable {
     int foreground(string[] words, Memory mem) {
         auto job = find(words.length ? words[0] : "", true);
         if (job is null || !job.group) { mem.errorFile.writeln("fg: No job to put in the foreground"); return 1; }
+        job.foreground = true;
+        scope (exit) job.foreground = false;
         if (terminal !is null) {
             terminal.giveTo(job.group);
             scope (failure) terminal.reclaim(mem.foregroundPipelineGroup);
