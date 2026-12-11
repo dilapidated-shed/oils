@@ -289,7 +289,7 @@ private SyntaxNode arithmeticWordSyntax(string source, CaptureSyntaxParser captu
         if (ch == '`' || (ch == '$' && position < source.length && "([".indexOf(source[position]) >= 0)) {
             size_t consumed;
             const end = ch == '$' && source[position] == '[' ? delimitedEnd(source, position, ']') : source.length;
-            part = capture(source[start .. end], false, consumed);
+            part = capture(source[start .. end], false, consumed, TokenKind.eof);
             position = start + consumed;
         } else {
             TokenKind kind;

@@ -1,10 +1,77 @@
 module yshd.condition_test;
 
 version (unittest) {
+    import std.exception : assertThrown;
     import std.stdio : File;
-    import yshd.program : executeProgram, parseProgram;
+    import std.string : indexOf;
+    import yshd.expr : ParseError;
+    import yshd.options : ShellOptions;
+    import yshd.program : executeProgram, parseProgram, syntaxTreeText;
     import yshd.state : Memory;
     import yshd.value : YshError;
+
+    unittest {
+        auto options = new ShellOptions();
+        auto chain = syntaxTreeText("⟦ a -a b ∧ ¬ c ⟧", options);
+        assert(chain == q"EOS
+(command.DBracket
+  left:<KW_DLeftBracket "⟦">
+  expr:(bool_expr.LogicalAnd
+    left:(bool_expr.WordTest w:(w <Lit_Chars a>))
+    right:(bool_expr.LogicalAnd
+      left:(bool_expr.WordTest w:(w <Lit_Chars b>))
+      right:(bool_expr.LogicalNot
+        child:(bool_expr.WordTest w:(w <Lit_Chars c>))
+      )
+    )
+  )
+  right:<Lit_DRightBracket "⟧">
+)
+EOS"[0 .. $ - 1]);
+        auto overloaded = syntaxTreeText("[[ -n == -n ⟧", options);
+        assert(overloaded.indexOf("op_id:BoolBinary_GlobDEqual") >= 0);
+        assert(overloaded.indexOf("left:(w <BoolUnary_n -n>)") >= 0);
+        assert(overloaded.indexOf("right:(w <BoolUnary_n -n>)") >= 0);
+        auto delimiter = syntaxTreeText("⟦ -n ]] ⟧", options);
+        assert(delimiter.indexOf(`child:(w <Lit_DRightBracket "]]">)`) >= 0);
+        auto regex = syntaxTreeText("[[ x =~ ^(a b|c)[0-9]+$ ]]", options);
+        assert(regex.indexOf("op_id:BoolBinary_EqualTilde") >= 0);
+        assert(regex.indexOf("word_part.BashRegexGroup") >= 0);
+        assert(regex.indexOf("<Lit_Chars a>\n          <Lit_Chars \" \">\n          <Lit_Chars b>") >= 0);
+        assertThrown!ParseError(syntaxTreeText("[[ ! ! a ]]", options));
+        assertThrown!ParseError(syntaxTreeText("⟦ -n x ⟧", new ShellOptions(true)));
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        foreach (source; ["[[ -n == (a b) ]]", "⟦ -a < (a b) ⟧", "[[ (-n) ]]"]) {
+            assertThrown!ParseError(executeProgram(source, mem), source);
+        }
+        executeProgram("[[ ( x =~ (a b|x) ) && -n x ]]", mem);
+        assert(mem.lastStatus == 0);
+        executeProgram("[[ ')' =~ ) ]]", mem);
+        assert(mem.lastStatus == 0);
+        auto standalone = syntaxTreeText("[[ ')' =~ ) ]]", mem.options);
+        assert(standalone.indexOf(`right:<Op_RParen ")">`) >= 0);
+    }
+
+    unittest {
+        auto output = File.tmpfile();
+        auto errors = File.tmpfile();
+        auto mem = new Memory(output, errors);
+        executeProgram("value=expanded\ncat <<FIRST; ⟦ a <=z ⟧; cat <<'SECOND'\n"
+            ~ "$value\nFIRST\n$value\nSECOND\n"
+            ~ "printf '%s\\n' \"$(cat <<'END'; [[ x == x ]]\n"
+            ~ "captured ) \"\nEND\n)\"\n", mem);
+        assert(mem.lastStatus == 0);
+        output.rewind();
+        assert(output.readln() == "expanded\n");
+        assert(output.readln() == "$value\n");
+        assert(output.readln() == "captured ) \"\n");
+        assert(output.readln().length == 0);
+        errors.rewind();
+        assert(errors.readln().length == 0);
+    }
 
     unittest {
         auto output = File.tmpfile();

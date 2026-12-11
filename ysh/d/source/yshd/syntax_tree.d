@@ -104,7 +104,8 @@ package SyntaxNode syntaxRedirectedCommand(SyntaxNode child, SyntaxNode[] redire
     return simple;
 }
 
-package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings, SyntaxNode typed = null) {
+package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings, SyntaxNode typed = null,
+        SyntaxNode block = null) {
     auto blame = words[0].wordStart;
     if (blame is null) return null;
     auto fields = [
@@ -113,6 +114,7 @@ package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings
         SyntaxField("words", SyntaxNode.array(words)),
     ];
     if (typed !is null) fields ~= SyntaxField("typed_args", typed);
+    if (block !is null) fields ~= SyntaxField("block", block);
     fields ~= SyntaxField("is_last_cmd", SyntaxNode.leaf("F"));
     return SyntaxNode.record("command.Simple", fields);
 }
@@ -121,9 +123,12 @@ package struct SyntaxShellBinding {
     SyntaxNode left;
     string name;
     SyntaxNode value;
+    SyntaxNode index;
+    bool append;
 }
 
-package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] bindings, SyntaxNode typed = null) {
+package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] bindings, SyntaxNode typed = null,
+        SyntaxNode block = null) {
     foreach (binding; bindings) if (binding.value is null) return null;
     SyntaxNode[] pairs;
     if (words.length) {
@@ -132,19 +137,21 @@ package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] b
             SyntaxField("name", SyntaxNode.leaf(binding.name)),
             SyntaxField("val", binding.value),
         ]);
-        return syntaxSimpleCommand(words, pairs, typed);
+        return syntaxSimpleCommand(words, pairs, typed, block);
     }
-    if (typed !is null) return null;
+    if (typed !is null || block !is null) return null;
     foreach (binding; bindings) {
         binding.left.trackIdentity = true;
-        auto lhs = SyntaxNode.record("sh_lhs.Name", [
+        auto fields = [
             SyntaxField("left", binding.left),
             SyntaxField("name", SyntaxNode.leaf(binding.name)),
-        ]);
+        ];
+        if (binding.index !is null) fields ~= SyntaxField("index", binding.index);
+        auto lhs = SyntaxNode.record(binding.index is null ? "sh_lhs.Name" : "sh_lhs.IndexedName", fields);
         pairs ~= SyntaxNode.record("AssignPair", [
             SyntaxField("left", binding.left),
             SyntaxField("lhs", lhs),
-            SyntaxField("op", SyntaxNode.leaf("assign_op.Equal")),
+            SyntaxField("op", SyntaxNode.leaf(binding.append ? "assign_op.PlusEqual" : "assign_op.Equal")),
             SyntaxField("rhs", binding.value),
         ]);
     }
@@ -273,7 +280,7 @@ package string literalId(string spelling) {
 }
 
 private enum QuoteSyntax { doubleQuoted, parameterWord, hereDocument, strictHereDocument }
-package alias CaptureSyntaxParser = SyntaxNode delegate(string, bool, out size_t);
+package alias CaptureSyntaxParser = SyntaxNode delegate(string, bool, out size_t, TokenKind);
 
 /// Quoted literal tokens end at physical line boundaries. A substitution may
 /// span several lines, and here-document quotes remain literal.
@@ -307,7 +314,7 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
             // Nested substitutions in a quoted parameter word use the
             // unquoted sub-grammar. Quoted words have their own boundaries.
             const nestedUnquoted = parameterWord && (ch == '`' || suffix.startsWith("${"));
-            part = capture(suffix, !nestedUnquoted, consumed);
+            part = capture(suffix, !nestedUnquoted, consumed, TokenKind.eof);
             if (part is null) return false;
             end = i + consumed;
         } else if (parameterToken) {
@@ -393,6 +400,7 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
     case "word_part.EscapedLiteral": return part.fields[0].value;
     case "word_part.Splice":
     case "word_part.ArithSub":
+    case "word_part.ExtGlob":
     case "word_part.TildeSub":
     case "BracedVarSub":
     case "CommandSub":
@@ -409,7 +417,7 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
 }
 
 package enum SyntaxTilde { leading, assignment, literal }
-package enum SyntaxWordMode { command, literalBraces, parameterOperand }
+package enum SyntaxWordMode { command, literalBraces, parameterOperand, extendedGlob }
 
 private bool hasTokenId(SyntaxNode part, string id) {
     return part.left == "<" && part.fields[0].value.label == id;
@@ -461,11 +469,132 @@ private SyntaxNode[] syntaxTildes(SyntaxNode[] parts, SyntaxTilde mode) {
     return expanded;
 }
 
+package string conditionalOperatorId(string spelling) {
+    import std.algorithm.searching : canFind;
+    import yshd.bracket : unaryTestOperators, fileBinaryOperators;
+    switch (spelling) {
+    case "=": return "BoolBinary_GlobEqual";
+    case "==": return "BoolBinary_GlobDEqual";
+    case "!=": return "BoolBinary_GlobNEqual";
+    case "=~": return "BoolBinary_EqualTilde";
+    case "<": return "Op_Less";
+    case ">": return "Op_Great";
+    case "¬": return "KW_Bang";
+    case "]]": case "⟧": return "Lit_DRightBracket";
+    case "-eq": case "-ne": case "-lt": case "-le": case "-gt": case "-ge":
+        return "BoolBinary_" ~ spelling[1 .. $];
+    default:
+        if (unaryTestOperators.canFind(spelling)) return "BoolUnary_" ~ spelling[1 .. $];
+        if (fileBinaryOperators.canFind(spelling)) return "BoolBinary_" ~ spelling[1 .. $];
+        return null;
+    }
+}
+
+// DBracket and BashRegex use different literal token IDs from command words.
+// Quotes and substitutions still share the ordinary word tree renderer.
+package SyntaxNode syntaxConditionalWord(BraceWordPart[] parsed, CaptureSyntaxParser capture, bool regex) {
+    if (!parsed.length) return null;
+    if (regex && parsed.length == 1 && parsed[0].token.kind == TokenKind.rightParen)
+        return SyntaxNode.token("Op_RParen", parsed[0].source);
+    SyntaxNode[][] groups = [[]];
+    string literal;
+    bool valid = true;
+
+    void flushLiterals() {
+        for (size_t start; valid && start < literal.length;) {
+            char ch = literal[start];
+            size_t end = start + 1;
+            string id;
+            if (nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128) {
+                while (end < literal.length) {
+                    ch = literal[end];
+                    if (!(nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128)) break;
+                    ++end;
+                }
+                if (!regex) id = conditionalOperatorId(literal[start .. end]);
+                if (id is null) id = "Lit_Chars";
+            } else if (regex && ch == '(') {
+                groups ~= cast(SyntaxNode[])null;
+                start = end;
+                continue;
+            } else if (regex && ch == ')') {
+                if (groups.length == 1) { valid = false; break; }
+                auto child = groups[$ - 1];
+                groups.length--;
+                auto fields = [SyntaxField("left", SyntaxNode.token("BashRegex_LParen", "("))];
+                if (child.length) fields ~= SyntaxField("child", SyntaxNode.group("w", child));
+                fields ~= SyntaxField("right", SyntaxNode.token("Right_BashRegexGroup", ")"));
+                groups[$ - 1] ~= SyntaxNode.record("word_part.BashRegexGroup", fields);
+                start = end;
+                continue;
+            } else if (regex && (ch == ' ' || ch == '\t' || ch == '\r')) {
+                while (end < literal.length && " \t\r".indexOf(literal[end]) >= 0) ++end;
+                id = "Lit_Chars";
+            } else {
+                if (!regex && end < literal.length && conditionalOperatorId(literal[start .. end + 1]) !is null)
+                    ++end;
+                auto spelling = literal[start .. end];
+                if (!regex) id = conditionalOperatorId(spelling);
+                if (id is null) {
+                    switch (spelling) {
+                    case "~": id = "Lit_Tilde"; break;
+                    case "/": id = "Lit_Slash"; break;
+                    case ":": id = regex ? "Lit_Other" : "Lit_Colon"; break;
+                    case "#": id = regex ? "Lit_Other" : "Lit_Pound"; break;
+                    case "$": id = regex ? "Lit_Other" : "Lit_Dollar"; break;
+                    case "!": id = regex ? "Lit_Other" : "KW_Bang"; break;
+                    case "\n": case "&": case ";": case "<": case ">":
+                        if (regex && groups.length == 1) { valid = false; break; }
+                        id = "Lit_Chars";
+                        break;
+                    default: id = "Lit_Other"; break;
+                    }
+                }
+            }
+            if (valid) groups[$ - 1] ~= SyntaxNode.token(id, literal[start .. end]);
+            start = end;
+        }
+        literal = "";
+    }
+
+    size_t expected = parsed[0].token.offset;
+    foreach (part; parsed) {
+        auto spelling = part.source;
+        if (part.token.offset != expected) flushLiterals();
+        expected = part.token.offset + spelling.length;
+        switch (part.token.kind) {
+        case TokenKind.dollar:
+            if (spelling == "$") { literal ~= spelling; continue; }
+            goto case;
+        case TokenKind.stringValue:
+        case TokenKind.doubleQuoted:
+        case TokenKind.charValue:
+        case TokenKind.processSubIn:
+        case TokenKind.processSubOut:
+        case TokenKind.backtickSubstitution:
+        case TokenKind.extendedGlobOpen:
+            flushLiterals();
+            if (!valid) return null;
+            auto word = syntaxWord([part], capture, SyntaxTilde.literal);
+            if (word is null || word.fields.length != 1) return null;
+            groups[$ - 1] ~= word.fields[0].value;
+            break;
+        default:
+            literal ~= spelling;
+            break;
+        }
+    }
+    flushLiterals();
+    if (!valid || groups.length != 1) return null;
+    return SyntaxNode.group("w", syntaxTildes(groups[0], SyntaxTilde.leading));
+}
+
 /// Convert the actual parts returned by ProgramParser.readScalarWord.
 package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser capture = null,
         SyntaxTilde tildeMode = SyntaxTilde.leading, SyntaxWordMode mode = SyntaxWordMode.command) {
     if (!parsed.length) return null;
     const parameterOperand = mode == SyntaxWordMode.parameterOperand;
+    const extendedGlob = mode == SyntaxWordMode.extendedGlob;
     SyntaxNode[] parts;
     string literal;
     void endLiteral() {
@@ -477,14 +606,16 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
     for (size_t index; index < parsed.length; ++index) {
         auto part = parsed[index];
         const spelling = part.source;
-        // The parameter lexer retains all text except line continuations.
-        if (part.token.offset != expectedOffset && !parameterOperand) return null;
-        if (parameterOperand && part.token.offset != expectedOffset) endLiteral();
+        // These lexer modes retain all text except line continuations.
+        if (part.token.offset != expectedOffset) {
+            if (!parameterOperand && !extendedGlob) return null;
+            endLiteral();
+        }
         expectedOffset = part.token.offset + spelling.length;
         SyntaxNode node;
         switch (part.token.kind) {
         case TokenKind.stringValue:
-            if (parameterOperand && spelling.startsWith("$'")) {
+            if ((parameterOperand || extendedGlob) && spelling.startsWith("$'")) {
                 node = syntaxAnsiQuoted(part.token.text);
                 break;
             }
@@ -502,10 +633,11 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
         case TokenKind.processSubIn:
         case TokenKind.processSubOut:
         case TokenKind.backtickSubstitution:
+        case TokenKind.extendedGlobOpen:
         case TokenKind.at:
             if (capture !is null) {
                 size_t consumed;
-                node = capture(spelling, false, consumed);
+                node = capture(spelling, false, consumed, part.token.kind);
                 if (consumed != spelling.length) return null;
             }
             break;
@@ -555,6 +687,12 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             node = SyntaxNode.token("Lit_RBracket", spelling);
             break;
         default:
+            if (extendedGlob && part.token.kind == TokenKind.name) {
+                const id = spelling.length == 1 && "@*+!?$".indexOf(spelling[0]) >= 0
+                    ? "Lit_Other" : "Lit_Chars";
+                parts ~= SyntaxNode.token(id, spelling);
+                continue;
+            }
             if (parameterOperand && part.token.kind == TokenKind.name) {
                 foreach (i, ch; spelling) {
                     if (auto id = parameterLiteralId(ch, false)) {
