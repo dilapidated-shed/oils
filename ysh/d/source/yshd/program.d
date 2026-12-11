@@ -701,8 +701,8 @@ private class CommandScanner {
                     lexer.peek(&spliceSyntax).offset == token.offset + 1))) {
             auto parser = startLookahead();
             parser.parseDoubleBracket(null);
-            auto end = token.offset + parser.current_.offset;
-            resetLexer(end);
+            auto end = token.offset + parser.lastCompoundEnd_;
+            lexer = lexer.restartAtConditionalBoundary(end);
             commandStart = false;
             return Token(TokenKind.name, source[token.offset .. end], token.offset);
         }
@@ -7386,8 +7386,8 @@ class ProgramParser {
         if (current_.kind == TokenKind.less || current_.kind == TokenKind.greater ||
                 current_.kind == TokenKind.lessEqual || current_.kind == TokenKind.greaterEqual) {
             auto operation = current_.text[0 .. 1];
-            if (current_.text.length == 1) advance();
-            else moveTo(current_.offset + 1);  // The '=' starts the operand in [[.
+            if (current_.text.length == 2) lexer_.rereadConditionalEquals();
+            advance();
             return parseConditionBinary(word, left, operation);
         }
         foreach (operation; ["=~", "==", "!=", "=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"] ~ fileBinaryOperators) {
@@ -7448,10 +7448,7 @@ class ProgramParser {
             // The Unicode opener is a whole shell word. It has no bracket
             // boundary in the word lexer, so enter the conditional without
             // treating its operators as here-document redirects.
-            lexer_ = new Lexer(source_, true, first + "⟦".length, false, parserOptions_,
-                [], 0, true, ParameterWordMode.none, documentPreview_, hereDocumentPolicy_);
-            lexer_.multiline = multiline_;
-            lexer_.captureBoundaries = captureBoundaries_;
+            lexer_ = lexer_.restartAtConditionalBoundary(first + opener.length, false);
             advance();
         } else {
             advance();
@@ -7466,13 +7463,12 @@ class ProgramParser {
         if (!atConditionalEnd()) throw conditionalClosingError(current_.offset);
         const closer = current_.kind == TokenKind.name ? "⟧" : "]]";
         auto end = current_.offset + closer.length;
+        lastCompoundEnd_ = end;
         if (end < source_.length && (source_[end] == '<' || source_[end] == '>'))
             throw new ParseError("Expected a space before redirect following conditional");
         // ERE bracket expressions have their own grammar. Finish the command
         // lexical context instead of carrying their delimiter counts onward.
-        lexer_ = new Lexer(source_, true, end, true, parserOptions_, [], 0,
-            true, ParameterWordMode.none, documentPreview_, hereDocumentPolicy_);
-        lexer_.multiline = multiline_;
+        lexer_ = lexer_.restartAtConditionalBoundary(end);
         advance();
         if (condition.syntax !is null) syntaxCommands_ ~= SyntaxNode.record("command.DBracket", [
             SyntaxField("left", SyntaxNode.token("KW_DLeftBracket", opener)),

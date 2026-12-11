@@ -57,6 +57,24 @@ EOS"[0 .. $ - 1]);
 
     unittest {
         auto output = File.tmpfile();
+        auto errors = File.tmpfile();
+        auto mem = new Memory(output, errors);
+        executeProgram("value=expanded\ncat <<FIRST; ⟦ a <=z ⟧; cat <<'SECOND'\n"
+            ~ "$value\nFIRST\n$value\nSECOND\n"
+            ~ "printf '%s\\n' \"$(cat <<'END'; [[ x == x ]]\n"
+            ~ "captured ) \"\nEND\n)\"\n", mem);
+        assert(mem.lastStatus == 0);
+        output.rewind();
+        assert(output.readln() == "expanded\n");
+        assert(output.readln() == "$value\n");
+        assert(output.readln() == "captured ) \"\n");
+        assert(output.readln().length == 0);
+        errors.rewind();
+        assert(errors.readln().length == 0);
+    }
+
+    unittest {
+        auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         mem.options.set("parse_brace", true);
         executeProgram(`

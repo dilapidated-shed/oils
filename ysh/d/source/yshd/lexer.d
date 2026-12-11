@@ -296,6 +296,29 @@ class Lexer {
 
     @property size_t offset() const { return position_; }
     @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
+
+    // Conditional delimiters use a fresh lexical context on either side.
+    // Here-document input still belongs to the enclosing logical line.
+    package Lexer restartAtConditionalBoundary(size_t offset, bool recognizeHereDocuments = true) {
+        auto replacement = new Lexer(input_, emitNewlines_, offset, recognizeHereDocuments, options_,
+            [], priorDocumentEnd_, extendedGlobEnabled, parameterWordMode_, documentPreview_, hereDocumentPolicy_);
+        replacement.multiline = multiline;
+        replacement.pendingDocuments_ = pendingDocuments_;
+        replacement.documentHeaders_ = documentHeaders_;
+        replacement.hereDocuments = hereDocuments;
+        replacement.readHereDocumentsAtNewline = readHereDocumentsAtNewline;
+        replacement.captureBoundaries = captureBoundaries;
+        replacement.captureReadEnd = captureReadEnd;
+        return replacement;
+    }
+
+    // In a conditional comparison, the '=' of '<=' or '>=' begins the operand.
+    package void rereadConditionalEquals() {
+        assert(previousToken_.kind == TokenKind.lessEqual || previousToken_.kind == TokenKind.greaterEqual);
+        assert(position_ == previousToken_.offset + 2);
+        --position_;
+    }
+
     @property bool expressionMode() const {
         return !emitNewlines_ || expressionCommand_ || (boundaries_.length && boundaries_[$ - 1].expression);
     }
