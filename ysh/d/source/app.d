@@ -865,7 +865,7 @@ version (Posix) unittest {
         auto mem = shellMemory("ysh-d", "bad-pipe-amp.grease", []);
         mem.outputFile = output;
         mem.errorFile = errors;
-        assert(runBatchSource("echo before; echo broken |& )", mem) == 2);
+        assert(runBatchSource("true; true\necho before; echo broken |& )", mem) == 2);
         assert(contents(output) == "");
         assert(contents(errors).indexOf("Invalid word while parsing command") >= 0);
     }

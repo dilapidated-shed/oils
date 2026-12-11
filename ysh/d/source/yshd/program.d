@@ -1031,6 +1031,8 @@ class ProgramParser {
     private ptrdiff_t lastDollarOffset_ = -2;
     private ptrdiff_t lastBraceRangeStart_ = -2;
     private ptrdiff_t lastPipeAmpOffset_ = -2;
+    private size_t pipeAmpLineEnd_;
+    private bool pipeAmpAfterSibling_;
     private bool validateAllLogicalLines_;
     private bool trackSyntaxCursor_;
     private HereDocumentPreview documentPreview_;
@@ -1388,11 +1390,14 @@ class ProgramParser {
         // run, just as the reference does for a malformed pipeline.
         if (lastPipeAmpOffset_ == -2) lastPipeAmpOffset_ = source_.lastIndexOf("|&");
         if (cast(ptrdiff_t)start > lastPipeAmpOffset_) return false;
+        if (start < pipeAmpLineEnd_) return pipeAmpAfterSibling_;
         auto line = source_[start .. $];
         const newline = line.indexOf('\n');
         if (newline >= 0) line = line[0 .. newline];
+        pipeAmpLineEnd_ = start + line.length;
         const sibling = line.indexOf(';');
-        return sibling >= 0 && line[sibling + 1 .. $].indexOf("|&") >= 0;
+        pipeAmpAfterSibling_ = sibling >= 0 && line[sibling + 1 .. $].indexOf("|&") >= 0;
+        return pipeAmpAfterSibling_;
     }
 
     // Syntax errors belong to the same logical line as earlier sibling
