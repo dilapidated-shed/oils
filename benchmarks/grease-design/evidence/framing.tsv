@@ -1,0 +1,13 @@
+shell	mode	tokens	inputs	outputs	bytes_per_message
+compiled	lf	2	2	1	4
+compiled	nul	2	2	2	4
+compiled	lf	4	8	1	8
+compiled	nul	4	8	8	8
+compiled	lf	6	32	1	12
+compiled	nul	6	32	32	12
+D	lf	2	2	1	4
+D	nul	2	2	2	4
+D	lf	4	8	1	8
+D	nul	4	8	8	8
+D	lf	6	32	1	12
+D	nul	6	32	32	12

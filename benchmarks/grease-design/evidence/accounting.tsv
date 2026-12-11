@@ -1,0 +1,9 @@
+shell	id	where	n	elapsed_us	reported_cpu_ms	self_delta_ms	waited_delta_ms
+compiled	704	self	0	3385.273	0	0	0
+compiled	705	self	30000	24412.908	20	10	0
+compiled	706	forkwait	0	4080.703	0	0	0
+compiled	707	forkwait	30000	24305.274	0	0	20
+D	1411	self	0	2857.782	0	0	0
+D	1412	self	30000	1006702.445	1079	1070	0
+D	1413	forkwait	0	5177.699	0	0	0
+D	1414	forkwait	30000	971845.066	0	0	1020
