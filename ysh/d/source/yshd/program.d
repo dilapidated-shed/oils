@@ -1248,7 +1248,8 @@ class ProgramParser {
         auto suffix = source_[start .. $];
         try {
             auto syntax = new ProgramParser(suffix, true, returnMode_, false,
-                parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_);
+                parserOptions_, null, attributeScope_, multiline_, &spliceSyntax_, true,
+                ParameterWordMode.none, false, documentPreview_, hereDocumentPolicy_, captureBoundaries_);
             syntax.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword_;
             checkedSyntaxEnd_ = start + syntax.parseLogicalLine();
         } catch (ParseError error) {
