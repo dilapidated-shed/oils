@@ -841,6 +841,45 @@ version (Posix) unittest {
         return result;
     }
 
+    // Grease parses |& but rejects it before executing any pipeline stage.
+    foreach (negated; ["", "! "]) {
+        auto output = File.tmpfile(), errors = File.tmpfile();
+        auto mem = shellMemory("ysh-d", "pipe-amp.grease", []);
+        mem.outputFile = output;
+        mem.errorFile = errors;
+        auto source = negated ~ "echo producer |&\n echo consumer | cat";
+        assert(runBatchSource(source, mem) == 1);
+        assert(contents(output) == "");
+        assert(contents(errors).indexOf("fatal: |& isn't supported\n") >= 0);
+
+        mem.outputFile = output = File.tmpfile();
+        mem.errorFile = errors = File.tmpfile();
+        assert(runBatch(mem, [], () => source, null, StartupRc.init,
+            MainLocation.init, SourceTool.abbreviated) == 0);
+        assert(contents(output).indexOf(`ops:[<Op_PipeAmp "|&"> <Op_Pipe "|">]`) >= 0);
+        assert(contents(errors) == "");
+    }
+
+    {
+        auto output = File.tmpfile(), errors = File.tmpfile();
+        auto mem = shellMemory("ysh-d", "bad-pipe-amp.grease", []);
+        mem.outputFile = output;
+        mem.errorFile = errors;
+        assert(runBatchSource("true; true\necho before; echo broken |& )", mem) == 2);
+        assert(contents(output) == "");
+        assert(contents(errors).indexOf("Invalid word while parsing command") >= 0);
+    }
+
+    {
+        auto output = File.tmpfile(), errors = File.tmpfile();
+        auto mem = shellMemory("osh-d", "background-pipe-amp.grease", [], new ShellOptions());
+        mem.outputFile = output;
+        mem.errorFile = errors;
+        assert(runBatchSource("{ echo producer; echo diagnostic >&2; } |& cat & wait", mem) == 0);
+        assert(contents(output) == "producer\n");
+        assert(contents(errors) == "diagnostic\n");
+    }
+
     auto output = File.tmpfile(), errors = File.tmpfile();
     auto mem = shellMemory("ysh-d", "internal-failure.grease", []);
     mem.outputFile = output;

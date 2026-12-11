@@ -91,19 +91,63 @@ package SyntaxNode syntaxOperators(string command, SyntaxNode[] children, Syntax
 package SyntaxNode syntaxRedirectedCommand(SyntaxNode child, SyntaxNode[] redirects) {
     if (child is null || !completeSyntax(redirects)) return null;
     auto redirectField = SyntaxField("redirects", SyntaxNode.array(redirects));
+    if (child.label == "command.Simple")
+        return SyntaxNode.record(child.label, child.fields ~ redirectField);
     if (child.label != "C")
         return SyntaxNode.record("command.Redirect", [SyntaxField("child", child), redirectField]);
 
-    auto blame = child.fields[0].value.wordStart;
-    if (blame is null) return null;
     SyntaxNode[] words;
     foreach (field; child.fields) words ~= field.value;
+    auto simple = syntaxSimpleCommand(words, []);
+    if (simple is null) return null;
+    simple.fields ~= redirectField;
+    return simple;
+}
+
+package SyntaxNode syntaxSimpleCommand(SyntaxNode[] words, SyntaxNode[] bindings) {
+    auto blame = words[0].wordStart;
+    if (blame is null) return null;
     return SyntaxNode.record("command.Simple", [
         SyntaxField("blame_tok", blame),
-        SyntaxField("more_env", SyntaxNode.array([])),
+        SyntaxField("more_env", SyntaxNode.array(bindings)),
         SyntaxField("words", SyntaxNode.array(words)),
         SyntaxField("is_last_cmd", SyntaxNode.leaf("F")),
-        redirectField,
+    ]);
+}
+
+package struct SyntaxShellBinding {
+    SyntaxNode left;
+    string name;
+    SyntaxNode value;
+}
+
+package SyntaxNode syntaxBoundCommand(SyntaxNode[] words, SyntaxShellBinding[] bindings) {
+    foreach (binding; bindings) if (binding.value is null) return null;
+    SyntaxNode[] pairs;
+    if (words.length) {
+        foreach (binding; bindings) pairs ~= SyntaxNode.record("EnvPair", [
+            SyntaxField("left", binding.left),
+            SyntaxField("name", SyntaxNode.leaf(binding.name)),
+            SyntaxField("val", binding.value),
+        ]);
+        return syntaxSimpleCommand(words, pairs);
+    }
+    foreach (binding; bindings) {
+        binding.left.trackIdentity = true;
+        auto lhs = SyntaxNode.record("sh_lhs.Name", [
+            SyntaxField("left", binding.left),
+            SyntaxField("name", SyntaxNode.leaf(binding.name)),
+        ]);
+        pairs ~= SyntaxNode.record("AssignPair", [
+            SyntaxField("left", binding.left),
+            SyntaxField("lhs", lhs),
+            SyntaxField("op", SyntaxNode.leaf("assign_op.Equal")),
+            SyntaxField("rhs", binding.value),
+        ]);
+    }
+    return SyntaxNode.record("command.ShAssignment", [
+        SyntaxField("left", bindings[0].left),
+        SyntaxField("pairs", SyntaxNode.array(pairs)),
     ]);
 }
 
@@ -293,6 +337,7 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
     case "word_part.EscapedLiteral": return part.fields[0].value;
     case "word_part.Splice":
     case "word_part.ArithSub":
+    case "word_part.TildeSub":
     case "CommandSub":
     case "ExprSub": return part.fields[0].value;
     case "${": return SyntaxNode.token("Left_DollarBrace", "${");
@@ -306,8 +351,61 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
     }
 }
 
+package enum SyntaxTilde { leading, assignment, literal }
+
+private bool hasTokenId(SyntaxNode part, string id) {
+    return part.left == "<" && part.fields[0].value.label == id;
+}
+
+// A tilde prefix must contain only unquoted literal name characters.
+private SyntaxNode[] syntaxTildes(SyntaxNode[] parts, SyntaxTilde mode) {
+    if (mode == SyntaxTilde.literal) return parts;
+    import std.algorithm.searching : any;
+    if (!parts.any!(part => hasTokenId(part, "Lit_Tilde"))) return parts;
+    const assignment = mode == SyntaxTilde.assignment;
+    SyntaxNode[] expanded;
+    bool allowTilde = true;
+    for (size_t i; i < parts.length; ++i) {
+        auto part = parts[i];
+        if (allowTilde && hasTokenId(part, "Lit_Tilde")) {
+            auto end = i + 1;
+            bool hasUser = end < parts.length && hasTokenId(parts[end], "Lit_Chars");
+            if (hasUser) ++end;
+            if (end == parts.length || hasTokenId(parts[end], "Lit_Slash") ||
+                    (assignment && hasTokenId(parts[end], "Lit_Colon"))) {
+                auto fields = [SyntaxField("left", part)];
+                if (hasUser) {
+                    auto name = parts[i + 1];
+                    fields ~= SyntaxField("name", name);
+                    fields ~= SyntaxField("user_name", name.fields[1].value);
+                }
+                expanded ~= SyntaxNode.record("word_part.TildeSub", fields);
+                i = end - 1;
+                // TildeDetectAssign consumes a slash together with bare ~/.
+                if (!hasUser && end < parts.length && hasTokenId(parts[end], "Lit_Slash")) {
+                    expanded ~= parts[end];
+                    i = end;
+                    allowTilde = assignment;
+                }
+                continue;
+            }
+            // A failed assignment candidate retains the tilde, the optional
+            // name, and the part that ruled it out before resuming the scan.
+            if (assignment) {
+                expanded ~= parts[i .. end + 1];
+                i = end;
+                continue;
+            }
+        }
+        expanded ~= part;
+        allowTilde = assignment && hasTokenId(part, "Lit_Colon");
+    }
+    return expanded;
+}
+
 /// Convert the actual parts returned by ProgramParser.readScalarWord.
-package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser capture = null) {
+package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser capture = null,
+        SyntaxTilde tildeMode = SyntaxTilde.leading) {
     if (!parsed.length) return null;
     SyntaxNode[] parts;
     string literal;
@@ -349,11 +447,22 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             if (spelling.length != 2 || spelling[0] != '\\') return null;
             node = escapedLiteral(spelling);
             break;
+        case TokenKind.tilde: node = SyntaxNode.token("Lit_Tilde", spelling); break;
+        case TokenKind.colon: node = SyntaxNode.token("Lit_Colon", spelling); break;
+        case TokenKind.plus:
+        case TokenKind.percent:
+            node = SyntaxNode.token("Lit_Other", spelling);
+            break;
+        case TokenKind.equal:
+            if (variableName(literal)) {
+                node = SyntaxNode.token("Lit_VarLike", literal ~ spelling);
+                literal = "";
+            } else node = SyntaxNode.token("Lit_Equals", spelling);
+            break;
         case TokenKind.leftBracket:
         case TokenKind.rightBracket:
-        case TokenKind.equal:
             if (parsed.length != 1) return null;
-            const id = spelling == "[" ? "Lit_LBracket" : spelling == "]" ? "Lit_RBracket" : "Lit_Equals";
+            const id = spelling == "[" ? "Lit_LBracket" : "Lit_RBracket";
             node = SyntaxNode.token(id, spelling);
             break;
         default:
@@ -372,6 +481,7 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
         parts ~= node;
     }
     endLiteral();
+    parts = syntaxTildes(parts, tildeMode);
     auto word = SyntaxNode.group("w", parts);
     if (parts.length) word.wordStart = syntaxWordStart(parsed[0], parts[0]);
     return word;

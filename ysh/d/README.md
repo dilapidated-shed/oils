@@ -171,7 +171,8 @@ rewrites supported shell syntax without executing the input. Both commands
 return status 2 before writing a partial report when they encounter a form
 outside their translated grammar. `--ast-format abbrev-text -n` prints
 abbreviated trees for supported commands and expressions, including redirects,
-nested substitutions, arithmetic and `if` branches.
+nested substitutions, arithmetic, `if` branches, plain shell assignments,
+command environment bindings, tilde prefixes, procedures, and functions.
 
 The October 27 checkpoint's 39 CLI/module suites, 38 library suites, original
 owner smoke and producer controls remain historical evidence. The final

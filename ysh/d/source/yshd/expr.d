@@ -3533,11 +3533,13 @@ size_t expressionAtomEnd(string source, ShellOptions options = null, const Splic
 }
 
 ParsedArguments parseTypedArguments(string source, bool validateNested = false, ShellOptions options = null,
-        const SpliceSyntax* spliceSyntax = null) {
+        const SpliceSyntax* spliceSyntax = null, SyntaxNode* singleSyntax = null) {
     auto parser = new Parser(source, validateNested, options, spliceSyntax);
+    parser.retainSyntaxAtoms_ = singleSyntax !is null;
     bool deferEvaluation = parser.current_.kind == TokenKind.leftBracket;
     auto arguments = parser.parseArguments(!deferEvaluation, deferEvaluation);
     if (parser.current_.kind != TokenKind.eof) throw new ParseError("unexpected token after typed arguments");
+    if (singleSyntax !is null) *singleSyntax = syntaxExpressionNode(arguments.singleExpression(), parser.syntaxAtoms_);
     return arguments;
 }
 
