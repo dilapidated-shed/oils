@@ -7284,10 +7284,14 @@ class ProgramParser {
 
     private string collectConditionalWord(bool regex = false, SyntaxNode* syntax = null) {
         while (current_.kind == TokenKind.newline) advance();
-        if (isEndStatement(current_.kind) ||
-                current_.kind == TokenKind.andIf || current_.kind == TokenKind.orIf ||
-                (!regex && (current_.kind == TokenKind.less || current_.kind == TokenKind.greater)))
-            throw new ParseError("Expected conditional operand");
+        const kind = current_.kind;
+        if (isEndStatement(kind) || kind == TokenKind.andIf || kind == TokenKind.orIf ||
+                (!regex && (kind == TokenKind.less || kind == TokenKind.greater ||
+                    kind == TokenKind.leftParen || kind == TokenKind.rightParen))) {
+            auto error = new ParseError("Expected conditional operand");
+            error.locate(source_, current_.offset);
+            throw error;
+        }
         auto start = current_.offset;
         BraceWordPart[] parts;
         readConditionalOperand(null, regex, syntax !is null ? &parts : null);
@@ -8745,7 +8749,9 @@ class ProgramParser {
                 if (sourceParts !is null) *sourceParts ~= BraceWordPart(Token(TokenKind.name, gap, end), gap);
                 end = current_.offset;
             }
-            if (regex && !regexDepth && current_.kind == TokenKind.rightParen) break;
+            // A closing paren after the regex belongs to the surrounding test.
+            // At the start of the operand it can be the legacy literal regex.
+            if (regex && consumed && !regexDepth && current_.kind == TokenKind.rightParen) break;
             bool patternToken = pattern && (current_.kind == TokenKind.star ||
                 current_.kind == TokenKind.starStar || current_.kind == TokenKind.leftBracket ||
                 current_.kind == TokenKind.rightBracket || current_.kind == TokenKind.caret ||
@@ -8834,7 +8840,7 @@ class ProgramParser {
             } else {
                 if (regex) {
                     if (part.kind == TokenKind.leftParen) ++regexDepth;
-                    if (part.kind == TokenKind.rightParen) --regexDepth;
+                    if (part.kind == TokenKind.rightParen && regexDepth) --regexDepth;
                 }
                 end += literalTokenLength(current_);
                 result.append(source_[current_.offset .. end], false);

@@ -43,6 +43,19 @@ EOS"[0 .. $ - 1]);
     }
 
     unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        foreach (source; ["[[ -n == (a b) ]]", "⟦ -a < (a b) ⟧", "[[ (-n) ]]"]) {
+            assertThrown!ParseError(executeProgram(source, mem), source);
+        }
+        executeProgram("[[ ( x =~ (a b|x) ) && -n x ]]", mem);
+        assert(mem.lastStatus == 0);
+        executeProgram("[[ ')' =~ ) ]]", mem);
+        assert(mem.lastStatus == 0);
+        auto standalone = syntaxTreeText("[[ ')' =~ ) ]]", mem.options);
+        assert(standalone.indexOf(`right:<Op_RParen ")">`) >= 0);
+    }
+
+    unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         mem.options.set("parse_brace", true);

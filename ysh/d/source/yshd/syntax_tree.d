@@ -494,6 +494,8 @@ package string conditionalOperatorId(string spelling) {
 // Quotes and substitutions still share the ordinary word tree renderer.
 package SyntaxNode syntaxConditionalWord(BraceWordPart[] parsed, CaptureSyntaxParser capture, bool regex) {
     if (!parsed.length) return null;
+    if (regex && parsed.length == 1 && parsed[0].token.kind == TokenKind.rightParen)
+        return SyntaxNode.token("Op_RParen", parsed[0].source);
     SyntaxNode[][] groups = [[]];
     string literal;
     bool valid = true;
