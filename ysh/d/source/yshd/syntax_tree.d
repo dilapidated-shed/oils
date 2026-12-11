@@ -642,7 +642,7 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             }
             break;
         case TokenKind.charValue:
-            if (spelling.length != 2 || spelling[0] != '\\') return null;
+            if ((spelling.length != 2 && spelling != "\\✱") || spelling[0] != '\\') return null;
             node = escapedLiteral(spelling);
             break;
         case TokenKind.tilde: node = SyntaxNode.token("Lit_Tilde", spelling); break;
@@ -687,6 +687,10 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             node = SyntaxNode.token("Lit_RBracket", spelling);
             break;
         default:
+            if (!extendedGlob && !parameterOperand && spelling == "✱") {
+                node = SyntaxNode.token("Lit_PathStar", spelling);
+                break;
+            }
             if (extendedGlob && part.token.kind == TokenKind.name) {
                 const id = spelling.length == 1 && "@*+!?$".indexOf(spelling[0]) >= 0
                     ? "Lit_Other" : "Lit_Chars";

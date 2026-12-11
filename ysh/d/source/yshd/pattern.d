@@ -23,6 +23,7 @@ struct WordFragment {
     bool arrayPart;
     string[] elements;
     char extendedOperator = '\0';
+    bool pathStar;
     ShellWord[] extendedArms;
 }
 
@@ -33,6 +34,14 @@ struct ShellWord {
 
     void append(string text, bool quoted, bool splitEligible = false) {
         fragments ~= WordFragment(text, quoted, splitEligible);
+    }
+
+    // Only the word parser can create this operator. Preserve the spelling for
+    // literal consumers, noglob, unmatched patterns, and diagnostics.
+    void appendLiteral(string spelling) {
+        auto fragment = WordFragment(spelling);
+        fragment.pathStar = spelling == "✱";
+        fragments ~= fragment;
     }
 
     void appendArray(string[] elements, bool quoted = true) {
@@ -97,6 +106,7 @@ struct ShellWord {
     private bool hasGlob(bool literalOnly = false) const {
         bool leftBracket;
         foreach (fragment; fragments) {
+            if (fragment.pathStar) return true;
             if (fragment.quoted || (literalOnly && fragment.splitEligible)) continue;
             foreach (ch; fragment.text) {
                 if (ch == '*' || ch == '?') return true;
@@ -113,10 +123,20 @@ struct ShellWord {
         return result;
     }
 
+    private bool hasPathStar() const {
+        foreach (fragment; fragments) if (fragment.pathStar) return true;
+        return false;
+    }
+
     // For directory traversal, replace only the outermost groups with `*`.
     // The full pattern keeps each nested group and each arm's quote boundaries.
-    private void appendPattern(ref string result, bool escapeQuoted, bool coarse = false) const {
+    private void appendPattern(ref string result, bool escapeQuoted, bool coarse = false,
+            bool quoteValues = false) const {
         foreach (fragment; fragments) {
+            if (fragment.pathStar && escapeQuoted) {
+                result ~= '*';
+                continue;
+            }
             if (fragment.extendedOperator) {
                 if (coarse) {
                     result ~= '*';
@@ -132,7 +152,8 @@ struct ShellWord {
                 continue;
             }
             auto text = fragment.arrayPart ? fragment.elements.join(" ") : fragment.text;
-            if (!escapeQuoted || !fragment.quoted) {
+            const literal = fragment.quoted || (quoteValues && fragment.splitEligible);
+            if (!escapeQuoted || !literal) {
                 result ~= text;
                 continue;
             }
@@ -162,6 +183,12 @@ ShellWord[] splitShellWord(ShellWord word, string ifs) {
     bool present, whitespace;
     void emit() { fields ~= field; field = ShellWord.init; present = false; whitespace = false; }
     foreach (fragment; word.fragments) {
+        if (fragment.pathStar) {
+            if (whitespace && present) emit();
+            field.fragments ~= fragment;
+            present = true;
+            continue;
+        }
         if (!fragment.text.length && fragment.quoted) {
             if (whitespace && present) emit();
             present = true;
@@ -210,14 +237,14 @@ string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = fals
         return [unescapeGlob(pattern)];
     }
 
-    void expandPattern(string pattern, string literal) {
+    void expandPattern(string pattern, string literal, bool preserveLiteral = false) {
         if (!noGlob) {
             auto paths = globPaths(pattern, mem);
             if (paths.length) { result ~= paths; return; }
             if (mem.options.get("failglob")) throw new FatalRuntimeError("Pattern matched no files: " ~ literal);
             if (mem.options.get("nullglob")) return;
         }
-        result ~= simple ? unescapeGlob(literal) : literal;
+        result ~= simple && !preserveLiteral ? unescapeGlob(literal) : literal;
     }
 
     // A literal glob operator opts the whole evaluated word into string
@@ -227,7 +254,13 @@ string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = fals
         if (word.hasArray && mem.options.get("strict_array"))
             throw new FatalRuntimeError("This word should yield a string, but it contains an array");
         auto text = word.text();
-        expandPattern(text, text);
+        if (word.hasPathStar()) {
+            // A path supplied by the caller can itself contain glob punctuation.
+            // Keep it literal when adjoining an explicit wildcard.
+            string pattern;
+            word.appendPattern(pattern, true, false, true);
+            expandPattern(pattern, text, true);
+        } else expandPattern(text, text);
         return result;
     }
 

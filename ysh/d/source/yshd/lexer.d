@@ -76,6 +76,12 @@ enum TokenKind {
     percent,
     starStar,
     plusPlus,
+    valuePipe,
+    composeThen,
+    compose,
+    multiply,
+    spread,
+    eggexOperator,
     fatArrow,
     thinArrow,
     amp,
@@ -1024,6 +1030,29 @@ class Lexer {
             return Token(TokenKind.stringValue, text, start);
         }
 
+        // Preserve the spelling and offset through the expression parser.
+        // Ordinary command words (including filenames) stay literal.
+        if (cast(ubyte)c >= 0x80 && !shellWordMode()) {
+            auto end = start + 1;
+            while (end < input_.length && (cast(ubyte)input_[end] & 0xc0) == 0x80) ++end;
+            auto glyph = input_[start .. end];
+            TokenKind kind;
+            switch (glyph) {
+            case "▷": kind = TokenKind.valuePipe; break;
+            case "≫": kind = TokenKind.composeThen; break;
+            case "∘": kind = TokenKind.compose; break;
+            case "×": kind = TokenKind.multiply; break;
+            case "…": kind = TokenKind.spread; break;
+            case "⊢": case "⊣": case "⟪": case "⟫": case "⋆":
+                kind = TokenKind.eggexOperator;
+                break;
+            default: break;
+            }
+            if (kind != TokenKind.eof) {
+                position_ = end;
+                return Token(kind, glyph, start);
+            }
+        }
         if (startsWith("&&") || startsWith("∧")) {
             auto length = startsWith("&&") ? 2 : "∧".length;
             position_ += length;
@@ -1330,6 +1359,10 @@ class Lexer {
     private Token shellEscapeToken() {
         auto start = position_++;
         if (position_ == input_.length) throw new LexError("Backslash at end of shell word");
+        if (startsWith("✱")) {
+            position_ += "✱".length;
+            return Token(TokenKind.charValue, "✱", start);
+        }
         auto escaped = input_[position_++];
         if (options_ !is null && options_.get("no_parse_backslash") &&
                 " !\"#$%&'()*+,:;<=>?@[\\]^_`{|}~".indexOf(escaped) < 0)

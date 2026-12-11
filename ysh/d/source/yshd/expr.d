@@ -852,13 +852,13 @@ private class AttributeExpr : Expr {
 
 private struct PositionalCallArgument {
     Expr expression;
-    bool spread;
+    string spread;
 }
 
 private struct NamedCallArgument {
     string name;
     Expr expression;
-    bool spread;
+    string spread;
 }
 
 struct EvaluatedArguments {
@@ -898,7 +898,7 @@ class ParsedArguments {
             if (!argument.spread) result.positional ~= value;
             else {
                 if (value.kind != ValueKind.list)
-                    throw new YshTypeError("positional ... spread requires List");
+                    throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
                 result.positional ~= value.listValue.items;
             }
         }
@@ -911,7 +911,7 @@ class ParsedArguments {
             if (!argument.spread) result.named.set(argument.name, value);
             else {
                 if (value.kind != ValueKind.dict)
-                    throw new YshTypeError("named ... spread requires Dict");
+                    throw new YshTypeError("named " ~ argument.spread ~ " spread requires Dict");
                 foreach (key, item; value.dictValue) result.named.set(key, item);
             }
         }
@@ -2060,10 +2060,14 @@ Value[string] builtinNamespaces() {
     return result;
 }
 
+private bool isFunction(Value value) {
+    return value.kind == ValueKind.functionValue || value.kind == ValueKind.builtinFunctionValue ||
+        value.kind == ValueKind.boundFunctionValue;
+}
+
 private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
         SourcePosition position = SourcePosition.init) {
-    if (callee.kind != ValueKind.functionValue && callee.kind != ValueKind.builtinFunctionValue && callee.kind != ValueKind.boundFunctionValue)
-        throw new YshTypeError("YSH expression call requires Func");
+    if (!isFunction(callee)) throw new YshTypeError("YSH expression call requires Func");
     if (auto userFunction = cast(YshFunction)callee.callableValue) {
         auto debugSite = DebugScope(mem, position);
         return userFunction.invoke(arguments, named, mem);
@@ -2079,6 +2083,42 @@ private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Mem
     if (auto bound = cast(YshBoundMethod)callee.callableValue) return bound.invoke(arguments, named, mem);
     if (auto pipeline = cast(YshPipelineFunction)callee.callableValue) return pipeline.invoke(arguments, named, mem);
     throw new YshTypeError("Unknown callable value");
+}
+
+/// Capture the two callable values at construction. Only the first receives
+/// the caller's argument list. The second gets the result as one value.
+private final class ComposedFunction : YshFunction {
+    private Value first_;
+    private Value second_;
+
+    this(Value first, Value second, Memory mem) {
+        super("composition", [], "", mem);
+        // Each leaf owns its lexical scope. Don't retain the frame that
+        // assembled the pipeline as well.
+        closure = null;
+        moduleFrame = null;
+        first_ = first;
+        second_ = second;
+    }
+
+    override Value invoke(Value[] arguments, YshDict named, Memory mem) {
+        // A loop can build a long chain. Visit its leaves in application
+        // order without using one native stack frame per composition.
+        Value[] pending = [second_];
+        auto current = first_;
+        for (;;) {
+            while (auto group = cast(ComposedFunction)current.callableValue) {
+                pending ~= group.second_;
+                current = group.first_;
+            }
+            auto result = invokeFunction(current, arguments, named, mem);
+            if (!pending.length) return result;
+            current = pending[$ - 1];
+            --pending.length;
+            arguments = [result];
+            named = null;
+        }
+    }
 }
 
 private class YshBoundMethod {
@@ -2179,6 +2219,15 @@ private class CallExpr : Expr {
         auto callee = callee_.eval(mem);
         auto args = arguments_.eval(mem);
         return invokeFunction(callee, args.positional, args.named, mem, mem.sourcePosition(source_, offset_));
+    }
+
+    /// x ▷ f(y) evaluates x, then f, then y. Keep spread and named arguments
+    /// on the ordinary argument path and never evaluate x again.
+    Value applyTo(Value input, Memory mem) {
+        auto callee = callee_.eval(mem);
+        auto args = arguments_.eval(mem);
+        return invokeFunction(callee, [input] ~ args.positional, args.named, mem,
+            mem.sourcePosition(source_, offset_));
     }
 }
 
@@ -2295,6 +2344,40 @@ private class UnaryExpr : Expr {
     }
 }
 
+private final class FlowExpr : BinaryExpr {
+    private string source_;
+    private size_t offset_;
+
+    this(Token op, Expr left, Expr right, string source) {
+        super(op.text, left, right);
+        source_ = source;
+        offset_ = op.offset;
+    }
+
+    private Value apply(Value left, Memory mem) {
+        if (op_ == "▷") {
+            if (auto call = cast(CallExpr)right_) return call.applyTo(left, mem);
+            auto callee = right_.eval(mem);
+            return invokeFunction(callee, [left], null, mem, mem.sourcePosition(source_, offset_));
+        }
+        auto right = right_.eval(mem);
+        if (!isFunction(left) || !isFunction(right))
+            throw new YshTypeError(op_ ~ " requires two functions");
+        if (op_ == "≫") return Value.callable(new ComposedFunction(left, right, mem));
+        return Value.callable(new ComposedFunction(right, left, mem));
+    }
+
+    override Value eval(Memory mem) {
+        auto left = left_.eval(mem);
+        try {
+            return apply(left, mem);
+        } catch (YshError error) {
+            error.locate(source_, offset_, op_.length);
+            throw error;
+        }
+    }
+}
+
 private class BinaryExpr : Expr {
     private string op_;
     private Expr left_;
@@ -2318,6 +2401,8 @@ private class BinaryExpr : Expr {
 
         auto right = right_.eval(mem);
         switch (op_) {
+        case "×":
+            return numericBinary("*", left, right);
         case "+":
         case "-":
         case "*":
@@ -2554,7 +2639,7 @@ private class Parser {
     }
 
     private Expr parseComparison() {
-        Expr left = parseRange();
+        Expr left = parsePipeline();
         CompareOp[] operators;
         Expr[] comparators;
 
@@ -2610,7 +2695,7 @@ private class Parser {
                 }
                 advance();
             }
-            comparators ~= parseRange();
+            comparators ~= parsePipeline();
         }
 
         if (operators.length == 0) {
@@ -2636,6 +2721,34 @@ private class Parser {
         default:
             return false;
         }
+    }
+
+    // A value flows through the completed function to its right. Require
+    // parentheses at a change of composition direction.
+    private Expr parsePipeline() {
+        Expr left = parseComposition();
+        while (current_.kind == TokenKind.valuePipe) {
+            auto op = current_;
+            advance();
+            left = new FlowExpr(op, left, parseComposition(), source_);
+        }
+        return left;
+    }
+
+    private Expr parseComposition() {
+        Expr left = parseRange();
+        auto direction = current_.kind;
+        while (current_.kind == TokenKind.composeThen || current_.kind == TokenKind.compose) {
+            auto op = current_;
+            if (op.kind != direction) {
+                auto error = new ParseError("Group mixed ≫ and ∘ with parentheses");
+                error.locate(source_, op.offset, op.text.length);
+                throw error;
+            }
+            advance();
+            left = new FlowExpr(op, left, parseRange(), source_);
+        }
+        return left;
     }
 
     private Expr parseRange() {
@@ -2701,7 +2814,8 @@ private class Parser {
 
     private Expr parseMultiplicative() {
         Expr left = parseFactor();
-        while (current_.kind == TokenKind.star || current_.kind == TokenKind.slash ||
+        while (current_.kind == TokenKind.star || current_.kind == TokenKind.multiply ||
+                current_.kind == TokenKind.slash ||
                 current_.kind == TokenKind.slashSlash || current_.kind == TokenKind.percent) {
             auto op = current_.text;
             advance();
@@ -2807,20 +2921,21 @@ private class Parser {
                 if (arguments.block_ !is null) throw new ParseError("expected one block argument");
                 arguments.block_ = parseTest();
                 if (retainSyntaxAtoms_) break;
-            } else if (current_.kind == TokenKind.ellipsis) {
+            } else if (current_.kind == TokenKind.ellipsis || current_.kind == TokenKind.spread) {
                 if (deferEvaluation) throw new ParseError("Spread arguments in lazy calls are not translated");
+                auto spread = current_.text;
                 advance();
                 auto expression = parseTest();
-                if (group == 1) arguments.named_ ~= NamedCallArgument("", expression, true);
-                else arguments.positional_ ~= PositionalCallArgument(expression, true);
+                if (group == 1) arguments.named_ ~= NamedCallArgument("", expression, spread);
+                else arguments.positional_ ~= PositionalCallArgument(expression, spread);
             } else if (current_.kind == TokenKind.name && lexer_.peek().kind == TokenKind.equal) {
                 auto name = current_.text;
                 advance();
                 require(TokenKind.equal, "=");
-                arguments.named_ ~= NamedCallArgument(name, parseTest(), false);
+                arguments.named_ ~= NamedCallArgument(name, parseTest());
             } else {
                 if (group == 1) throw new ParseError("expected named argument");
-                arguments.positional_ ~= PositionalCallArgument(parseTest(), false);
+                arguments.positional_ ~= PositionalCallArgument(parseTest());
             }
             if (current_.kind == TokenKind.comma) { advance(); continue; }
             if (current_.kind != TokenKind.semicolon) break;
@@ -3337,6 +3452,10 @@ private SyntaxNode syntaxOperator(string spelling) {
     case "+": id = "Arith_Plus"; break;
     case "-": id = "Arith_Minus"; break;
     case "*": id = "Arith_Star"; break;
+    case "×": id = "Expr_Multiply"; break;
+    case "▷": id = "Expr_ValuePipe"; break;
+    case "≫": id = "Expr_Then"; break;
+    case "∘": id = "Expr_Compose"; break;
     case "/": id = "Arith_Slash"; break;
     case "//": id = "Expr_DSlash"; break;
     case "%": id = "Arith_Percent"; break;
@@ -3376,11 +3495,11 @@ private SyntaxNode syntaxComparison(CompareOp op) {
     }
 }
 
-private SyntaxNode syntaxArgument(Expr expression, bool spread, ExpressionSyntaxAtoms atoms) {
+private SyntaxNode syntaxArgument(Expr expression, string spread, ExpressionSyntaxAtoms atoms) {
     auto child = syntaxExpressionNode(expression, atoms);
     if (child is null || !spread) return child;
     return SyntaxNode.record("expr.Spread", [
-        SyntaxField("left", SyntaxNode.token("Expr_Ellipsis", "...")), SyntaxField("child", child),
+        SyntaxField("left", SyntaxNode.token("Expr_Ellipsis", spread)), SyntaxField("child", child),
     ]);
 }
 

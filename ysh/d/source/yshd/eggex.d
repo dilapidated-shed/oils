@@ -2,7 +2,7 @@ module yshd.eggex;
 
 import std.conv : to;
 import std.algorithm : sort;
-import std.string : indexOf, toStringz, startsWith, endsWith;
+import std.string : indexOf, toStringz, startsWith;
 import std.utf : byDchar;
 import std.range : walkLength;
 import yshd.expr : ParseError, resolveCaptureConversion;
@@ -14,7 +14,12 @@ import yshd.state : Memory, RegexMatch;
 import yshd.syntax_tree : SyntaxNode, SyntaxField;
 import yshd.value : Value, ValueKind, YshError, YshTypeError, FatalRuntimeError, YshRegex;
 
-private enum NodeKind { literal, primitive, sequence, alternate, repeat, group, splice, charClass }
+private enum NodeKind { literal, primitive, boundary, sequence, alternate, repeat, group, splice, charClass }
+
+// GNU ERE has independent whole-buffer assertions even when REG_NEWLINE
+// makes ^ and $ refer to lines. Preserve the original subject at nonzero pos.
+private enum inputStart = "\\`";
+private enum inputEnd = "\\'";
 
 class EreError : YshError {
     this(string message) { super(message, 2); }
@@ -61,6 +66,9 @@ class Eggex : YshRegex {
     private bool lowered;
     private string cachedEre;
     private RegexMatch captures;
+    private bool explicitBoundaries;
+    private bool lineBoundaries;
+    private size_t[] internalGroups;
     size_t endOffset;
 
     private this(Node root, int flags, size_t endOffset, string canonicalFlags = "", bool ereDialect = true) {
@@ -112,30 +120,70 @@ class Eggex : YshRegex {
         return result;
     }
 
-    override string asEre() {
+    private void inspectOperators(Node node) {
+        if (node.kind == NodeKind.boundary) {
+            explicitBoundaries = true;
+            if (node.text == "⊢" || node.text == "⊣") lineBoundaries = true;
+        }
+        foreach (child; node.children) inspectOperators(child);
+    }
+
+    private int matchFlags() const {
+        return flags | (lineBoundaries ? REG_NEWLINE : 0);
+    }
+
+    // ERE parentheses capture, including those needed only for precedence.
+    // Remember their physical indices so named and numeric captures agree.
+    private void hideGroup() {
+        internalGroups ~= 1 + captures.names.length + internalGroups.length;
+    }
+
+    private void prepare() {
         assert(frozen);
         if (!lowered) {
+            // A splice may introduce an operator after the outer pattern parsed.
+            inspectOperators(root);
+            version (CRuntime_Glibc) {} else {
+                if (explicitBoundaries)
+                    throw new EreError("Explicit Eggex boundaries require GNU regex support");
+            }
             captures = new RegexMatch();
-            cachedEre = lower(root, null, captures);
+            internalGroups = null;
+            cachedEre = lower(root, null, this);
             lowered = true;
         }
+    }
+
+    override string asEre() {
+        prepare();
+        if (explicitBoundaries)
+            throw new YshTypeError("Explicit Eggex boundaries cannot be exported as a portable ERE");
+        if (internalGroups.length)
+            throw new YshTypeError("An ERE would expose extra capture groups for this Eggex");
         return cachedEre;
     }
 
     override RegexMatch search(string subject, long position = 0, bool leftMatch = false, bool useNotBol = true) {
-        auto ere = asEre();
-        return searchEre(ere, flags, subject, position, leftMatch, captures, useNotBol);
+        prepare();
+        return searchEre(cachedEre, matchFlags(), subject, position, leftMatch, captures,
+            useNotBol, explicitBoundaries, internalGroups);
     }
 
-    /// method_str._EggexMatchStart/End anchor the lowered ERE directly.
-    /// Preserve that reference rule, including its treatment of alternation.
-    /// These methods ignore captures and do not update the match register.
     override RegexMatch matchAffix(string subject, bool atEnd) {
-        auto ere = asEre();
-        if (atEnd) {
-            if (!ere.endsWith("$")) ere ~= "$";
-        } else if (!ere.startsWith("^")) ere = "^" ~ ere;
-        return searchEre(ere, flags, subject);
+        prepare();
+        // Apply the boundary to the entire pattern. Looking at its final
+        // byte mistakes an escaped dollar for an end assertion. The caller
+        // only observes group zero and leaves the match register untouched.
+        version (CRuntime_Glibc) {
+            const anchor = atEnd ? inputEnd : inputStart;
+        } else {
+            const anchor = atEnd ? "$" : "^";
+        }
+        auto grouped = "(" ~ cachedEre ~ ")";
+        auto match = searchEre(atEnd ? grouped ~ anchor : anchor ~ grouped, matchFlags(), subject);
+        if (match is null) return null;
+        if (atEnd ? match.ends[0] != subject.length : match.starts[0] != 0) return null;
+        return match;
     }
 
     bool matches(Value subject, Memory mem) {
@@ -147,30 +195,49 @@ class Eggex : YshRegex {
 }
 
 RegexMatch searchEre(string ere, int flags, string subject, long position = 0,
-        bool leftMatch = false, RegexMatch captures = null, bool useNotBol = true) {
+        bool leftMatch = false, RegexMatch captures = null, bool useNotBol = true,
+        bool wholeSubject = false, const(size_t)[] internalGroups = null) {
     if (ere.indexOf('\0') >= 0 || subject.indexOf('\0') >= 0)
         throw new YshError("POSIX regex matching cannot contain NUL bytes");
     if (position < 0) throw new YshError("Regex search position cannot be negative");
     if (position > subject.length) return null;
-    if (leftMatch) ere = "^(" ~ ere ~ ")";
+    const wrapped = leftMatch && !wholeSubject;
+    if (wrapped) ere = "^(" ~ ere ~ ")";
     regex_t compiled;
     auto result = regcomp(&compiled, ere.toStringz(), REG_EXTENDED | flags);
     if (result != 0) regexError(result, &compiled);
     scope (exit) regfree(&compiled);
     auto matches = new regmatch_t[compiled.re_nsub + 1];
-    result = regexec(&compiled, subject[position .. $].toStringz(), matches.length, matches.ptr,
-        leftMatch || position == 0 || !useNotBol ? 0 : REG_NOTBOL);
+    if (wholeSubject) {
+        version (CRuntime_Glibc) {
+            import yshd.libc_patterns : REG_STARTEND;
+            alias Offset = typeof(matches[0].rm_eo);
+            if (subject.length > Offset.max) throw new EreError("Subject exceeds regex offset range");
+            matches[0].rm_so = cast(Offset)position;
+            matches[0].rm_eo = cast(Offset)subject.length;
+            result = regexec(&compiled, subject.toStringz(), matches.length, matches.ptr, REG_STARTEND);
+        } else throw new EreError("Explicit Eggex boundaries require GNU regex support");
+    } else {
+        result = regexec(&compiled, subject[position .. $].toStringz(), matches.length, matches.ptr,
+            leftMatch || position == 0 || !useNotBol ? 0 : REG_NOTBOL);
+    }
     if (result == reg_errcode_t._REG_NOMATCH) return null;
     if (result != 0) regexError(result, &compiled);
+    if (leftMatch && matches[0].rm_so != (wholeSubject ? position : 0)) return null;
     auto state = new RegexMatch();
     state.subject = subject;
     if (captures !is null) {
         state.names = captures.names;
         state.conversions = captures.conversions;
     }
-    foreach (match; matches[leftMatch ? 1 : 0 .. $]) {
-        state.starts ~= match.rm_so == -1 ? -1 : cast(ptrdiff_t)position + match.rm_so;
-        state.ends ~= match.rm_eo == -1 ? -1 : cast(ptrdiff_t)position + match.rm_eo;
+    const base = wholeSubject ? 0 : cast(ptrdiff_t)position;
+    foreach (index, match; matches[wrapped ? 1 : 0 .. $]) {
+        if (internalGroups.length && index == internalGroups[0]) {
+            internalGroups = internalGroups[1 .. $];
+            continue;
+        }
+        state.starts ~= match.rm_so == -1 ? -1 : base + match.rm_so;
+        state.ends ~= match.rm_eo == -1 ? -1 : base + match.rm_eo;
     }
     return state;
 }
@@ -197,20 +264,57 @@ private void checkClassCharacter(Node term) {
     }
 }
 
-private string lower(Node node, Memory mem, RegexMatch state) {
+private string lowerAtom(string atom, Eggex pattern) {
+    if (!pattern.lineBoundaries || (pattern.flags & REG_NEWLINE)) return atom;
+    // Enabling line boundaries alone must preserve the author's original
+    // dot, class and legacy ^/$ semantics. Ask libc about ranges and locale.
+    if (atom == "^") return inputStart;
+    if (atom == "$") return inputEnd;
+    if (atom == "." || (atom.startsWith("[^") && searchEre(atom, pattern.flags, "\n") !is null)) {
+        pattern.hideGroup();
+        return "(" ~ atom ~ "|\n)";
+    }
+    return atom;
+}
+
+private string lower(Node node, Memory mem, Eggex pattern) {
+    auto state = pattern.captures;
     final switch (node.kind) {
     case NodeKind.literal: return literalEre(node.text);
-    case NodeKind.primitive: return node.text;
+    case NodeKind.primitive: return lowerAtom(node.text, pattern);
+    case NodeKind.boundary:
+        switch (node.text) {
+        case "⊢": return "^";
+        case "⊣": return "$";
+        case "⟪": return inputStart;
+        case "⟫": return inputEnd;
+        default: assert(0, "Unknown Eggex boundary");
+        }
     case NodeKind.sequence:
     case NodeKind.alternate:
         string result;
         foreach (index, child; node.children) {
             if (index && node.kind == NodeKind.alternate) result ~= "|";
-            result ~= lower(child, mem, state);
+            if (node.kind == NodeKind.sequence && child.kind == NodeKind.alternate) {
+                // A spliced choice must stay inside its surrounding sequence.
+                pattern.hideGroup();
+                result ~= "(" ~ lower(child, mem, pattern) ~ ")";
+            } else result ~= lower(child, mem, pattern);
         }
         return result;
     case NodeKind.repeat:
         auto child = node.children[0];
+        if (child.kind == NodeKind.boundary) throw new YshTypeError("Cannot repeat an Eggex boundary");
+        // ⋆ repeats the whole bound atom. A splice can even be another
+        // repetition. A multibyte character must stay intact in byte locales.
+        if (node.text == "⋆") {
+            if ((child.kind == NodeKind.literal && child.text.length != 1) ||
+                    child.kind == NodeKind.alternate || child.kind == NodeKind.sequence || child.kind == NodeKind.repeat) {
+                pattern.hideGroup();
+                return "(" ~ lower(child, mem, pattern) ~ ")*";
+            }
+            return lower(child, mem, pattern) ~ "*";
+        }
         if (child.kind == NodeKind.literal && child.text.length > 1)
             throw new FatalRuntimeError("POSIX ERE repetition of a string needs () around it");
         if (child.kind == NodeKind.splice) {
@@ -218,12 +322,16 @@ private string lower(Node node, Memory mem, RegexMatch state) {
             if (value.kind == ValueKind.stringValue && value.stringValue.length > 1)
                 throw new YshError("POSIX ERE repetition of a string needs () around it");
         }
-        return lower(child, mem, state) ~ node.text;
+        if (child.kind == NodeKind.alternate || child.kind == NodeKind.sequence || child.kind == NodeKind.repeat) {
+            pattern.hideGroup();
+            return "(" ~ lower(child, mem, pattern) ~ ")" ~ node.text;
+        }
+        return lower(child, mem, pattern) ~ node.text;
     case NodeKind.group:
         state.names ~= node.name;
         state.conversions ~= node.bound ? node.conversionFunction : node.conversion.length
             ? resolveCaptureConversion(node.conversion, mem) : null;
-        return "(" ~ lower(node.children[0], mem, state) ~ ")";
+        return "(" ~ lower(node.children[0], mem, pattern) ~ ")";
     case NodeKind.splice:
         auto value = mem.get(node.text);
         if (value.kind != ValueKind.stringValue)
@@ -264,8 +372,8 @@ private string lower(Node node, Memory mem, RegexMatch state) {
                 }
             }
         }
-        return "[" ~ (node.negated ? "^" : "") ~ (rightBracket ? "]" : "") ~ ordinary ~
-            (backslash ? "\\\\" : "") ~ (caret ? "^" : "") ~ (hyphen ? "-" : "") ~ "]";
+        return lowerAtom("[" ~ (node.negated ? "^" : "") ~ (rightBracket ? "]" : "") ~ ordinary ~
+            (backslash ? "\\\\" : "") ~ (caret ? "^" : "") ~ (hyphen ? "-" : "") ~ "]", pattern);
     }
 }
 
@@ -494,6 +602,7 @@ private class EggexParser {
 
     private bool atomStart() {
         return token.kind == TokenKind.stringValue || token.kind == TokenKind.charValue ||
+            (token.kind == TokenKind.eggexOperator && token.text != "⋆") ||
             token.kind == TokenKind.name || token.kind == TokenKind.percent ||
             token.kind == TokenKind.dot || token.kind == TokenKind.caret ||
             token.kind == TokenKind.dollar || token.kind == TokenKind.at ||
@@ -519,14 +628,18 @@ private class EggexParser {
             // 'as' ends a capture's regex before its optional name.
             if (token.kind == TokenKind.name && token.text == "as") break;
             auto node = atom();
-            if (token.kind == TokenKind.plus || token.kind == TokenKind.star ||
+            const repeatKey = token.kind == TokenKind.eggexOperator && token.text == "⋆";
+            if (node.kind == NodeKind.boundary && (repeatKey || token.kind == TokenKind.plus ||
+                    token.kind == TokenKind.star || token.kind == TokenKind.question || token.kind == TokenKind.leftBrace))
+                throw new ParseError("Cannot repeat an Eggex boundary");
+            if (repeatKey || token.kind == TokenKind.plus || token.kind == TokenKind.star ||
                     token.kind == TokenKind.question) {
-                auto operation = token.text;
-                auto id = token.kind == TokenKind.plus ? "Arith_Plus" :
+                auto spelling = token.text;
+                auto id = repeatKey ? "Eggex_ZeroOrMore" : token.kind == TokenKind.plus ? "Arith_Plus" :
                     token.kind == TokenKind.star ? "Arith_Star" : "Arith_QMark";
                 advance();
-                node = recordSyntax(new Node(NodeKind.repeat, operation, [node]),
-                    syntaxRepeat(node, SyntaxNode.token(id, operation)));
+                node = recordSyntax(new Node(NodeKind.repeat, spelling, [node]),
+                    syntaxRepeat(node, SyntaxNode.token(id, spelling)));
             } else if (token.kind == TokenKind.leftBrace) {
                 advance();
                 string lowerBound, upperBound;
@@ -560,6 +673,11 @@ private class EggexParser {
             return recordSyntax(new Node(NodeKind.literal, text), syntaxQuoted(raw, text));
         if (kind == TokenKind.charValue)
             return recordSyntax(new Node(NodeKind.literal, text), syntaxLiteral(raw, text));
+        if (kind == TokenKind.eggexOperator) {
+            auto id = text == "⊢" ? "Eggex_LineStart" : text == "⊣" ? "Eggex_LineEnd" :
+                text == "⟪" ? "Eggex_InputStart" : "Eggex_InputEnd";
+            return recordSyntax(new Node(NodeKind.boundary, text), syntaxPrimitive(text, id, id));
+        }
         if (kind == TokenKind.dot || kind == TokenKind.caret || kind == TokenKind.dollar) {
             auto tokenId = kind == TokenKind.dot ? "Expr_Dot" : kind == TokenKind.caret ? "Arith_Caret" : "Expr_Dollar";
             auto regexId = kind == TokenKind.dot ? "Eggex_Dot" : kind == TokenKind.caret ? "Eggex_Start" : "Eggex_End";
