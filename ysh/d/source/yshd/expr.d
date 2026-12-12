@@ -547,7 +547,11 @@ private class PlaceExpr : Expr {
 private class EggexExpr : Expr {
     import yshd.eggex : Eggex;
     Eggex pattern;
-    this(Eggex pattern) { this.pattern = pattern; }
+    private SyntaxNode syntax_;
+    this(Eggex pattern, SyntaxNode syntax) {
+        this.pattern = pattern;
+        syntax_ = syntax;
+    }
     override Value eval(Memory mem) { return Value.eggex(pattern.bind(mem)); }
 }
 
@@ -851,14 +855,10 @@ private class AttributeExpr : Expr {
     }
 }
 
-private struct PositionalCallArgument {
+private struct CallArgument {
     Expr expression;
-    string spread;
-}
-
-private struct NamedCallArgument {
+    bool named;
     string name;
-    Expr expression;
     string spread;
 }
 
@@ -872,17 +872,17 @@ struct EvaluatedArguments {
 /// Function calls and command typed arguments share one grammar and one
 /// left-to-right evaluator. Parsing never evaluates an argument or spread.
 class ParsedArguments {
-    private PositionalCallArgument[] positional_;
-    private NamedCallArgument[] named_;
+    // A named argument can precede a positional one. Keep a single
+    // sequence until evaluation so an earlier failure stops later effects.
+    private CallArgument[] items_;
     private Expr block_;
     private bool lazy_;
     private size_t syntaxSemicolons_;
 
     Expr singleExpression() {
-        if (positional_.length != 1 || positional_[0].spread ||
-                named_.length || block_ !is null)
+        if (items_.length != 1 || items_[0].spread || items_[0].named || block_ !is null)
             throw new ParseError("typed return expects exactly one positional argument");
-        return positional_[0].expression;
+        return items_[0].expression;
     }
 
     EvaluatedArguments eval(Memory mem) {
@@ -890,30 +890,21 @@ class ParsedArguments {
         scope (exit) mem.options.pop(optionNumbers);
         EvaluatedArguments result;
         result.named = new YshDict();
-        foreach (argument; positional_) {
-            if (lazy_) {
-                result.positional ~= Value.closure(ValueKind.expressionValue, new YshExpression(argument.expression, mem));
-                continue;
-            }
-            auto value = argument.expression.eval(mem);
-            if (!argument.spread) result.positional ~= value;
-            else {
-                if (value.kind != ValueKind.list)
-                    throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
-                result.positional ~= value.listValue.items;
-            }
-        }
-        foreach (argument; named_) {
-            if (lazy_) {
-                result.named.set(argument.name, Value.closure(ValueKind.expressionValue, new YshExpression(argument.expression, mem)));
-                continue;
-            }
-            auto value = argument.expression.eval(mem);
-            if (!argument.spread) result.named.set(argument.name, value);
-            else {
+        foreach (argument; items_) {
+            auto value = lazy_ ?
+                Value.closure(ValueKind.expressionValue, new YshExpression(argument.expression, mem)) :
+                argument.expression.eval(mem);
+            if (!argument.spread) {
+                if (argument.named) result.named.set(argument.name, value);
+                else result.positional ~= value;
+            } else if (argument.named) {
                 if (value.kind != ValueKind.dict)
                     throw new YshTypeError("named " ~ argument.spread ~ " spread requires Dict");
                 foreach (key, item; value.dictValue) result.named.set(key, item);
+            } else {
+                if (value.kind != ValueKind.list)
+                    throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
+                result.positional ~= value.listValue.items;
             }
         }
         if (block_ !is null) {
@@ -2368,8 +2359,7 @@ private final class FlowExpr : BinaryExpr {
         return Value.callable(new ComposedFunction(right, left, mem));
     }
 
-    override Value eval(Memory mem) {
-        auto left = left_.eval(mem);
+    protected override Value evaluateRight(Value left, Memory mem) {
         try {
             return apply(left, mem);
         } catch (YshError error) {
@@ -2390,9 +2380,22 @@ private class BinaryExpr : Expr {
         right_ = right;
     }
 
-    override Value eval(Memory mem) {
-        auto left = left_.eval(mem);
+    override final Value eval(Memory mem) {
+        // Visit the left spine iteratively. Save expressions, never their
+        // values. A stage can rebind the name on the right of the next
+        // pipe, and a short-circuiting operator may skip its right side.
+        BinaryExpr node = this;
+        BinaryExpr[] pending;
+        while (auto child = cast(BinaryExpr)node.left_) {
+            pending ~= node;
+            node = child;
+        }
+        auto result = node.evaluateRight(node.left_.eval(mem), mem);
+        foreach_reverse (parent; pending) result = parent.evaluateRight(result, mem);
+        return result;
+    }
 
+    protected Value evaluateRight(Value left, Memory mem) {
         if (op_ == "and") {
             return toBool(left) ? right_.eval(mem) : left;
         }
@@ -2929,16 +2932,15 @@ private class Parser {
                 auto spread = current_.text;
                 advance();
                 auto expression = parseTest();
-                if (group == 1) arguments.named_ ~= NamedCallArgument("", expression, spread);
-                else arguments.positional_ ~= PositionalCallArgument(expression, spread);
+                arguments.items_ ~= CallArgument(expression, group == 1, "", spread);
             } else if (current_.kind == TokenKind.name && lexer_.peek().kind == TokenKind.equal) {
                 auto name = current_.text;
                 advance();
                 require(TokenKind.equal, "=");
-                arguments.named_ ~= NamedCallArgument(name, parseTest());
+                arguments.items_ ~= CallArgument(parseTest(), true, name);
             } else {
                 if (group == 1) throw new ParseError("expected named argument");
-                arguments.positional_ ~= PositionalCallArgument(parseTest());
+                arguments.items_ ~= CallArgument(parseTest());
             }
             if (current_.kind == TokenKind.comma) { advance(); continue; }
             if (current_.kind != TokenKind.semicolon) break;
@@ -2995,11 +2997,14 @@ private class Parser {
             throw new ParseError("Expected [, double quote, or ( after ^");
         case TokenKind.slash:
             import yshd.eggex : parseEggex;
-            auto regex = parseEggex(source_[token.offset .. $], options_);
+            // Keep the Eggex parser's tree in inspection mode, including
+            // the source spelling of each boundary and repetition operator.
+            SyntaxNode syntax;
+            auto regex = parseEggex(source_[token.offset .. $], options_, retainSyntaxAtoms_ ? &syntax : null);
             lastConsumedEnd_ = token.offset + regex.endOffset;
             lexer_ = new Lexer(source_, false, token.offset + regex.endOffset, true, options_);
             current_ = lexer_.next();
-            return new EggexExpr(regex);
+            return new EggexExpr(regex, syntax);
         case TokenKind.amp:
             advance();
             if (current_.kind != TokenKind.name) throw new ParseError("expected variable name after &");
@@ -3523,13 +3528,16 @@ private SyntaxNode syntaxArgument(Expr expression, string spread, ExpressionSynt
 }
 
 private SyntaxNode syntaxArguments(ParsedArguments arguments, ExpressionSyntaxAtoms atoms) {
-    SyntaxNode[] positional;
-    foreach (argument; arguments.positional_) positional ~= syntaxArgument(argument.expression, argument.spread, atoms);
-    if (!completeSyntax(positional)) return null;
-    SyntaxNode[] named;
-    foreach (argument; arguments.named_) {
+    SyntaxNode[] positional, named;
+    bool interleaved;
+    foreach (argument; arguments.items_) {
         auto value = syntaxArgument(argument.expression, argument.spread, atoms);
         if (value is null) return null;
+        if (!argument.named) {
+            interleaved |= named.length != 0;
+            positional ~= value;
+            continue;
+        }
         SyntaxField[] field;
         if (!argument.spread) field ~= SyntaxField("name", SyntaxNode.token("Expr_Name", argument.name));
         field ~= SyntaxField("value", value);
@@ -3541,6 +3549,15 @@ private SyntaxNode syntaxArguments(ParsedArguments arguments, ExpressionSyntaxAt
     if (arguments.syntaxSemicolons_)
         fields ~= SyntaxField("semi_tok", SyntaxNode.token("Op_Semi", ";"));
     fields ~= SyntaxField("named_args", SyntaxNode.array(named));
+    // Preserve the familiar ASDL shape for ordinary lists. The two
+    // arrays alone cannot distinguish f(a=first(), last()) from the
+    // reversed spelling, so record the order when it would be lost.
+    if (interleaved) {
+        SyntaxNode[] order;
+        foreach (argument; arguments.items_)
+            order ~= SyntaxNode.leaf(argument.named ? "named" : "pos");
+        fields ~= SyntaxField("source_order", SyntaxNode.array(order));
+    }
     if (arguments.syntaxSemicolons_ == 2)
         fields ~= SyntaxField("semi_tok2", SyntaxNode.token("Op_Semi", ";"));
     if (arguments.block_ !is null) {
@@ -3651,6 +3668,7 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
     }
     if (auto variable = cast(VariableExpr)expr)
         return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
+    if (auto regex = cast(EggexExpr)expr) return regex.syntax_;
     if (auto closure = cast(CommandClosureExpr)expr) return closure.syntax_;
     if (auto substitution = cast(CommandSubstitutionExpr)expr) return substitution.syntax_;
     if (auto closure = cast(ExpressionClosureExpr)expr) {
@@ -3789,6 +3807,18 @@ package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, co
         break;
     }
     return syntaxExpressionNode(expression, parser.syntaxAtoms_);
+}
+
+unittest {
+    import yshd.program : syntaxTreeText;
+    auto options = new ShellOptions(true);
+    auto input = syntaxTreeText("var valid = s ~ / ⟪ 'ab' ⋆ ⟫ /", options);
+    foreach (name; ["Eggex_InputStart", "Eggex_ZeroOrMore", "Eggex_InputEnd"])
+        assert(input.indexOf(name) >= 0, name);
+    auto line = syntaxTreeText("var re = / ⊢ digit+ ⊣ /", options);
+    assert(line.indexOf("Eggex_LineStart") >= 0 && line.indexOf("Eggex_LineEnd") >= 0);
+    auto ascii = syntaxTreeText("var re = / 'ab' * /", options);
+    assert(ascii.indexOf(`op:<Arith_Star "*">`) >= 0);
 }
 
 /// Command collectors use the actual expression atom parser for constructs

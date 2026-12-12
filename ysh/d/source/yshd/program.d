@@ -5809,28 +5809,8 @@ class ProgramParser {
                 if (arguments.positional.length || (arguments.named !is null && arguments.named.length))
                     throw new YshTypeError("push-registers expects only a block argument");
 
-                auto registers = mem.globalFrame.cells;
-                auto error = registers.get("_error");
-                auto tryStatus = registers.get("_status");
-                auto status = mem.lastStatus;
-                auto pipeline = mem.pipelineStatus;
-                auto processSubs = mem.processSubStatus;
-                auto regex = mem.regexMatch;
-                registers.set("_error", new Cell(Value.dict()));
-                registers.set("_status", new Cell(Value.integer(0)));
-                mem.pipelineStatus = [];
-                mem.processSubStatus = [];
-                mem.regexMatch = null;
-                scope (exit) {
-                    if (error is null) registers.remove("_error");
-                    else registers.set("_error", error);
-                    if (tryStatus is null) registers.remove("_status");
-                    else registers.set("_status", tryStatus);
-                    mem.lastStatus = status;
-                    mem.pipelineStatus = pipeline;
-                    mem.processSubStatus = processSubs;
-                    mem.regexMatch = regex;
-                }
+                mem.pushRegisters(true);
+                scope (exit) mem.popRegisters();
                 (cast(YshCommand)arguments.block.callableValue).evalInCurrentFrame(mem);
                 return;
             }
@@ -8250,8 +8230,7 @@ class ProgramParser {
             mem.lastStatus = 1;
             return;
         }
-        mem.setGlobal("_error", error);
-        mem.setGlobal("_status", error.dictValue.get("code"));
+        mem.recordTry(error);
         mem.lastStatus = 0;
     }
 
@@ -11089,33 +11068,15 @@ private string callPromptFunction(YshFunction hook, Memory mem) {
     auto optionNumbers = mem.options.pushExpression();
     scope (exit) mem.options.pop(optionNumbers);
 
-    auto status = mem.lastStatus;
-    auto pipeline = mem.pipelineStatus;
-    auto processSubs = mem.processSubStatus;
-    auto regex = mem.regexMatch;
     auto subEpoch = mem.commandSubEpoch;
     auto subStatus = mem.commandSubLastStatus;
     auto line = mem.currentLine;
-    auto cells = hook.moduleFrame.cells;
-    auto tryError = cells.get("_error");
-    auto tryStatus = cells.get("_status");
-    cells.set("_error", new Cell(Value.dict()));
-    if (tryStatus !is null) cells.set("_status", new Cell(Value.integer(0)));
-    mem.pipelineStatus = [];
-    mem.processSubStatus = [];
-    mem.regexMatch = null;
+    mem.pushRegisters(false);
     scope (exit) {
-        mem.lastStatus = status;
-        mem.pipelineStatus = pipeline;
-        mem.processSubStatus = processSubs;
-        mem.regexMatch = regex;
+        mem.popRegisters();
         mem.commandSubEpoch = subEpoch;
         mem.commandSubLastStatus = subStatus;
         mem.currentLine = line;
-        if (tryError is null) cells.remove("_error");
-        else cells.set("_error", tryError);
-        if (tryStatus is null) cells.remove("_status");
-        else cells.set("_status", tryStatus);
     }
 
     try {

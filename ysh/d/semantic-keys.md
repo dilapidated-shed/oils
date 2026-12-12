@@ -5,6 +5,11 @@ The D parser now gives those operations separate tokens. These first key
 assignments are provisional. Each character survives saving the program as
 ordinary UTF-8. No input device or preprocessor is required.
 
+For evaluation order, failure and name lookup, see
+[When does a call do its work?](../../benchmarks/grease-design/effects.md).
+D evaluates eager arguments in written order, including interleaved named
+arguments. Compiled Grease evaluates positional arguments first.
+
 ## Apply now or build for later
 
 ```grease

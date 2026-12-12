@@ -10,6 +10,7 @@ the deciding vote.
 * [Cost of source locations, comments and punctuation searches](source-cost.md)
 * [Sharing source text across repeated eval calls](eval.md)
 * [Case arms, escaping and completing an unfinished command](case.md)
+* [Argument order, binding time and composed prompts](effects.md)
 * [Observation protocol and reproduction](protocol.md)
 * [Measured tables](evidence/manifest.tsv) from the [reviewed source](https://github.com/dilapidated-shed/oils/commit/abf4b741921f5a5fd87708401e4b1883011133fb)
 
