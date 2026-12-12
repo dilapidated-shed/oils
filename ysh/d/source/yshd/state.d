@@ -415,6 +415,25 @@ class Memory {
     }
     private SourceRoot[] sourceRoots;
 
+    // A source location in eval includes the origin of the call. Reuse
+    // immutable text at the same origin, never a parsed or evaluated result.
+    private struct EvalOrigin {
+        string label;
+        string code;
+    }
+    private string[EvalOrigin] evalText;
+
+    string evalSource(string code, string label) {
+        // Empty input has no positions to share. Keep it off the table.
+        if (!code.length) return code.idup;
+        if (auto stored = EvalOrigin(label, code) in evalText)
+            return *stored;
+        auto copy = code.idup;
+        registerSource(copy, 1, label);
+        evalText[EvalOrigin(label, copy)] = copy;
+        return copy;
+    }
+
     void registerSource(string source, size_t firstLine = 1, string label = "[ stdin ]", bool pathLabel = false) {
         if (findSourceRoot(source) !is null) return;
         auto root = SourceRoot(source, firstLine, label, "", pathLabel);
@@ -1517,6 +1536,31 @@ class Memory {
             throw new FatalRuntimeError(format("Can't assign to readonly value '%s'", name));
         }
     }
+}
+
+unittest {
+    import std.array : replicate;
+    auto mem = new Memory();
+    auto line = "echo here\n";
+    auto input = line ~ "# " ~ "x".replicate(1200) ~ "\ntrue";
+    mem.registerSource(input, 19, "outer", true);
+    auto first = mem.evalSource(input, "a");
+    assert(first.ptr != input.ptr);
+    foreach (i; 0 .. 12) {
+        auto text = format("echo %s", i);
+        mem.evalSource(text, "a");
+    }
+    assert(mem.sourceRoots.length == 14);
+    auto again = mem.evalSource(input.dup.idup, "a".dup.idup);
+    assert(again is first && mem.sourceRoots.length == 14);
+    auto other = mem.evalSource(input, "b");
+    assert(other.ptr != first.ptr && mem.sourceRoots.length == 15);
+    auto later = input.length - 4;
+    assert(mem.sourcePosition(input, later).line == 21);
+    assert(mem.sourcePosition(first, later).label == "a");
+    auto pos = mem.sourcePosition(other, later);
+    assert(pos.label == "b" && pos.line == 3 && !pos.pathLabel);
+    assert(!mem.evalSource("", "blank").length && mem.evalText.length == 14);
 }
 
 unittest {

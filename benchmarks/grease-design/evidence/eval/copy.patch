@@ -1,0 +1,12 @@
+--- a/ysh/d/source/yshd/program.d
++++ b/ysh/d/source/yshd/program.d
+@@ -6600,7 +6600,8 @@
+         auto traceScope = TraceScope(mem, "eval");
+         import yshd.debug_frame : DebugScope;
+         auto debugSite = DebugScope(mem, location);
+-        auto source = words.join(" ").idup;
++        auto code = words.length == 1 ? words[0] : words.join(" ");
++        auto source = code.idup;
+         mem.registerSource(source, 1, format("[ eval arg at line %s of %s ]", location.line, location.label));
+         try {
+             if (!evaluateProgramSource(source, mem, true)) mem.lastStatus = 0;
