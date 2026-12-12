@@ -896,10 +896,83 @@ class Memory {
         directoryStack.replace(workingDirectory);
     }
 
+    // A prompt can be a composition, and a stage can enter another
+    // module indirectly. Shadow the two cells once per module visited
+    // during this dynamic scope. Keep writes to ordinary variables.
+    private static final class RegisterScope {
+        struct SavedCells { Cell error, status; }
+        SavedCells[FrameCells] saved;
+        Cell error, status;
+        bool exposeStatus;
+        int lastStatus;
+        int[] pipeline, processSubs;
+        RegexMatch regex;
+        RegisterScope previous;
+
+        void enter(FrameCells cells) {
+            if (cells in saved) return;
+            auto prior = SavedCells(cells.get("_error"), cells.get("_status"));
+            saved[cells] = prior;
+            cells.set("_error", error);
+            if (exposeStatus || prior.status !is null) cells.set("_status", status);
+        }
+
+        void restore() {
+            foreach (cells, prior; saved) {
+                if (prior.error is null) cells.remove("_error");
+                else cells.set("_error", prior.error);
+                if (prior.status is null) cells.remove("_status");
+                else cells.set("_status", prior.status);
+            }
+        }
+    }
+    private RegisterScope registers_;
+
+    package void pushRegisters(bool exposeStatus) {
+        auto frame = new RegisterScope();
+        frame.previous = registers_;
+        frame.lastStatus = lastStatus;
+        frame.pipeline = pipelineStatus;
+        frame.processSubs = processSubStatus;
+        frame.regex = regexMatch;
+        frame.status = new Cell(Value.integer(0));
+        frame.error = new Cell(Value.dict());
+        frame.exposeStatus = exposeStatus;
+        registers_ = frame;
+        frame.enter(globalFrame.cells);
+        pipelineStatus = [];
+        processSubStatus = [];
+        regexMatch = null;
+    }
+
+    package void popRegisters() {
+        auto frame = registers_;
+        frame.restore();
+        registers_ = frame.previous;
+        lastStatus = frame.lastStatus;
+        pipelineStatus = frame.pipeline;
+        processSubStatus = frame.processSubs;
+        regexMatch = frame.regex;
+    }
+
+    package void recordTry(Value error) {
+        // Grease D also supplies _status after the first try. Do not
+        // introduce it into a fresh prompt until then.
+        if (registers_ !is null && !registers_.exposeStatus) {
+            registers_.exposeStatus = true;
+            foreach (cells, prior; registers_.saved) {
+                if (prior.status is null) cells.set("_status", registers_.status);
+            }
+        }
+        setGlobal("_error", error);
+        setGlobal("_status", error.dictValue.get("code"));
+    }
+
     /// Calls have a new local frame but retain their defining global frame.
     /// A fresh Memory's placeholder globals must not intercept setglobal.
     void useGlobalFrame(Frame frame) {
         assert(frameStack.length == 1);
+        if (registers_ !is null) registers_.enter(frame.cells);
         globalFrame = frame;
         currentFrame = frame;
         frameStack = [frame];
@@ -907,6 +980,7 @@ class Memory {
 
     Frame setActiveGlobalFrame(Frame frame) {
         auto previous = globalFrame;
+        if (registers_ !is null) registers_.enter(frame.cells);
         globalFrame = frame;
         frameStack[0] = frame;
         if (frameStack.length == 1) currentFrame = frame;
