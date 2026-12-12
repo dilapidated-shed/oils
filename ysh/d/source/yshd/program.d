@@ -708,7 +708,10 @@ private class CommandScanner {
         }
         if (commandStart && token.kind == TokenKind.caseKeyword) {
             auto parser = startLookahead();
-            parser.parseCase(null);
+            // Operator discovery only needs the end of the command. Checking
+            // each arm here and again in parseStatement doubles the number
+            // of body parses at every nested case.
+            parser.parseCase(null, false, syntaxCursor !is null);
             auto end = token.offset + parser.current_.offset;
             resetLexer(end);
             commandStart = false;
@@ -6766,7 +6769,7 @@ class ProgramParser {
         parseCase(null, false);
     }
 
-    private void parseCase(Memory mem, bool checkBodies = true) {
+    private void parseCase(Memory mem, bool checkBodies = true, bool previewArm = false) {
         auto keyword = current_;
         advance(); // case
         const retain = checkBodies && retainSyntaxTree_;
@@ -6847,7 +6850,7 @@ class ProgramParser {
                             throw new ParseError("Word case patterns cannot mix with expressions or Eggex");
                     }
                 }
-                arm.body = collectBlock();
+                arm.body = collectBlock(false, previewArm);
                 // Even unreachable bodies and patterns must have valid syntax.
                 if (retain) {
                     SyntaxNode[] action;
@@ -6858,6 +6861,7 @@ class ProgramParser {
                 } else if (checkBodies) parseProgram(arm.body);
                 arms ~= arm;
                 skipCaseNewlines();
+                if (previewArm && current_.kind == TokenKind.eof) parseProgram(arm.body);
             }
             advance(); // }
         } catch (YshError error) {
@@ -10629,7 +10633,7 @@ class ProgramParser {
         throw new YshError("unterminated if condition");
     }
 
-    private string collectBlock(bool functionBody = false) {
+    private string collectBlock(bool functionBody = false, bool previewArm = false) {
         require(TokenKind.leftBrace, "{");
         auto start = current_.offset;
         int depth = 1;
@@ -10670,6 +10674,19 @@ class ProgramParser {
         // hide the command being edited from the completion parser.
         if (historyTrail_ !is null && historyTrail_.completing && start < source_.length)
             parseHistoryFragment(source_[start .. $], start, returnMode_, attributeScope_, multiline_);
+        // A finished here-document can be checked at its terminator.
+        // Other expressions in the open arm may still span more lines.
+        if (previewArm) {
+            foreach (ref document; lexer_.hereDocuments) {
+                if (document.operatorOffset < start || document.unread || document.quoted ||
+                        document.endOffset != source_.length) continue;
+                try { evaluateDoubleQuoted(document.body, null, QuoteContext.hereDocument); }
+                catch (YshError error) {
+                    nestedSyntaxRestart_ = document.endOffset;
+                    throw error;
+                }
+            }
+        }
         if (functionBody) throw new YshError("unterminated function body");
         throw new ParseError("unterminated command block");
     }
@@ -10931,6 +10948,24 @@ private InteractiveLine previewInteractiveLine(string source, Memory mem, bool c
         if (!documents.missingBefore(line.consumed)) return line;
     }
     return InteractiveLine(source.length, false, canReadMore, missingHereDocument);
+}
+
+unittest {
+    auto mem = new Memory(File.tmpfile(), File.tmpfile());
+    mem.options.set("ysh:all", true);
+    const prefix = "case ('x') {\n  ('y') {\n";
+    // Report errors when the arm or document closes, even in a
+    // nonmatching arm. A pending delimiter still requests continuation.
+    const bad = prefix ~ "var bad =\n";
+    auto closed = previewInteractiveLine(bad ~ "}\n", mem, true);
+    assert(!closed.needsInput && closed.error.length);
+    assert(closed.consumed == bad.length); // Recover after the offending line.
+    const document = prefix ~ "cat <<END\n# \\r } '\nEND\n";
+    auto finished = previewInteractiveLine(document, mem, true);
+    assert(!finished.needsInput && finished.error.length);
+    assert(finished.consumed == document.length);
+    foreach (suffix; ["var list = :| x\n", "cat <<END\n", "cat <<'END'\n# \\r } '\nEND\n", "if (true) {\n"])
+        assert(previewInteractiveLine(prefix ~ suffix, mem, true).needsInput, suffix);
 }
 
 struct InteractiveInputLine {
