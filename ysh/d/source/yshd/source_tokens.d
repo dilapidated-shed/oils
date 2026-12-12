@@ -304,6 +304,7 @@ package final class SourceTokenTape {
     private void quote(ref SourceToken[] output, string bytes, bool doubleQuoted) {
         const delimiter = doubleQuoted ? '"' : '\'';
         size_t opening = 1;
+        bool j8Escapes;
         string kind;
         if (bytes[0] == delimiter)
             kind = doubleQuoted ? "Left_DoubleQuote" : "Left_SingleQuote";
@@ -314,8 +315,7 @@ package final class SourceTokenTape {
                 "rub".indexOf(bytes[0]) >= 0) {
             kind = bytes[0] == 'r' ? "Left_RSingleQuote" :
                 bytes[0] == 'u' ? "Left_USingleQuote" : "Left_BSingleQuote";
-            if (bytes[0] != 'r' && bytes[2 .. $ - 1].indexOf('\\') >= 0)
-                unsupported(offset(bytes));
+            j8Escapes = bytes[0] != 'r';
             emit(output, "Lit_Chars", bytes[0 .. 1]);
             bytes = bytes[1 .. $];
         } else unsupported(offset(bytes));
@@ -329,7 +329,30 @@ package final class SourceTokenTape {
             size_t size = 1;
             kind = "Lit_Chars";
             auto ch = body[0];
-            if (doubleQuoted && ch == '$') {
+            if (j8Escapes && ch == '\\') {
+                // The lexer already validated these escapes. Recover their
+                // exact spellings for the token tape without decoding again.
+                if (body.length < 2) unsupported(offset(body));
+                switch (body[1]) {
+                case '\\': case '\'': case '"': case '/':
+                case 'b': case 'f': case 'n': case 'r': case 't':
+                    kind = "Char_OneChar";
+                    size = 2;
+                    break;
+                case 'y':
+                    if (body.length < 4) unsupported(offset(body));
+                    kind = "Char_YHex";
+                    size = 4;
+                    break;
+                case 'u': case 'U':
+                    const close = body.indexOf('}');
+                    if (close < 4 || body[2] != '{') unsupported(offset(body));
+                    kind = "Char_UBraced";
+                    size = cast(size_t)close + 1;
+                    break;
+                default: unsupported(offset(body));
+                }
+            } else if (doubleQuoted && ch == '$') {
                 size = variable(output, body, true);
                 body = body[size .. $];
                 continue;
@@ -354,6 +377,7 @@ package final class SourceTokenTape {
                 }
             } else {
                 while (size < body.length && body[size - 1] != '\n' &&
+                        (!j8Escapes || body[size] != '\\') &&
                         (!doubleQuoted || "$`\\".indexOf(body[size]) < 0)) ++size;
             }
             emit(output, kind, body[0 .. size]);

@@ -280,7 +280,7 @@ private int runInteractiveStdin(Memory mem, bool printStatus) {
     bool triedEditor;
     scope (exit) if (editor !is null) editor.close();
 
-    return executeInteractiveCommand(null, mem, (bool continuing) {
+    return executeInteractiveCommand(null, mem, (bool continuing, string pending) {
         mem.outputFile.flush();
         auto prompt = continuing ? "> " : renderInteractivePrompt(mem);
         string line;
@@ -307,7 +307,7 @@ private int runInteractiveStdin(Memory mem, bool printStatus) {
                 auto input = editor.readLine(inputFile, outputFile, prompt, mem.history.editorEntries(),
                     (string buffer, size_t cursor) {
                         // Exceptions cannot unwind through the C Readline callback.
-                        try { return completeInteractiveLine(buffer, cursor, mem); }
+                        try { return completeInteractiveLine(buffer, cursor, mem, pending); }
                         catch (ShellExit error) { mem.diagnostic("oils: Ignoring 'exit' in completion plugin"); }
                         catch (ErrnoException error) { mem.diagnostic("oils: I/O error (completion): " ~ error.msg); }
                         catch (Exception error) { mem.diagnostic("oils: Error while completing: " ~ error.msg); }

@@ -7,6 +7,95 @@ version (unittest) {
     import yshd.value : YshError;
 
     unittest {
+        import yshd.program : completeInteractiveLine;
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        executeProgram("var pineapple = 'fruit'", mem);
+        string typed = `  (\r) { write -- $pinea`;
+        auto pending = "case ('z') {\n";
+        auto matches = completeInteractiveLine(typed ~ " }", typed.length, mem, pending);
+        assert(matches == [typed ~ "pple"]);
+        // Keep physical-line completion when the incomplete outer command
+        // does not expose a word. Never execute the pending commands.
+        typed = "  write -- $pinea";
+        foreach (prefix; ["try {\n", "write -- $(\n", "if true; then\n"])
+            assert(completeInteractiveLine(typed, typed.length, mem, prefix) == [typed ~ "pple"]);
+        output.rewind();
+        assert(!output.readln().length);
+    }
+
+    unittest {
+        import std.string : indexOf;
+        import yshd.program : syntaxTreeText;
+        auto outFile = File.tmpfile();
+        auto mem = new Memory(outFile, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        // The function scanner may locate the closing brace before the
+        // parameters are installed. Only the body parser can check scope.
+        executeProgram(`
+            func next(x) { return (x + 1) }
+            func select(x) {
+              var answer = 0
+              case (x) {
+                (\r) |
+                # This pattern is on a fresh line.
+                (\n) { var n = 42; setvar answer = n }
+                (\U{3bc}) { return (2) }
+                (3 ▷ next) { return (4) }
+                (else) { return (7) }
+              }
+              return (answer)
+            }
+            write -- $[select(u'\r')] $[select(b'\n')] $[select('μ')] $[select(4)]
+            case (true) { (('z' ~ / \x7a /)) { echo regex } }
+            case (true) { ((len(:| \* |) === 1)) { echo array } }
+            case ('z') { / \U{7a} / { echo z } }
+            case (true) { (('μ' ~ / [\U{3bc}] /)) { echo mu } }
+            write -- $[b'\/\U{7a}'] $[u'''\/\U{7a}''']
+            func change(x) {
+                case (x) { (1) { setvar x += 1 } }
+                return (x)
+            }
+            write -- $[change(1)]
+        `, mem);
+        outFile.rewind();
+        foreach (line; ["42", "42", "2", "4", "regex", "array", "z", "mu", "/z", "/z", "2"])
+            assert(outFile.readln() == line ~ "\n");
+        assert(!outFile.readln().length);
+
+        auto tree = syntaxTreeText(`case (u'\r') { (\r) | (\y7a) | (\U{7a}) { echo hit } }`, mem.options);
+        foreach (id; ["Left_USingleQuote", "Char_OneChar", "Char_YHex", "Char_UBraced"])
+            assert(tree.indexOf(id) >= 0, id);
+    }
+
+    unittest {
+        import yshd.options : ShellOptions;
+        import yshd.state : ReturnMode;
+        auto ysh = new ShellOptions(true);
+        foreach (source; [
+                `case ('q') { (\q) { true } }`,
+                `case ('z') { (\x7a) { true } }`,
+                `case ('z') { (1 === 1) { true } }`,
+                `case ('z') { (len({\r:1})) { true } }`,
+                `case ('z') { ($(echo \r)) { true } }`,
+                `case ('z') { ('z') { echo \r } }`,
+                `case ('z') { / \q / { echo bad } }`,
+                `false && case (1) { (2) { var bad = } }`,
+                `true || case (1) { (2) { var bad = } }`,
+                `echo x | case (1) { (2) { var bad = } } | cat`,
+                `func f(x) { case (x) { (1) { setvar missing = 2 } } }`,
+                `func f(x) { case (x) { (1) { var x = 2 } } }`,
+                `func f(x) { case (x) { (1) { var a = 2 } (2) { var a = 3 } } }`,
+                `var x = b'\0'`, `var x = u'''\0'''`, `var x = \q`]) {
+            bool rejected;
+            try { parseProgram(source, ReturnMode.shell, ysh); }
+            catch (YshError error) { rejected = error.status == 2; }
+            assert(rejected, source);
+        }
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         mem.options.set("ysh:all", true);
         mem.errexit = false;

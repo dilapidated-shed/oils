@@ -10,7 +10,7 @@ import std.string : endsWith, indexOf, lastIndexOf, replace, split,
     startsWith, strip, stripLeft, stripRight;
 import std.uni : toLower, toUpper;
 
-import yshd.lexer : HereDocumentPolicy, Lexer, Token, TokenKind, asciiDigit;
+import yshd.lexer : HereDocumentPolicy, Lexer, Token, TokenKind, asciiDigit, characterId;
 import yshd.func_proc : YshFunction;
 import yshd.type_objects : YshTypeIndexFunction;
 import yshd.state : Memory, ReturnMode, Frame, SourcePosition;
@@ -19,7 +19,8 @@ import yshd.options : ShellOptions, SpliceSyntax;
 import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
 import yshd.program : CaptureBoundaries;
-import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList, syntaxWord;
+import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList,
+    syntaxPrefixedSingleQuote, syntaxPrefixedSingleQuoteLeft, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -2578,8 +2579,10 @@ private class Parser {
         current_ = lexer_.next();
     }
 
-    Expr parse() {
-        Expr result = parseTest();
+    Expr parse(bool casePattern = false) {
+        // pat_exprs takes expr, with Grease value flow and composition.
+        // A range, comparison or conditional needs a grouped expression.
+        Expr result = casePattern ? parsePipeline(false) : parseTest();
         if (current_.kind != TokenKind.eof) {
             throw new ParseError(format("unexpected '%s' at byte %s", current_.text, current_.offset));
         }
@@ -2725,18 +2728,18 @@ private class Parser {
 
     // A value flows through the completed function to its right. Require
     // parentheses at a change of composition direction.
-    private Expr parsePipeline() {
-        Expr left = parseComposition();
+    private Expr parsePipeline(bool allowRange = true) {
+        Expr left = parseComposition(allowRange);
         while (current_.kind == TokenKind.valuePipe) {
             auto op = current_;
             advance();
-            left = new FlowExpr(op, left, parseComposition(), source_);
+            left = new FlowExpr(op, left, parseComposition(allowRange), source_);
         }
         return left;
     }
 
-    private Expr parseComposition() {
-        Expr left = parseRange();
+    private Expr parseComposition(bool allowRange) {
+        Expr left = allowRange ? parseRange() : parseBitOr();
         auto direction = current_.kind;
         while (current_.kind == TokenKind.composeThen || current_.kind == TokenKind.compose) {
             auto op = current_;
@@ -2746,7 +2749,7 @@ private class Parser {
                 throw error;
             }
             advance();
-            left = new FlowExpr(op, left, parseRange(), source_);
+            left = new FlowExpr(op, left, allowRange ? parseRange() : parseBitOr(), source_);
         }
         return left;
     }
@@ -3045,6 +3048,16 @@ private class Parser {
             return rememberAtom(new DoubleQuotedExpr(token.text, spliceSyntax_, true), token);
         case TokenKind.stringValue:
         case TokenKind.charValue:
+            // Check actual expression atoms. Eggex and shell arrays own
+            // their escapes even inside a parenthesized pattern.
+            if (token.kind == TokenKind.charValue) {
+                auto spelling = source_[token.offset .. lexer_.offset];
+                if (!characterId(spelling)) {
+                    auto error = new ParseError("Invalid character literal in expression");
+                    error.locate(source_, token.offset, spelling.length);
+                    throw error;
+                }
+            }
             advance();
             return rememberAtom(new LiteralExpr(Value.str(token.text)), token);
         case TokenKind.name:
@@ -3184,6 +3197,9 @@ private class Parser {
 
     private Expr parseGroupedExpression(TokenKind end, string delimiter) {
         auto start = current_;
+        // Capture the spelling before parsing advances through the tuple.
+        // A decoded character's byte count does not give its source length.
+        const startEnd = lexer_.offset;
         auto first = parseTest();
         if (current_.kind != TokenKind.comma) {
             require(end, delimiter);
@@ -3199,7 +3215,10 @@ private class Parser {
             items ~= parseTest();
         }
         require(end, delimiter);
-        return rememberAtom(new ListExpr(items), start);
+        auto tuple = new ListExpr(items);
+        if (retainSyntaxAtoms_)
+            syntaxAtoms_.words[tuple] = BraceWordPart(start, source_[start.offset .. startEnd]);
+        return tuple;
     }
 
     private Expr parseList() {
@@ -3245,8 +3264,7 @@ private class Parser {
                     key = parseAtom();
                     require(TokenKind.colon, ":");
                     value = parseTest();
-                } else if (current_.kind == TokenKind.stringValue ||
-                        current_.kind == TokenKind.charValue) {
+                } else if (current_.kind == TokenKind.stringValue) {
                     auto token = current_;
                     advance();
                     key = rememberAtom(new LiteralExpr(Value.str(token.text)), token);
@@ -3442,8 +3460,9 @@ void augmentPlace(string target, string op, string rhs, Memory mem,
 }
 
 /// Build the expression tree without looking up names or evaluating it.
-void validateExpression(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null) {
-    (new Parser(source, true, options, spliceSyntax)).parse();
+void validateExpression(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
+        bool casePattern = false) {
+    (new Parser(source, true, options, spliceSyntax)).parse(casePattern);
 }
 
 private SyntaxNode syntaxOperator(string spelling) {
@@ -3545,8 +3564,13 @@ private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, stri
     ]);
 }
 
-private string syntaxExpressionAtomId(Token token) {
+private string syntaxExpressionAtomId(BraceWordPart atom) {
+    const token = atom.token;
     switch (token.kind) {
+    case TokenKind.charValue:
+        // The value is already decoded. Keep the escape family from the
+        // source, including when all three spellings denote the same byte.
+        return characterId(atom.source);
     case TokenKind.nullKeyword: return "Expr_Null";
     case TokenKind.trueKeyword: return "Expr_True";
     case TokenKind.falseKeyword: return "Expr_False";
@@ -3560,12 +3584,15 @@ private string syntaxExpressionAtomId(Token token) {
 }
 
 private SyntaxNode syntaxTupleStart(BraceWordPart atom) {
-    if (auto id = syntaxExpressionAtomId(atom.token)) return SyntaxNode.token(id, atom.token.text);
+    if (auto id = syntaxExpressionAtomId(atom))
+        return SyntaxNode.token(id, atom.token.kind == TokenKind.charValue ? atom.source : atom.token.text);
     switch (atom.token.kind) {
     case TokenKind.leftParen: return SyntaxNode.token("Op_LParen", "(");
     case TokenKind.doubleQuoted:
         return atom.source.startsWith(`"""`) ? null : SyntaxNode.token("Left_DoubleQuote", `"`);
     case TokenKind.stringValue:
+        if (atom.source.length && "rub".indexOf(atom.source[0]) >= 0)
+            return syntaxPrefixedSingleQuoteLeft(atom.source, true);
         return atom.source.startsWith("'") && !atom.source.startsWith("'''")
             ? SyntaxNode.token("Left_SingleQuote", "'") : null;
     default: return null;
@@ -3590,13 +3617,27 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
             SyntaxNode[] elements;
             foreach (item; tuple.items_) elements ~= syntaxExpressionNode(item, atoms);
             if (!completeSyntax(elements)) return null;
+            // A prefixed string keeps its opening token. The tuple and
+            // its first element must refer to that same token object.
+            if (atom.token.kind == TokenKind.stringValue && atom.source.length &&
+                    "rub".indexOf(atom.source[0]) >= 0) {
+                if (!elements.length || elements[0].label != "SingleQuoted") return null;
+                left = elements[0].fields[0].value;
+                left.trackIdentity = true;
+            }
             return SyntaxNode.record("expr.Tuple", [SyntaxField("left", left),
                 SyntaxField("elts", SyntaxNode.array(elements)), SyntaxField("ctx", SyntaxNode.leaf("expr_context.Store"))]);
         }
         if (atom.token.kind == TokenKind.name && cast(VariableExpr)expr !is null)
             return SyntaxNode.group("expr.Implicit", []);
-        auto id = syntaxExpressionAtomId(atom.token);
+        auto id = syntaxExpressionAtomId(*atom);
         if (id is null) {
+            // Never report an unrecognized expression character as an
+            // escaped shell word.
+            if (atom.token.kind == TokenKind.charValue) return null;
+            if (atom.token.kind == TokenKind.stringValue && atom.source.length &&
+                    "rub".indexOf(atom.source[0]) >= 0)
+                return syntaxPrefixedSingleQuote(*atom, true);
             if (atom.token.kind == TokenKind.doubleQuoted && atom.source.startsWith(`$"""`))
                 return null;
             auto word = syntaxWord([*atom], atoms.capture);
@@ -3710,7 +3751,7 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
     return null;
 }
 
-package enum SyntaxExpressionMode { test, testList, parameterDefault }
+package enum SyntaxExpressionMode { test, testList, parameterDefault, casePattern }
 
 package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
         CaptureSyntaxParser capture, SyntaxExpressionMode mode, CaptureBoundaries captures = null) {
@@ -3721,6 +3762,7 @@ package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, co
     Expr expression;
     final switch (mode) {
     case SyntaxExpressionMode.test: expression = parser.parse(); break;
+    case SyntaxExpressionMode.casePattern: expression = parser.parse(true); break;
     case SyntaxExpressionMode.testList:
         expression = parser.parseGroupedExpression(TokenKind.eof, "end of expression");
         break;
