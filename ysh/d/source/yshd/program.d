@@ -1027,6 +1027,34 @@ private final class HistoryWordTrail {
     HistoryWordSpan redirectPath;
 }
 
+// The parser is reconstructed on each call. Its syntax checks often look
+// for absent ASCII punctuation. Phobos indexOf can skip whole blocks with
+// memchr, while lastIndexOf walks each byte. Keep one scalar tail at most.
+private ptrdiff_t lastSyntaxByte(string source, char punctuation) {
+    enum block = 512;
+    while (source.length > block) {
+        const start = source.length - block;
+        auto tail = source[start .. $];
+        if (tail.indexOf(punctuation) >= 0)
+            return cast(ptrdiff_t)start + tail.lastIndexOf(punctuation);
+        source = source[0 .. start];
+    }
+    return source.lastIndexOf(punctuation);
+}
+
+unittest {
+    import std.array : replicate;
+    auto bytes = "\xff\0x".replicate(700).dup;
+    foreach (i; [0, 1, 511, 512, 513, 1023, 1024, 1025, 1587, 1588, 2099]) {
+        bytes[i] = '@';
+        foreach (end; [i, i + 1, bytes.length]) {
+            auto src = bytes[0 .. end].idup;
+            assert(lastSyntaxByte(src, '@') == src.lastIndexOf('@'));
+            assert(lastSyntaxByte(src, ';') == -1);
+        }
+    }
+}
+
 /// First command-language parser layer for the D translation.
 ///
 /// Oils already has a split between command parsing and YSH expression
@@ -1593,7 +1621,7 @@ class ProgramParser {
         const strictJoin = parserOptions_.get("no_parse_word_join");
         const strictDollar = parserOptions_.get("no_parse_dollar");
         if (!strictJoin && !strictDollar) return false;
-        import std.string : lastIndexOf, stripRight;
+        import std.string : stripRight;
         auto line = source_[start .. $];
         const newline = line.indexOf('\n');
         if (newline >= 0) line = line[0 .. newline];
@@ -1618,11 +1646,11 @@ class ProgramParser {
         // invalid word. Let the command parser find the logical line end.
         const nextLine = cast(ptrdiff_t)start + newline;
         if (strictJoin && lastQuoteOffset_ == -2) {
-            const single = source_.lastIndexOf('\'');
-            const double_ = source_.lastIndexOf('"');
+            const single = lastSyntaxByte(source_, '\'');
+            const double_ = lastSyntaxByte(source_, '"');
             lastQuoteOffset_ = single > double_ ? single : double_;
         }
-        if (strictDollar && lastDollarOffset_ == -2) lastDollarOffset_ = source_.lastIndexOf('$');
+        if (strictDollar && lastDollarOffset_ == -2) lastDollarOffset_ = lastSyntaxByte(source_, '$');
         return (strictJoin && lastQuoteOffset_ > nextLine) || (strictDollar && lastDollarOffset_ > nextLine);
     }
 
@@ -1643,7 +1671,7 @@ class ProgramParser {
     private bool sameLineSiblingPossible(size_t start) {
         if (lastSiblingSeparatorOffset_ == -2) {
             import std.algorithm : max;
-            lastSiblingSeparatorOffset_ = max(source_.lastIndexOf(';'), source_.lastIndexOf('&'));
+            lastSiblingSeparatorOffset_ = max(lastSyntaxByte(source_, ';'), lastSyntaxByte(source_, '&'));
         }
         if (cast(ptrdiff_t)start > lastSiblingSeparatorOffset_) return false;
         if (multiline_) return true;
@@ -10123,8 +10151,7 @@ class ProgramParser {
     private bool mayContainSplice(size_t start) {
         if (!spliceSyntax_.enabled && !spliceSyntax_.reserveLiteral) return false;
         if (!spliceSearchInitialized_) {
-            import std.string : lastIndexOf;
-            lastAtOffset_ = source_.lastIndexOf('@');
+            lastAtOffset_ = lastSyntaxByte(source_, '@');
             spliceSearchInitialized_ = true;
         }
         return cast(ptrdiff_t)start <= lastAtOffset_;

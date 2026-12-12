@@ -1,0 +1,7 @@
+workload	pairs	base_median_ms	trial_median_ms	paired_delta_median_ms	delta_MAD_ms	trial_faster_pairs
+argv24	12	1086.502	1065.310	-12.651	100.651	7
+json193	12	52.183	54.576	-1.569	4.193	7
+ib-page	12	5.109	5.867	0.071	0.727	6
+reserve	12	4.785	4.467	-0.314	0.972	7
+sensor	12	25.129	25.995	1.751	1.473	4
+missing-status	12	25.263	26.113	-0.218	0.717	7

@@ -7,6 +7,7 @@ Agreement would reward this error. A different comparison rewards D for
 the deciding vote.
 
 * [Implementation review and repair order](implementation.md)
+* [Cost of source locations, comments and punctuation searches](source-cost.md)
 * [Observation protocol and reproduction](protocol.md)
 * [Measured tables](evidence/manifest.tsv) from the [reviewed source](https://github.com/dilapidated-shed/oils/commit/abf4b741921f5a5fd87708401e4b1883011133fb)
 
