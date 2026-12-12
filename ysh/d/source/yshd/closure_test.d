@@ -8,6 +8,23 @@ version (unittest) {
     import yshd.value : ValueKind, YshError;
 
     unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`
+            var saved = []
+            proc remember (x) { eval 'call saved->append(^(write -- $x $LINENO))' }
+            remember first
+            remember second
+            call io->eval(saved[1])
+            call io->eval(saved[0])
+        `, mem);
+        output.rewind();
+        foreach (expected; ["second\n", "1\n", "first\n", "1\n"])
+            assert(output.readln() == expected);
+        assert(!output.readln().length);
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         executeProgram(`
             var base = 4

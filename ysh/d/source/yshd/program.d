@@ -6600,8 +6600,8 @@ class ProgramParser {
         auto traceScope = TraceScope(mem, "eval");
         import yshd.debug_frame : DebugScope;
         auto debugSite = DebugScope(mem, location);
-        auto source = words.join(" ").idup;
-        mem.registerSource(source, 1, format("[ eval arg at line %s of %s ]", location.line, location.label));
+        auto code = words.length == 1 ? words[0] : words.join(" ");
+        auto source = mem.evalSource(code, format("[ eval arg at line %s of %s ]", location.line, location.label));
         try {
             if (!evaluateProgramSource(source, mem, true)) mem.lastStatus = 0;
         } catch (Errexit control) {
