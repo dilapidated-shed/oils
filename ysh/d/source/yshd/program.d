@@ -4183,27 +4183,8 @@ class ProgramParser {
         require(TokenKind.rightParen, ")");
         if (current_.kind == TokenKind.fatArrow) { advance(); parseTypeExpression(); }
         const opening = current_.offset;
-        require(TokenKind.leftBrace, "{");
-
-        auto bodyStart = current_.offset;
-        int braceDepth = 1;
-        while (current_.kind != TokenKind.eof && braceDepth != 0) {
-            if (current_.kind == TokenKind.leftBrace) {
-                ++braceDepth;
-            } else if (current_.kind == TokenKind.rightBrace) {
-                --braceDepth;
-                if (braceDepth == 0) {
-                    break;
-                }
-            }
-            advance();
-        }
-        if (braceDepth != 0) {
-            throw new YshError("unterminated function body");
-        }
-        auto bodyEnd = current_.offset;
-        auto body = source_[bodyStart .. bodyEnd];
-        advance(); // closing brace
+        auto body = collectBlock(true);
+        const bodyEnd = lastBlockEnd_ - 1;
 
         foreach (parameter; parameters) variableChecker_.declare(parameter.name);
         foreach (parameter; namedParameters) variableChecker_.declare(parameter.name);
@@ -6305,7 +6286,7 @@ class ProgramParser {
         return completionWord(source[word.start .. end], mem);
     }
 
-    private string[] completionMatches(CompletionRequest request, Memory mem) {
+    private string[] completionMatches(CompletionRequest request, Memory mem, size_t pendingLength = 0) {
         import std.algorithm : all;
         import std.string : lastIndexOf, representation;
         import yshd.completion : CompletionCandidate, CompletionAction, completionCommands,
@@ -6317,6 +6298,17 @@ class ProgramParser {
         const line = request.line[0 .. request.end];
         auto source = line ~ "x";
         auto trail = completionTrail(source, mem);
+        // Some incomplete contexts, including command substitutions and
+        // block arguments, have no word at the cursor yet. Retain the
+        // existing physical-line behavior only in this case. Choose the
+        // context before running any registered completion action.
+        if (pendingLength && trail.redirectPath.end != source.length &&
+                (!trail.words.length || trail.words[$ - 1].end != source.length)) {
+            auto local = CompletionRequest(request.line[pendingLength .. $], request.end - pendingLength);
+            auto localMatches = completionMatches(local, mem);
+            foreach (ref match; localMatches) match = request.line[0 .. pendingLength] ~ match;
+            return localMatches;
+        }
 
         string[] matches;
         try {
@@ -6339,8 +6331,10 @@ class ProgramParser {
                     foreach (name; completionUserNames(prefix, mem))
                         matches ~= line ~ quoteCompletion(name[prefix.length .. $]) ~ "/";
                 } else {
-                    const column = start - cast(size_t)(line[0 .. start].lastIndexOf('\n') + 1);
-                    auto head = line[0 .. column];
+                    // compexport describes a physical line for command and
+                    // path matches. Its indentation belongs to that line.
+                    const first = pendingLength ? 0 : cast(size_t)(line[0 .. start].lastIndexOf('\n') + 1);
+                    auto head = line[first .. start];
                     string[] argv;
                     foreach (word; trail.words)
                         argv ~= completionWord(line[word.start .. word.end < line.length ? word.end : line.length], mem);
@@ -6757,12 +6751,27 @@ class ProgramParser {
         parseShellControlArguments(keyword, mem);
     }
 
-    private void parseCase(Memory mem, bool captureSyntax = true) {
+    // Locate the matching delimiter without checking declarations in an
+    // incomplete scope. The enclosing parser checks the retained bodies in
+    // source order, after it has installed the function parameters.
+    private void scanCase() {
+        const previousMode = syntaxOnly_;
+        auto rewrite = sourceRewrite_;
+        syntaxOnly_ = true;
+        sourceRewrite_ = null;
+        scope (exit) {
+            sourceRewrite_ = rewrite;
+            syntaxOnly_ = previousMode;
+        }
+        parseCase(null, false);
+    }
+
+    private void parseCase(Memory mem, bool checkBodies = true) {
         auto keyword = current_;
         advance(); // case
-        const retain = captureSyntax && retainSyntaxTree_;
+        const retain = checkBodies && retainSyntaxTree_;
         if (current_.kind != TokenKind.leftParen) {
-            parseOldCase(mem, keyword, retain);
+            parseOldCase(mem, keyword, retain, checkBodies);
             return;
         }
         // The reference leaves the complete expression case, including its
@@ -6791,13 +6800,14 @@ class ProgramParser {
                     arm.kind = CasePatternKind.expressions;
                     if (retain) left = SyntaxNode.token("Op_LParen", "(");
                     while (true) {
+                        lexer_.beginCasePattern();
                         auto pattern = collectParenthesizedExpression();
                         if (pattern == "else") {
                             if (arm.patterns.length) throw new ParseError("(else) must be the sole pattern");
                             arm.kind = CasePatternKind.otherwise;
                         } else {
-                            if (retain) syntaxPatterns ~= syntaxExpression(pattern);
-                            else validateExpression(pattern);
+                            if (retain) syntaxPatterns ~= syntaxExpression(pattern, SyntaxExpressionMode.casePattern);
+                            else .validateExpression(pattern, parserOptions_, &spliceSyntax_, true);
                             arm.patterns ~= pattern;
                         }
                         skipCaseNewlines();
@@ -6817,8 +6827,11 @@ class ProgramParser {
                         arm.regex = parseEggex(source_[start .. $], parserOptions_, &regex, left);
                         syntaxPatterns ~= regex;
                     } else arm.regex = parseEggex(source_[start .. $], parserOptions_);
-                    auto end = start + arm.regex.endOffset;
-                    while (current_.kind != TokenKind.eof && current_.offset < end) advance();
+                    // The Eggex parser has already consumed and validated
+                    // the pattern. Rescanning it as shell words can reject
+                    // valid escapes or treat a character as a delimiter.
+                    lexer_.skipScalarExpansion(start + arm.regex.endOffset);
+                    advance();
                     skipCaseNewlines();
                 } else {
                     arm.kind = CasePatternKind.words;
@@ -6842,7 +6855,7 @@ class ProgramParser {
                     if (arm.kind == CasePatternKind.words) left = caseWordStart(syntaxPatterns);
                     syntaxArms ~= action.length ? syntaxCaseArm(left, syntaxCasePattern(arm.kind, syntaxPatterns),
                         SyntaxNode.token("Lit_LBrace", "{"), action, SyntaxNode.token("Lit_RBrace", "}")) : null;
-                } else parseProgram(arm.body);
+                } else if (checkBodies) parseProgram(arm.body);
                 arms ~= arm;
                 skipCaseNewlines();
             }
@@ -6950,7 +6963,7 @@ class ProgramParser {
         return source_[start .. current_.offset];
     }
 
-    private void parseOldCase(Memory mem, Token keyword, bool retain) {
+    private void parseOldCase(Memory mem, Token keyword, bool retain, bool checkBodies) {
         string subjectSource;
         CaseArm[] arms;
         SyntaxNode subjectSyntax;
@@ -6993,7 +7006,7 @@ class ProgramParser {
                 arm.body = collectOldCaseBody();
                 SyntaxNode[] action;
                 if (retain) parseNestedProgram(arm.body, attributeScope_, returnMode_, true, &action);
-                else parseProgram(arm.body);
+                else if (checkBodies) parseProgram(arm.body);
                 lexer_.retainedCasePattern = true;
                 SyntaxNode right;
                 if (current_.kind == TokenKind.semicolon) {
@@ -7091,17 +7104,7 @@ class ProgramParser {
                 if (commandStart && current_.kind == TokenKind.caseKeyword) {
                     // Let the structural parser consume nested case syntax;
                     // its pattern ')' is not a command grouping delimiter.
-                    auto previousMode = syntaxOnly_;
-                    auto rewrite = sourceRewrite_;
-                    syntaxOnly_ = true;
-                    sourceRewrite_ = null;
-                    {
-                        scope (exit) {
-                            sourceRewrite_ = rewrite;
-                            syntaxOnly_ = previousMode;
-                        }
-                        parseCase(null, false);
-                    }
+                    scanCase();
                     commandStart = false;
                     continue;
                 }
@@ -10626,7 +10629,7 @@ class ProgramParser {
         throw new YshError("unterminated if condition");
     }
 
-    private string collectBlock() {
+    private string collectBlock(bool functionBody = false) {
         require(TokenKind.leftBrace, "{");
         auto start = current_.offset;
         int depth = 1;
@@ -10641,9 +10644,7 @@ class ProgramParser {
             // parser consume those words before balancing block delimiters.
             if (commandStart && !lexer_.expressionMode && current_.kind == TokenKind.caseKeyword &&
                     completeCommandWord(source_, current_)) {
-                auto previousMode = syntaxOnly_;
-                syntaxOnly_ = true;
-                { scope (exit) syntaxOnly_ = previousMode; parseCase(null, false); }
+                scanCase();
                 atomExpected = commandStart = false;
                 continue;
             }
@@ -10665,6 +10666,11 @@ class ProgramParser {
             }
             advance();
         }
+        // Match collectDoBody. An unsubmitted closing brace should not
+        // hide the command being edited from the completion parser.
+        if (historyTrail_ !is null && historyTrail_.completing && start < source_.length)
+            parseHistoryFragment(source_[start .. $], start, returnMode_, attributeScope_, multiline_);
+        if (functionBody) throw new YshError("unterminated function body");
         throw new ParseError("unterminated command block");
     }
 
@@ -10934,13 +10940,21 @@ struct InteractiveInputLine {
     bool interrupted;
 }
 
-string[] completeInteractiveLine(string line, size_t cursor, Memory mem) {
+string[] completeInteractiveLine(string line, size_t cursor, Memory mem, string pending = null) {
     auto parser = new ProgramParser("", false, ReturnMode.shell, false, mem.options);
-    return parser.completionMatches(CompletionRequest(line, cursor), mem);
+    // Parse the complete logical prefix. Readline may only replace bytes
+    // from the physical line it owns, up to the cursor.
+    auto request = CompletionRequest(pending.length ? pending ~ line : line, pending.length + cursor);
+    auto matches = parser.completionMatches(request, mem, pending.length);
+    if (!pending.length) return matches;
+    string[] visible;
+    foreach (match; matches)
+        if (match.startsWith(pending)) visible ~= match[pending.length .. $];
+    return visible;
 }
 
 int executeInteractiveCommand(string source, Memory mem,
-        scope InteractiveInputLine delegate(bool continuing) readLine = null, bool printStatus = false) {
+        scope InteractiveInputLine delegate(bool continuing, string pending) readLine = null, bool printStatus = false) {
     if (readLine is null) mem.registerSource(source);
     int status;
     void reportStatus() {
@@ -10953,7 +10967,7 @@ int executeInteractiveCommand(string source, Memory mem,
     while (true) {
         if (offset == source.length) {
             if (readLine is null) { reportStatus(); break; }
-            auto input = readLine(false);
+            auto input = readLine(false, null);
             interrupted |= input.interrupted;
             if (input.rejected) { reportStatus(); continue; }
             source = input.text;
@@ -10964,7 +10978,7 @@ int executeInteractiveCommand(string source, Memory mem,
         auto pending = source[offset .. $];
         auto parsed = previewInteractiveLine(pending, mem, readLine !is null && !eof);
         if (parsed.needsInput) {
-            auto input = readLine(true);
+            auto input = readLine(true, pending);
             interrupted |= input.interrupted;
             if (input.rejected) {
                 foreach (ch; pending) if (ch == '\n') ++firstLine;

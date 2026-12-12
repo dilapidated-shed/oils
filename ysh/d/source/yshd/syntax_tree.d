@@ -218,6 +218,30 @@ private SyntaxNode escapedLiteral(string spelling, string token = "Lit_EscapedCh
     ]);
 }
 
+// The expression lexer includes the prefix in the opening token. In
+// command mode the prefix is a separate token on the source tape.
+package SyntaxNode syntaxPrefixedSingleQuoteLeft(string raw, bool expression) {
+    if (raw.length < 3 || raw[1] != '\'' || raw[1 .. $].startsWith("'''")) return null;
+    string id;
+    switch (raw[0]) {
+    case 'u': id = "Left_USingleQuote"; break;
+    case 'b': id = "Left_BSingleQuote"; break;
+    case 'r': id = "Left_RSingleQuote"; break;
+    default: return null;
+    }
+    return SyntaxNode.token(id, expression ? raw[0 .. 2] : raw[1 .. 2]);
+}
+
+package SyntaxNode syntaxPrefixedSingleQuote(BraceWordPart atom, bool expression) {
+    auto left = syntaxPrefixedSingleQuoteLeft(atom.source, expression);
+    if (left is null) return null;
+    return SyntaxNode.record("SingleQuoted", [
+        SyntaxField("left", left),
+        SyntaxField("sval", SyntaxNode.leaf(atom.token.text)),
+        SyntaxField("right", SyntaxNode.token("Right_SingleQuote", "'")),
+    ]);
+}
+
 package SyntaxNode syntaxAnsiQuoted(string value) {
     return SyntaxNode.record("SingleQuoted", [
         SyntaxField("left", SyntaxNode.token("Left_DollarSingleQuote", "$'")),
@@ -617,6 +641,10 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
         case TokenKind.stringValue:
             if ((parameterOperand || extendedGlob) && spelling.startsWith("$'")) {
                 node = syntaxAnsiQuoted(part.token.text);
+                break;
+            }
+            if (parsed.length == 1 && spelling.length && "rub".indexOf(spelling[0]) >= 0) {
+                node = syntaxPrefixedSingleQuote(part, false);
                 break;
             }
             if (spelling.length < 2 || spelling[0] != '\'' || spelling.startsWith("'''")) return null;

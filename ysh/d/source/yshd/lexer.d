@@ -3,7 +3,7 @@ module yshd.lexer;
 import yshd.program : CaptureBoundaries;
 
 import std.format : format;
-import std.string : indexOf;
+import std.string : indexOf, startsWith;
 
 import yshd.value : YshError;
 import yshd.options : ShellOptions, SpliceSyntax;
@@ -221,6 +221,21 @@ private bool shellWordBoundary(char c) {
     return " \t\r\n;|&()<>".indexOf(c) >= 0;
 }
 
+// A decoded byte alone cannot distinguish a byte literal from a Unicode
+// code point. Classify the original spelling after the lexer checks digits.
+package bool bracedUnicode(string raw) {
+    return raw.startsWith("\\u{") || raw.startsWith("\\U{");
+}
+
+package string characterId(string raw, bool eggex = false) {
+    if (bracedUnicode(raw)) return "Char_UBraced";
+    if (raw.startsWith("\\y")) return "Char_YHex";
+    if (eggex && raw.startsWith("\\x")) return "Char_Hex";
+    if (raw.length == 2 && raw[0] == '\\' && "\\\"'nrt".indexOf(raw[1]) >= 0)
+        return "Char_OneChar";
+    return null;
+}
+
 /// Shared lexer foundation for the D YSH frontend.
 ///
 /// Expression parsing currently asks it to treat newlines as whitespace.
@@ -323,6 +338,14 @@ class Lexer {
         assert(previousToken_.kind == TokenKind.lessEqual || previousToken_.kind == TokenKind.greaterEqual);
         assert(position_ == previousToken_.offset + 2);
         --position_;
+    }
+
+    // The case parser has disambiguated an opening parenthesis. At the
+    // beginning of a command the lexer alone would assume a subshell.
+    package void beginCasePattern() {
+        assert(boundaries_.length && boundaries_[$ - 1].close == TokenKind.rightParen);
+        boundaries_[$ - 1].expression = true;
+        boundaries_[$ - 1].shellCommands = false;
     }
 
     @property bool expressionMode() const {
@@ -1427,6 +1450,14 @@ class Lexer {
             text ~= cast(char)byteValue;
             position_ += 2;
             break;
+        case 'U':
+            // The uppercase spelling is a Unicode token only before '{'.
+            // Preserve ordinary escaped U in other lexical contexts.
+            if (position_ >= input_.length || input_[position_] != '{') {
+                text ~= escape;
+                break;
+            }
+            goto case 'u';
         case 'u':
             if (position_ >= input_.length || input_[position_] != '{') {
                 throw new LexError(format(
@@ -1633,6 +1664,88 @@ class Lexer {
         return result;
     }
 
+    // Ordinary and triple-quoted J8 strings share the same escape rules.
+    private static void decodeJ8Escape(string raw, char prefix, size_t sourceStart,
+            ref size_t p, ref string text) {
+        auto escape = raw[p + 1];
+        switch (escape) {
+        case '\\':
+            text ~= '\\';
+            p += 2;
+            break;
+        case '\'':
+            text ~= '\'';
+            p += 2;
+            break;
+        case '"': text ~= '"'; p += 2; break;
+        case 'b': text ~= '\b'; p += 2; break;
+        case 'f': text ~= '\f'; p += 2; break;
+        case 'n':
+            text ~= '\n';
+            p += 2;
+            break;
+        case 'r':
+            text ~= '\r';
+            p += 2;
+            break;
+        case 't':
+            text ~= '\t';
+            p += 2;
+            break;
+        case '/': text ~= '/'; p += 2; break;
+        case 'U':
+        case 'u':
+            if (p + 2 >= raw.length || raw[p + 2] != '{') {
+                throw new LexError(format(
+                    "expected '{' after \\u at byte %s",
+                    sourceStart + p));
+            }
+            size_t q = p + 3;
+            uint codePoint;
+            size_t digits;
+            while (q < raw.length && raw[q] != '}') {
+                if (!hexDigit(raw[q]) || digits >= 6) {
+                    throw new LexError(format(
+                        "invalid \\u{...} escape at byte %s",
+                        sourceStart + p));
+                }
+                codePoint = codePoint * 16 + hexValue(raw[q]);
+                ++q;
+                ++digits;
+            }
+            if (q >= raw.length || digits == 0) {
+                throw new LexError(format(
+                    "unterminated \\u{...} escape at byte %s",
+                    sourceStart + p));
+            }
+            appendUtf8(text, codePoint);
+            p = q + 1;
+            break;
+        case 'y':
+            if (prefix != 'b') {
+                throw new LexError(format(
+                    "\\y byte escape requires b'' at byte %s",
+                    sourceStart + p));
+            }
+            if (p + 3 >= raw.length ||
+                    !hexDigit(raw[p + 2]) ||
+                    !hexDigit(raw[p + 3])) {
+                throw new LexError(format(
+                    "\\y requires exactly two hex digits at byte %s",
+                    sourceStart + p));
+            }
+            auto byteValue = (hexValue(raw[p + 2]) << 4) |
+                hexValue(raw[p + 3]);
+            text ~= cast(char)byteValue;
+            p += 4;
+            break;
+        default:
+            throw new LexError(format(
+                "invalid escape '\\%s' in %s string at byte %s",
+                escape, prefix, sourceStart + p));
+        }
+    }
+
     private string decodeJ8StringContent(string raw, char prefix,
             size_t sourceStart) {
         if (prefix == 'r') {
@@ -1654,85 +1767,7 @@ class Lexer {
                     prefix, sourceStart + p));
             }
 
-            auto escape = raw[p + 1];
-            switch (escape) {
-            case '\\':
-                text ~= '\\';
-                p += 2;
-                break;
-            case '\'':
-                text ~= '\'';
-                p += 2;
-                break;
-            case '"': text ~= '"'; p += 2; break;
-            case 'b': text ~= '\b'; p += 2; break;
-            case 'f': text ~= '\f'; p += 2; break;
-            case 'n':
-                text ~= '\n';
-                p += 2;
-                break;
-            case 'r':
-                text ~= '\r';
-                p += 2;
-                break;
-            case 't':
-                text ~= '\t';
-                p += 2;
-                break;
-            case '0':
-                text ~= cast(char)0;
-                p += 2;
-                break;
-            case 'u':
-                if (p + 2 >= raw.length || raw[p + 2] != '{') {
-                    throw new LexError(format(
-                        "expected '{' after \\u at byte %s",
-                        sourceStart + p));
-                }
-                size_t q = p + 3;
-                uint codePoint;
-                size_t digits;
-                while (q < raw.length && raw[q] != '}') {
-                    if (!hexDigit(raw[q]) || digits >= 6) {
-                        throw new LexError(format(
-                            "invalid \\u{...} escape at byte %s",
-                            sourceStart + p));
-                    }
-                    codePoint = codePoint * 16 + hexValue(raw[q]);
-                    ++q;
-                    ++digits;
-                }
-                if (q >= raw.length || digits == 0) {
-                    throw new LexError(format(
-                        "unterminated \\u{...} escape at byte %s",
-                        sourceStart + p));
-                }
-                appendUtf8(text, codePoint);
-                p = q + 1;
-                break;
-            case 'y':
-                if (prefix != 'b') {
-                    throw new LexError(format(
-                        "\\y byte escape requires b'' at byte %s",
-                        sourceStart + p));
-                }
-                if (p + 3 >= raw.length ||
-                        !hexDigit(raw[p + 2]) ||
-                        !hexDigit(raw[p + 3])) {
-                    throw new LexError(format(
-                        "\\y requires exactly two hex digits at byte %s",
-                        sourceStart + p));
-                }
-                auto byteValue = (hexValue(raw[p + 2]) << 4) |
-                    hexValue(raw[p + 3]);
-                text ~= cast(char)byteValue;
-                p += 4;
-                break;
-            default:
-                throw new LexError(format(
-                    "invalid escape '\\%s' in %s string at byte %s",
-                    escape, prefix, sourceStart + p));
-            }
+            decodeJ8Escape(raw, prefix, sourceStart, p, text);
         }
         return text;
     }
@@ -1792,82 +1827,7 @@ class Lexer {
                     "unterminated %s string at byte %s", prefix, start));
             }
 
-            auto escape = input_[position_ + 1];
-            switch (escape) {
-            case '\\':
-                text ~= '\\';
-                position_ += 2;
-                break;
-            case '\'':
-                text ~= '\'';
-                position_ += 2;
-                break;
-            case '"': text ~= '"'; position_ += 2; break;
-            case 'b': text ~= '\b'; position_ += 2; break;
-            case 'f': text ~= '\f'; position_ += 2; break;
-            case 'n':
-                text ~= '\n';
-                position_ += 2;
-                break;
-            case 'r':
-                text ~= '\r';
-                position_ += 2;
-                break;
-            case 't':
-                text ~= '\t';
-                position_ += 2;
-                break;
-            case '0':
-                text ~= cast(char)0;
-                position_ += 2;
-                break;
-            case 'u':
-                if (position_ + 2 >= input_.length ||
-                        input_[position_ + 2] != '{') {
-                    throw new LexError(format(
-                        "expected '{' after \\u at byte %s", position_));
-                }
-                size_t p = position_ + 3;
-                uint codePoint;
-                size_t digits;
-                while (p < input_.length && input_[p] != '}') {
-                    if (!hexDigit(input_[p]) || digits >= 6) {
-                        throw new LexError(format(
-                            "invalid \\u{...} escape at byte %s", position_));
-                    }
-                    codePoint = codePoint * 16 + hexValue(input_[p]);
-                    ++p;
-                    ++digits;
-                }
-                if (p >= input_.length || digits == 0) {
-                    throw new LexError(format(
-                        "unterminated \\u{...} escape at byte %s", position_));
-                }
-                appendUtf8(text, codePoint);
-                position_ = p + 1;
-                break;
-            case 'y':
-                if (prefix != 'b') {
-                    throw new LexError(format(
-                        "\\y byte escape requires b'' at byte %s", position_));
-                }
-                if (position_ + 3 >= input_.length ||
-                        !hexDigit(input_[position_ + 2]) ||
-                        !hexDigit(input_[position_ + 3])) {
-                    throw new LexError(format(
-                        "\\y requires exactly two hex digits at byte %s",
-                        position_));
-                }
-                auto byteValue = (hexValue(input_[position_ + 2]) << 4) |
-                    hexValue(input_[position_ + 3]);
-                text ~= cast(char)byteValue;
-                position_ += 4;
-                break;
-            default:
-                throw new LexError(format(
-                    "invalid escape '\\%s' in %s string at byte %s",
-                    escape, prefix, position_));
-            }
+            decodeJ8Escape(input_, prefix, 0, position_, text);
         }
 
         throw new LexError(format(

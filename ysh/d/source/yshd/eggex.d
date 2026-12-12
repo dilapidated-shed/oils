@@ -6,7 +6,7 @@ import std.string : indexOf, toStringz, startsWith;
 import std.utf : byDchar;
 import std.range : walkLength;
 import yshd.expr : ParseError, resolveCaptureConversion;
-import yshd.lexer : Lexer, Token, TokenKind;
+import yshd.lexer : Lexer, Token, TokenKind, bracedUnicode, characterId;
 import yshd.options : ShellOptions;
 import yshd.libc_patterns : regex_t, regmatch_t, regcomp, regexec, regfree,
     regerror, REG_EXTENDED, REG_ICASE, REG_NEWLINE, REG_NOTBOL, reg_errcode_t;
@@ -384,7 +384,11 @@ private class EggexParser {
     private bool retainSyntax;
     private SyntaxNode[Node] syntax;
     this(string source, ShellOptions options = null) { this.source = source; lexer = new Lexer(source, false, 0, true, options); advance(); }
-    private void advance() { token = lexer.next(); }
+    private void advance() {
+        token = lexer.next();
+        if (token.kind == TokenKind.charValue && !characterId(source[token.offset .. lexer.offset], true))
+            throw new ParseError("Invalid Eggex escape at byte " ~ to!string(token.offset));
+    }
     private void require(TokenKind kind) {
         if (token.kind != kind) throw new ParseError("Expected Eggex delimiter at byte " ~ to!string(token.offset));
         advance();
@@ -546,11 +550,7 @@ private class EggexParser {
     }
 
     private static SyntaxNode syntaxCharToken(string raw) {
-        if (raw.startsWith("\\u{")) return SyntaxNode.token("Char_UBraced", raw);
-        if (raw.startsWith("\\y")) return SyntaxNode.token("Char_YHex", raw);
-        if (raw.startsWith("\\x")) return SyntaxNode.token("Char_Hex", raw);
-        if (raw.length == 2 && raw[0] == '\\' && "\\\"'nrt".indexOf(raw[1]) >= 0)
-            return SyntaxNode.token("Char_OneChar", raw);
+        if (auto id = characterId(raw, true)) return SyntaxNode.token(id, raw);
         return null;
     }
 
@@ -565,7 +565,7 @@ private class EggexParser {
 
     private static SyntaxNode syntaxCharCode(Token term, string raw) {
         auto text = term.text;
-        const unicode = term.kind == TokenKind.charValue && raw.startsWith("\\u{");
+        const unicode = term.kind == TokenKind.charValue && bracedUnicode(raw);
         if (text.length != 1 && !unicode) return null;
         SyntaxNode blame;
         if (term.kind == TokenKind.charValue) blame = syntaxCharToken(raw);
@@ -766,7 +766,7 @@ private class EggexParser {
                 throw new ParseError("Not an Eggex character class: " ~ text);
             auto term = new Node(NodeKind.literal, text);
             term.characterLiteral = kind == TokenKind.charValue;
-            term.unicodeCharacter = term.characterLiteral && source[tokenOffset .. tokenOffset + 2] == "\\u";
+            term.unicodeCharacter = term.characterLiteral && bracedUnicode(source[tokenOffset .. $]);
             if (token.kind == TokenKind.minus) {
                 if (text.byDchar.walkLength != 1) throw new ParseError("Range endpoint must be one character");
                 advance();
@@ -779,7 +779,7 @@ private class EggexParser {
                 advance();
                 auto endTerm = new Node(NodeKind.literal, end.text);
                 endTerm.characterLiteral = end.kind == TokenKind.charValue;
-                endTerm.unicodeCharacter = endTerm.characterLiteral && source[end.offset .. end.offset + 2] == "\\u";
+                endTerm.unicodeCharacter = endTerm.characterLiteral && bracedUnicode(source[end.offset .. $]);
                 term = recordSyntax(new Node(NodeKind.sequence, "", [term, endTerm]),
                     syntaxCharRange(first, firstRaw, end, endRaw));
             } else recordSyntax(term, kind == TokenKind.stringValue ? syntaxQuoted(firstRaw, text) :
