@@ -233,6 +233,7 @@ struct SourceErrorSpan {
     string source;
     size_t offset;
     size_t length = 1;
+    bool showByteColumn;
 }
 
 class YshError : Exception {

@@ -15,7 +15,7 @@ import yshd.command_lookup : BuiltinKind, builtinKind, hasProcedure,
     resolveCommand, executablePaths, printResolution;
 import yshd.arith : ShellArithmetic, shellArithmeticEnd, parseShellArithmetic,
     parseShellArithmeticFor, parseShellArithmeticSlice, evaluateShellArithmetic, evaluateShellIndex;
-import yshd.expr : AssignmentScope, ParseError, evaluate, validateExpression,
+import yshd.expr : AssignmentScope, ParseError, evaluate, validateExpression, evaluateTestList, validateTestList,
     validateAssignmentTarget, parseTypedArguments, expressionAtomEnd, ParsedArguments, EvaluatedArguments,
     parseSyntaxExpression, SyntaxExpressionMode;
 import yshd.func_proc : FunctionParameter, FunctionReturn, ProcReturn, YshFunction, YshProc, ProcSignature,
@@ -1244,8 +1244,7 @@ class ProgramParser {
             consumed = close + 1;
             if (source[0] == '$' && parserOptions_ !is null && !parserOptions_.get("parse_ysh_expr_sub"))
                 return syntaxArithmeticSub(source[2 .. close], false);
-            auto mode = source[0] == '@' ? SyntaxExpressionMode.testList : SyntaxExpressionMode.test;
-            auto child = syntaxExpression(source[2 .. close], mode);
+            auto child = syntaxExpression(source[2 .. close]);
             if (child is null) return null;
             return SyntaxNode.record("ExprSub", [
                 SyntaxField("left", SyntaxNode.token(source[0] == '$' ? "Left_DollarBracket" : "Lit_AtLBracket", source[0 .. 2])),
@@ -1312,7 +1311,7 @@ class ProgramParser {
         ]);
     }
 
-    private SyntaxNode syntaxExpression(string source, SyntaxExpressionMode mode = SyntaxExpressionMode.test) {
+    private SyntaxNode syntaxExpression(string source, SyntaxExpressionMode mode = SyntaxExpressionMode.testList) {
         return parseSyntaxExpression(source, parserOptions_, &spliceSyntax_, &syntaxCapture, mode, captureBoundaries_);
     }
 
@@ -1610,13 +1609,15 @@ class ProgramParser {
 
     private void parseExpressionCommand(string tokenId, Token keyword) {
         auto source = collectRhs();
+        if (sourceTokenTape_ !is null)
+            sourceTokenTape_.expressionCommand(source_[keyword.offset .. current_.offset], keyword.text, tokenId);
         if (retainSyntaxTree_) {
             auto expression = syntaxExpression(source);
             if (expression !is null) syntaxCommands_ ~= SyntaxNode.record("ExprCommand", [
                 SyntaxField("keyword", SyntaxNode.token(tokenId, keyword.text)),
                 SyntaxField("e", expression),
             ]);
-        } else validateExpression(source);
+        } else validateTestList(source);
     }
 
     private bool strictWordLineHasEffects(size_t start) {
@@ -1968,6 +1969,14 @@ class ProgramParser {
 
     private Value evaluate(string source, Memory mem) {
         return .evaluate(source, mem, &spliceSyntax_);
+    }
+
+    private Value evaluateTestList(string source, Memory mem) {
+        return .evaluateTestList(source, mem, &spliceSyntax_);
+    }
+
+    private void validateTestList(string source) {
+        .validateTestList(source, parserOptions_, &spliceSyntax_);
     }
 
     private void validateExpression(string source) {
@@ -3740,6 +3749,9 @@ class ProgramParser {
     private void parseDeclaration(Memory mem, bool readOnly) {
         const keyword = current_;
         advance(); // var / const
+        scope (success) if (sourceTokenTape_ !is null)
+            sourceTokenTape_.expressionCommand(source_[keyword.offset .. current_.offset],
+                keyword.text, readOnly ? "KW_Const" : "KW_Var");
 
         string[] names;
         bool untyped = true;
@@ -3780,7 +3792,7 @@ class ProgramParser {
                             SyntaxField("rhs", expression),
                         ]);
                     }
-                } else validateExpression(rhs);
+                } else validateTestList(rhs);
                 return;
             }
             executeVarDecl(VarDecl(names, readOnly, true, rhs), mem, &spliceSyntax_);
@@ -3819,7 +3831,7 @@ class ProgramParser {
                     SyntaxField("rhs", expression),
                 ]);
             }
-        } else if (syntaxOnly_) validateExpression(rhs);
+        } else if (syntaxOnly_) validateTestList(rhs);
         else executeVarDecl(VarDecl([name], mem.collectingHayAttributes, true, rhs), mem, &spliceSyntax_);
         return true;
     }
@@ -3835,6 +3847,9 @@ class ProgramParser {
     private void parseMutation(Memory mem, AssignmentScope assignmentScope) {
         auto keyword = current_;
         advance(); // setvar / setglobal
+        scope (success) if (sourceTokenTape_ !is null)
+            sourceTokenTape_.expressionCommand(source_[keyword.offset .. current_.offset],
+                keyword.text, assignmentScope == AssignmentScope.local ? "KW_SetVar" : "KW_SetGlobal");
 
         string[] targets;
         string operation;
@@ -3905,7 +3920,7 @@ class ProgramParser {
                         SyntaxField("lhs", SyntaxNode.array(lhs)), SyntaxField("op", operatorNode),
                         SyntaxField("rhs", expression),
                     ]);
-            } else validateExpression(rhs);
+            } else validateTestList(rhs);
             return;
         }
         executeMutation(Mutation(targets, assignmentScope, rhs, operation), mem, &spliceSyntax_);
@@ -6487,7 +6502,7 @@ class ProgramParser {
     private void parseExpressionDisplay(Memory mem) {
         advance(); // =
         auto expression = collectRhs();
-        auto value = evaluate(expression, mem);
+        auto value = evaluateTestList(expression, mem);
         mem.outputFile.writeln(prettyValue(value, terminalWidth(mem.outputFile.fileno())));
         mem.lastStatus = 0;
     }
@@ -6771,7 +6786,7 @@ class ProgramParser {
         try {
             subjectSource = collectParenthesizedExpression();
             if (retain) subjectSyntax = syntaxExpression(subjectSource);
-            else validateExpression(subjectSource);
+            else validateTestList(subjectSource);
             require(TokenKind.leftBrace, "{");
             skipCaseNewlines();
             while (current_.kind != TokenKind.rightBrace) {
@@ -6849,7 +6864,7 @@ class ProgramParser {
             throw new ParseError(error.msg);
         }
         if (retain) captureCaseSyntax(keyword, subjectSyntax, syntaxArms, false);
-        if (!syntaxOnly_) executeCase(evaluate(subjectSource, mem), arms, mem);
+        if (!syntaxOnly_) executeCase(evaluateTestList(subjectSource, mem), arms, mem);
     }
 
     private static SyntaxNode caseWordStart(SyntaxNode[] words) {
@@ -7111,7 +7126,7 @@ class ProgramParser {
         if (retainSyntaxTree_) captureIfSyntax(command);
         else {
             for (auto arm = command; arm !is null; arm = arm.elseIf) {
-                if (arm.expressionCondition) validateExpression(arm.conditionSource);
+                if (arm.expressionCondition) validateTestList(arm.conditionSource);
                 else parseProgram(arm.conditionSource);
                 parseProgram(arm.thenSource);
                 if (arm.hasElse && arm.elseIf is null) parseProgram(arm.elseSource);
@@ -7121,7 +7136,7 @@ class ProgramParser {
         while (command !is null) {
             bool selected;
             if (command.expressionCondition) {
-                selected = toBool(evaluate(command.conditionSource, mem));
+                selected = toBool(evaluateTestList(command.conditionSource, mem));
             } else {
                 executeShellCondition(command.conditionSource, mem, true);
                 selected = mem.lastStatus == 0;
@@ -7338,6 +7353,7 @@ class ProgramParser {
     }
 
     private bool atConditionalEnd() {
+        if (current_.text == "⟧") Lexer.checkKeySuffix(source_, current_.offset + current_.text.length);
         if (atGreaseConditionalBracket(source_, current_, "⟧")) return true;
         if (current_.kind != TokenKind.rightBracket) return false;
         auto next = lexer_.peek(&spliceSyntax_);
@@ -7608,7 +7624,7 @@ class ProgramParser {
         if (sourceRewrite_ !is null) {
             if (command.negated)
                 sourceRewrite_.replace(source_, keyword.offset, keyword.offset + keyword.text.length, "while !");
-            if (expressionCondition) validateExpression(conditionSource);
+            if (expressionCondition) validateTestList(conditionSource);
             else {
                 auto semicolon = singleRewriteSentenceEnd(conditionSource);
                 if (semicolon == size_t.max) parseNestedProgram(conditionSource, attributeScope_, returnMode_, false);
@@ -7625,7 +7641,7 @@ class ProgramParser {
             parseProgram(bodySource);
         } else if (retainSyntaxTree_) captureWhileSyntax(keyword, command);
         else {
-            if (expressionCondition) validateExpression(conditionSource);
+            if (expressionCondition) validateTestList(conditionSource);
             else parseProgram(conditionSource);
             parseProgram(bodySource);
         }
@@ -7637,7 +7653,7 @@ class ProgramParser {
             try {
                 bool selected;
                 if (expressionCondition) {
-                    selected = toBool(evaluate(conditionSource, mem));
+                    selected = toBool(evaluateTestList(conditionSource, mem));
                 } else {
                     executeShellCondition(conditionSource, mem, true);
                     selected = mem.lastStatus == 0;
@@ -8274,7 +8290,7 @@ class ProgramParser {
         if (isEndStatement(current_.kind)) {
             throw new YshError("call requires a function-call expression");
         }
-        evaluate(collectRhs(), mem);
+        evaluateTestList(collectRhs(), mem);
     }
 
     /// Translate builtin/io_ysh.py:Write for the already-translated word
@@ -9001,7 +9017,7 @@ class ProgramParser {
         throw new YshError("unterminated quoted command word");
     }
 
-    private static size_t substitutionClose(string content,
+    package static size_t substitutionClose(string content,
             size_t openOffset, char open, char close) {
         int depth = 1;
         auto position = openOffset + 1;
@@ -9174,8 +9190,8 @@ class ProgramParser {
                 auto expression = content[position + 2 .. close];
                 if (parserOptions_ !is null && !parserOptions_.get("parse_ysh_expr_sub"))
                     result ~= arithmeticSubstitution(expression, mem);
-                else if (syntaxOnly_) validateExpression(expression);
-                else result ~= stringify(evaluate(expression, mem));
+                else if (syntaxOnly_) validateTestList(expression);
+                else result ~= stringify(evaluateTestList(expression, mem));
                 if (rewriteParts !is null)
                     *rewriteParts ~= QuotedRewritePart(QuotedRewriteKind.expression, position, close + 1);
                 position = close + 1;
@@ -10172,19 +10188,15 @@ class ProgramParser {
         }
         if (current_.kind == TokenKind.leftBracket) {
             size_t expressionEnd;
-            // ysh_expr_sub accepts a testlist. Parentheses select the same
-            // expression grammar in the D evaluator, including comma lists.
-            auto contents = collectBracketedExpression("@ splice", expressionEnd, true);
-            if (!contents.length) throw new ParseError("@ splice cannot be empty");
-            if (contents.endsWith(",")) throw new ParseError("Invalid trailing comma in @ splice");
-            auto expression = "(" ~ contents ~ ")";
+            auto expression = collectBracketedExpression("@ splice", expressionEnd, true);
+            if (!expression.length) throw new ParseError("@ splice cannot be empty");
             requireSpliceWordEnd(expressionEnd);
             if (sourceEnd !is null) *sourceEnd = expressionEnd;
             if (syntaxOnly_) {
-                validateExpression(expression);
+                validateTestList(expression);
                 return [""];
             }
-            return spliceArray(evaluate(expression, mem));
+            return spliceArray(evaluateTestList(expression, mem));
         }
         requireSpliceWordEnd(current_.offset + current_.text.length);
         if (sourceEnd !is null) *sourceEnd = current_.offset + current_.text.length;
@@ -10295,10 +10307,10 @@ class ProgramParser {
             if (parserOptions_ !is null && !parserOptions_.get("parse_ysh_expr_sub")) {
                 word.append(arithmeticSubstitution(expression, mem), true);
             } else if (syntaxOnly_) {
-                validateExpression(expression);
+                validateTestList(expression);
                 word.append("", true);
             } else {
-                word.append(stringify(evaluate(expression, mem)), true);
+                word.append(stringify(evaluateTestList(expression, mem)), true);
             }
             return;
         }
@@ -10677,10 +10689,9 @@ class ProgramParser {
         advance();
     }
 
-    /// Collect one YSH testlist through the end of the command. Top-level
-    /// commas become a List expression, matching the semantic shape consumed by
-    /// _DoVarDecl/_DoMutation after upstream expr_to_ast conversion.
-    private string collectRhs(bool expressionTuple = true) {
+    /// Retain the original testlist slice. The expression parser owns commas
+    /// and can distinguish a tuple from a list even when their values agree.
+    private string collectRhs() {
         if (isEndStatement(current_.kind)) {
             throw new YshError("expected expression on right side of '='");
         }
@@ -10688,7 +10699,6 @@ class ProgramParser {
         size_t start = current_.offset;
         size_t end = source_.length;
         int depth;
-        size_t topLevelCommas;
         bool atomExpected = true;
 
         while (current_.kind != TokenKind.eof) {
@@ -10696,10 +10706,6 @@ class ProgramParser {
             if (depth == 0 && isEndStatement(current_.kind)) {
                 end = current_.offset;
                 break;
-            }
-
-            if (depth == 0 && current_.kind == TokenKind.comma) {
-                ++topLevelCommas;
             }
 
             adjustDepth(depth, current_.kind);
@@ -10711,9 +10717,6 @@ class ProgramParser {
             throw new YshError("expected expression on right side of '='");
         }
 
-        if (expressionTuple && topLevelCommas != 0) {
-            rhs = "[" ~ rhs ~ "]";
-        }
         return rhs;
     }
 

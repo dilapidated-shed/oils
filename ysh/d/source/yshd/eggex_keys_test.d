@@ -13,6 +13,43 @@ version (unittest) {
     import yshd.value : YshTypeError;
 
     unittest {
+        SyntaxNode tree;
+        foreach (invalid; ["/ /", "/ ; i /", "/ ( ) /", "/ <capture> /",
+                "/ <capture as n> /", "/ <capture : int> /", "/ <capture 'a' | as n> /",
+                "/ | /", "/ or /", "/ 'a' or /", "/ | | 'a' /", "/ 'a' | or 'b' /"]) {
+            assertThrown!ParseError(parseEggex(invalid), invalid);
+            assertThrown!ParseError(parseEggex(invalid, null, &tree), invalid);
+        }
+        foreach (separator; ["|", "or"]) {
+            parseEggex("/ " ~ separator ~ " 'a' /", null, &tree);
+            assert(formatSyntaxTree(tree, 1024).indexOf("regex:(SQ a)") >= 0);
+            parseEggex("/ " ~ separator ~ " 'a' | 'b' /", null, &tree);
+            assert(formatSyntaxTree(tree, 1024).indexOf("regex:(re.Alt children:[(SQ a) (SQ b)])") >= 0);
+        }
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            var choices = / | 'a' or 'b' /
+            assert [str(choices) === 'a|b']
+            assert ['' !~ choices]
+            assert ['x' !~ choices]
+            assert ['xa'.search(choices).start(0) === 1]
+            assert ['xb'.search(choices).group(0) === 'b']
+            assert ['' ~ / '' | 'b' /]
+            assert ['' ~ / ( '' ) /]
+            var pair = / %start (or 'a' | 'b') <capture | d+ as n: int> %end /
+            assert ['42' !~ pair]
+            assert ['a' !~ pair]
+            var m = 'b42'.search(pair)
+            assert [m.group(1) === 'b']
+            assert [m.group(2) === 42]
+            assert [m.group('n') === 42]
+        `, mem);
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         executeProgram(`
             var choice = / 'a' | 'b' /

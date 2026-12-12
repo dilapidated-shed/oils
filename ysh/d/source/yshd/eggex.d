@@ -610,12 +610,18 @@ private class EggexParser {
             token.kind == TokenKind.leftBracket || token.kind == TokenKind.less;
     }
 
+    private bool isSeparator() {
+        return token.kind == TokenKind.pipe || token.kind == TokenKind.orKeyword;
+    }
+
     private Node regex() {
+        // One leading separator lets every alternative start alike. An
+        // actual empty alternative needs an explicit atom such as ''.
+        if (isSeparator()) advance();
         Node[] alternatives;
         alternatives ~= sequence();
-        while (token.kind == TokenKind.pipe || token.kind == TokenKind.orKeyword) {
+        while (isSeparator()) {
             advance();
-            if (!atomStart()) throw new ParseError("Expected alternative in Eggex");
             alternatives ~= sequence();
         }
         if (alternatives.length == 1) return alternatives[0];
@@ -658,9 +664,11 @@ private class EggexParser {
             }
             nodes ~= node;
         }
+        if (!nodes.length)
+            throw new ParseError("Expected an Eggex alternative at pattern byte " ~ to!string(token.offset) ~
+                ". Use '' to match the empty string.");
         if (nodes.length == 1) return nodes[0];
-        return recordSyntax(new Node(NodeKind.sequence, "", nodes),
-            nodes.length ? syntaxChildren("re.Seq", nodes) : null);
+        return recordSyntax(new Node(NodeKind.sequence, "", nodes), syntaxChildren("re.Seq", nodes));
     }
 
     private Node atom() {

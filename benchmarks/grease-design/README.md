@@ -11,6 +11,7 @@ the deciding vote.
 * [Sharing source text across repeated eval calls](eval.md)
 * [Case arms, escaping and completing an unfinished command](case.md)
 * [Argument order, binding time and composed prompts](effects.md)
+* [Eggex choices, source roles and invisible keyboard input](source-roles.md)
 * [Observation protocol and reproduction](protocol.md)
 * [Measured tables](evidence/manifest.tsv) from the [reviewed source](https://github.com/dilapidated-shed/oils/commit/abf4b741921f5a5fd87708401e4b1883011133fb)
 
