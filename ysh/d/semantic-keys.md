@@ -86,6 +86,14 @@ regex engine still rejects embedded NUL. The old ASCII forms remain usable
 for comparison. This experiment covers function calls, command words and
 Eggex. It adds no C pointer, Perl typeglob or shell job-control syntax.
 
+## Inspect what was typed
+
+An initial `|` or `or` can lay out Eggex alternatives. Write `''` for an
+empty alternative. Expression tokens now retain the written glyphs
+and distinguish them from quoted text. See [source roles and invisible
+characters](../../benchmarks/grease-design/source-roles.md) for the
+precise input changes, compatibility notes and independent tests.
+
 ## Reproduce the observations
 
 From the repository root, supply paths to the new D, compiled YSH and

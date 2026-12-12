@@ -790,6 +790,25 @@ class Lexer {
         return !boundary.expression && (boundary.conditional || boundary.shellCommands);
     }
 
+    // An invisible code point after an operator can turn the next command
+    // into data, or name a different path. Never remove it from user text.
+    // Quoted data and escaped path stars do not take this operator path.
+    package static void checkKeySuffix(string input_, size_t end) {
+        if (end + 3 > input_.length || cast(ubyte)input_[end] < 0x80) return;
+        string code;
+        switch (input_[end .. end + 3]) {
+        case "\uFE0E": code = "U+FE0E"; break;
+        case "\uFE0F": code = "U+FE0F"; break;
+        case "\u200B": code = "U+200B"; break;
+        case "\u200D": code = "U+200D"; break;
+        default: return;
+        }
+        auto error = new LexError("Invisible " ~ code ~ " after an operator. Remove it or quote the literal text.");
+        error.locate(input_, end, 3);
+        error.sourceSpan.showByteColumn = true;
+        throw error;
+    }
+
     private bool beginsExtendedGlob() const {
         if (position_ + 1 >= input_.length || input_[position_ + 1] != '(' ||
                 ",@*+?!".indexOf(input_[position_]) < 0) return false;
@@ -1072,21 +1091,25 @@ class Lexer {
             default: break;
             }
             if (kind != TokenKind.eof) {
+                checkKeySuffix(input_, end);
                 position_ = end;
                 return Token(kind, glyph, start);
             }
         }
         if (startsWith("&&") || startsWith("∧")) {
             auto length = startsWith("&&") ? 2 : "∧".length;
+            if (length != 2) checkKeySuffix(input_, start + length);
             position_ += length;
             return Token(TokenKind.andIf, input_[start .. position_], start);
         }
         if (startsWith("||") || startsWith("∨")) {
             auto length = startsWith("||") ? 2 : "∨".length;
+            if (length != 2) checkKeySuffix(input_, start + length);
             position_ += length;
             return Token(TokenKind.orIf, input_[start .. position_], start);
         }
         if (startsWith("¬")) {
+            if (commandStart_) checkKeySuffix(input_, start + "¬".length);
             position_ += "¬".length;
             return Token(TokenKind.bang, "¬", start);
         }
@@ -1235,9 +1258,28 @@ class Lexer {
             return Token(TokenKind.name, "#", start);
         default:
             if (cast(ubyte)c >= 0x80 && shellWordMode()) {
+                if (input_[start .. $].startsWith("✱")) checkKeySuffix(input_, start + "✱".length);
+                if (commandStart_ && input_[start .. $].startsWith("⟦")) checkKeySuffix(input_, start + "⟦".length);
                 while (position_ < input_.length && (cast(ubyte)input_[position_] & 0xc0) == 0x80)
                     ++position_;
                 return Token(TokenKind.name, input_[start .. position_], start);
+            }
+            if (cast(ubyte)c >= 0x80) {
+                // Interpolating the first byte of an unexpected UTF-8 scalar
+                // corrupts stderr. Keep the original byte coordinate.
+                import std.utf : decode, UTFException;
+                size_t end = start;
+                LexError error;
+                try {
+                    auto cp = decode(input_, end);
+                    error = new LexError(format("unexpected U+%04X", cast(uint)cp));
+                } catch (UTFException e) {
+                    error = new LexError(format("invalid byte 0x%02X", cast(ubyte)c));
+                    end = start + 1;
+                }
+                error.locate(input_, start, end - start);
+                error.sourceSpan.showByteColumn = true;
+                throw error;
             }
             throw new LexError(format("unexpected byte '%s' at byte %s", c, start));
         }
@@ -1248,8 +1290,9 @@ class Lexer {
         while (position_ < input_.length) {
             auto c = input_[position_];
 
-            // Shell line continuation disappears before word boundaries.
-            if (emitNewlines_ && c == '\\' && position_ + 1 < input_.length &&
+            // A physical line continuation disappears in both shell and
+            // expression mode. Inspection recovers it from the source gap.
+            if (c == '\\' && position_ + 1 < input_.length &&
                     input_[position_ + 1] == '\n') {
                 newlineState_ = 0;
                 position_ += 2;

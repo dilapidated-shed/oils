@@ -60,18 +60,22 @@ for(const [key,src] of [['invalid','var r = / not_a_class /'],['missing','var r 
  for(const kind of ['tree','fmt'])tests.push(['reject',key,src,kind,[]]);
 for(const [key,src,token] of [['plain','write -- ✱.txt','Lit_PathStar'],['quoted',"write -- '✱'",'Lit_Chars'],['escape','write -- \\✱','Lit_EscapedChar'],['literal','echo x▷g','Lit_Chars']])
  tests.push(['word',key,src,'tokens',[token]]);
-// Document gaps without treating a known unsupported form as a successful report.
-// Require either an exact report or an explicit status 2 with no partial bytes.
-for (const [key,src,kind] of [
- ['decl','var q = f(g(x))','tokens'],['expr','write -- $[f(g(x))]','tokens'],
- ['flow','var q = x ▷ f','tokens'],['subst','write -- $[x ▷ f]','tokens'],
- ['empty','var re = / /','fmt'],['group','var re = / ( ) /','fmt'],
- ['empty-flag','var re = / ; i /','fmt'],['leading-choice',"var re = / | 'x' /",'tree'],
- ['tuple','var re = / digit+ /, 3','tree']])tests.push(['boundary',key,src,kind,[]]);
+// Former boundary cases now have independent acceptance criteria. The
+// leading separator must preserve the branch, even when the reference loses it.
+for(const [key,src] of [['decl','var q = f(g(x))'],['expr','write -- $[f(g(x))]']])
+ tests.push(['tokens',key,src,'tokens',[]]);
+for(const [key,src] of [['flow','var q = x ▷ f'],['subst','write -- $[x ▷ f]']])
+ tests.push(['word',key,src,'tokens',['Expr_ValuePipe']]);
+for(const [key,src] of [['empty','var re = / /'],['group','var re = / ( ) /'],['empty-flag','var re = / ; i /']])
+ tests.push(['reject',key,src,'fmt',[]]);
+tests.push(['keys','leading-choice',"var re = / | 'x' /",'tree',['(Eggex','regex:(SQ x)']]);
+tests.push(['tuple','tuple','var re = / digit+ /, 3','tree',['rhs:(expr.Tuple','(Eggex','(Const Expr_DecInt']]);
 function answer(r,ref,test){
  const [group,,src,kind,need]=test;
  if(group==='reject')return r.status===2&&r.stdout.length===0&&r.stderr.length>0;
  if(r.status!==0)return false;
+ if(group==='tokens')return ref.status===0&&r.stdout.equals(ref.stdout)&&r.stderr.equals(ref.stderr);
+ if(group==='tuple'&&(r.stdout.includes('Op_LBracket')||!r.stdout.includes('left:...0x')))return false;
  if(group==='word'){
   const glyph=src.includes('▷')?'▷':'✱';
   const data=[...Buffer.from(glyph)].map(b=>'\\x'+b.toString(16)).join('');
@@ -87,13 +91,11 @@ try{
  console.log('check\tmode\tprobe\treference\tparent\ttrial\ttrial_sha256\tsource');
  for(const t of tests){
   const [group,probe,src,kind]=t;
-  const ref=(group==='cpp'||(group==='boundary'&&!['flow','subst'].includes(probe)))?run(bins[0],kind,src):null;
+  const ref=['cpp','tokens','tuple'].includes(group)?run(bins[0],kind,src):null;
   const [a,b]=bins.slice(1).map(bin=>run(bin,kind,src));
-  const mark=r=>group!=='boundary'?(answer(r,ref,t)?'ok':r.status?'status-'+r.status:'mismatch'):
-    r.status===2&&r.stderr.length>0&&!r.stdout.length?'reject':
-    r.status===0&&r.stdout.length?(ref&&r.stdout.equals(ref.stdout)?'equal':kind==='fmt'&&r.stdout.equals(Buffer.from(src))?'echo':'review'):'bad';
+  const mark=r=>answer(r,ref,t)?'ok':r.status?'status-'+r.status:'mismatch';
   const target=mark(b);
-  if(group==='boundary'?target==='bad':target!=='ok')process.exitCode=1;
+  if(target!=='ok')process.exitCode=1;
   console.log([group,kind,probe,ref?mark(ref):'-',mark(a),target,digest(b.stdout),JSON.stringify(src)].join('\t'));
  }
  assert.deepEqual(hashes(),before);

@@ -35,5 +35,8 @@ void reportSourceError(Memory mem, YshError error, string prefix = "") {
         return;
     }
     auto position = mem.sourcePosition(span.source, span.offset, span.length);
-    mem.diagnostic(formatSourceDiagnostic(position, prefix ~ error.msg));
+    // A nested lexer only knows the offset within its own input. Report
+    // invisible characters against the original line shown in the excerpt.
+    auto suffix = span.showByteColumn ? " (at byte " ~ to!string(position.column) ~ " of this line)" : "";
+    mem.diagnostic(formatSourceDiagnostic(position, prefix ~ error.msg ~ suffix));
 }

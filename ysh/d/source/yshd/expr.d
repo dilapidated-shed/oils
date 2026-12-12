@@ -20,7 +20,7 @@ import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
 import yshd.program : CaptureBoundaries;
 import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList,
-    syntaxPrefixedSingleQuote, syntaxPrefixedSingleQuoteLeft, syntaxWord;
+    syntaxPrefixedSingleQuote, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -2856,6 +2856,7 @@ private class Parser {
 
                 Expr index = parseSubscriptItem();
                 if (current_.kind == TokenKind.comma) {
+                    auto comma = current_;
                     Expr[] indexes = [index];
                     while (current_.kind == TokenKind.comma) {
                         advance();
@@ -2863,6 +2864,8 @@ private class Parser {
                         indexes ~= parseSubscriptItem();
                     }
                     index = new ListExpr(indexes);
+                    // A multidimensional subscript is anchored by its first comma.
+                    if (retainSyntaxAtoms_) syntaxAtoms_.words[index] = BraceWordPart(comma, ",");
                 }
 
                 require(TokenKind.rightBracket, "]");
@@ -3129,16 +3132,14 @@ private class Parser {
                 return parseCommandFragment('$');
             }
             require(TokenKind.leftBracket, "[");
-            auto scalarChild = parseTest();
-            require(TokenKind.rightBracket, "]");
+            auto scalarChild = parseGroupedExpression(TokenKind.rightBracket, "]");
             return new ScalarStringExpr(scalarChild);
         case TokenKind.at:
             advance();
             if (current_.kind == TokenKind.leftParen && current_.offset == token.offset + 1)
                 return parseCommandFragment('@');
             require(TokenKind.leftBracket, "[");
-            auto arrayChild = parseTest();
-            require(TokenKind.rightBracket, "]");
+            auto arrayChild = parseGroupedExpression(TokenKind.rightBracket, "]");
             return new ArrayStringExpr(arrayChild);
         case TokenKind.leftParen:
             advance();
@@ -3200,6 +3201,10 @@ private class Parser {
         throw new ParseError("unterminated shell array");
     }
 
+    Expr parseTestList() {
+        return parseGroupedExpression(TokenKind.eof, "end of expression");
+    }
+
     private Expr parseGroupedExpression(TokenKind end, string delimiter) {
         auto start = current_;
         // Capture the spelling before parsing advances through the tuple.
@@ -3207,14 +3212,25 @@ private class Parser {
         const startEnd = lexer_.offset;
         auto first = parseTest();
         if (current_.kind != TokenKind.comma) {
+            if (end == TokenKind.eof && current_.kind != end)
+                throw new ParseError(format("unexpected '%s' at byte %s", current_.text, current_.offset));
             require(end, delimiter);
             return first;
         }
+        // Distinguish the delimiter of () from an outer grouping like
+        // (()), and ^[ from ^" without asking the lexer to scan ahead.
+        const openingEnd = start.kind == TokenKind.leftParen || start.kind == TokenKind.caret
+            ? current_.offset : startEnd;
         Expr[] items = [first];
         while (current_.kind == TokenKind.comma) {
+            const comma = current_.offset;
             advance();
             if (current_.kind == end) {
-                if (items.length == 1) throw new ParseError("Invalid trailing comma");
+                if (items.length == 1) {
+                    auto error = new ParseError("Invalid trailing comma");
+                    error.locate(source_, comma);
+                    throw error;
+                }
                 break;
             }
             items ~= parseTest();
@@ -3222,7 +3238,7 @@ private class Parser {
         require(end, delimiter);
         auto tuple = new ListExpr(items);
         if (retainSyntaxAtoms_)
-            syntaxAtoms_.words[tuple] = BraceWordPart(start, source_[start.offset .. startEnd]);
+            syntaxAtoms_.words[tuple] = BraceWordPart(start, source_[start.offset .. openingEnd]);
         return tuple;
     }
 
@@ -3459,9 +3475,15 @@ void augmentPlace(string target, string op, string rhs, Memory mem,
         AssignmentScope assignmentScope, const SpliceSyntax* spliceSyntax = null) {
     auto place = resolvePlace(target, mem, assignmentScope, spliceSyntax);
     auto left = place.read();
-    auto right = evaluate(rhs, mem, spliceSyntax);
+    auto right = evaluateTestList(rhs, mem, spliceSyntax);
     auto result = (new BinaryExpr(op, new LiteralExpr(left), new LiteralExpr(right))).eval(mem);
     place.assign(result);
+}
+
+/// A testlist preserves the written tuple in the tree, and still yields a
+/// List when evaluated. Calls and defaults keep their own comma grammar.
+package void validateTestList(string source, ShellOptions options, const SpliceSyntax* spliceSyntax) {
+    (new Parser(source, true, options, spliceSyntax)).parseTestList();
 }
 
 /// Build the expression tree without looking up names or evaluating it.
@@ -3470,7 +3492,7 @@ void validateExpression(string source, ShellOptions options = null, const Splice
     (new Parser(source, true, options, spliceSyntax)).parse(casePattern);
 }
 
-private SyntaxNode syntaxOperator(string spelling) {
+package string expressionOperatorId(string spelling) {
     string id;
     switch (spelling) {
     case "+": id = "Arith_Plus"; break;
@@ -3496,7 +3518,12 @@ private SyntaxNode syntaxOperator(string spelling) {
     case "not": id = "Expr_Not"; break;
     default: return null;
     }
-    return SyntaxNode.token(id, spelling);
+    return id;
+}
+
+private SyntaxNode syntaxOperator(string spelling) {
+    auto id = expressionOperatorId(spelling);
+    return id.length ? SyntaxNode.token(id, spelling) : null;
 }
 
 private SyntaxNode syntaxComparison(CompareOp op) {
@@ -3581,7 +3608,7 @@ private SyntaxNode syntaxAttribute(Expr receiver, string name, string opId, stri
     ]);
 }
 
-private string syntaxExpressionAtomId(BraceWordPart atom) {
+package string syntaxExpressionAtomId(BraceWordPart atom) {
     const token = atom.token;
     switch (token.kind) {
     case TokenKind.charValue:
@@ -3600,20 +3627,50 @@ private string syntaxExpressionAtomId(BraceWordPart atom) {
     }
 }
 
-private SyntaxNode syntaxTupleStart(BraceWordPart atom) {
+// A tuple shares its first token with the first element when that
+// element retains it in the abbreviated tree. For example [1][0], 2
+// shares the opening of the list literal, not the subscript bracket.
+private SyntaxNode syntaxTupleStart(BraceWordPart atom, SyntaxNode first) {
     if (auto id = syntaxExpressionAtomId(atom))
         return SyntaxNode.token(id, atom.token.kind == TokenKind.charValue ? atom.source : atom.token.text);
     switch (atom.token.kind) {
-    case TokenKind.leftParen: return SyntaxNode.token("Op_LParen", "(");
+    case TokenKind.comma: return SyntaxNode.token("Arith_Comma", ",");
+    case TokenKind.leftParen:
+        if (first is null || !atom.source[1 .. $].stripLeft().startsWith(")"))
+            return SyntaxNode.token("Op_LParen", "(");
+        break;
+    case TokenKind.caret:
+        if (atom.source.startsWith("^[")) return SyntaxNode.token("Left_CaretBracket", "^[");
+        break;
     case TokenKind.doubleQuoted:
         return atom.source.startsWith(`"""`) ? null : SyntaxNode.token("Left_DoubleQuote", `"`);
     case TokenKind.stringValue:
-        if (atom.source.length && "rub".indexOf(atom.source[0]) >= 0)
-            return syntaxPrefixedSingleQuoteLeft(atom.source, true);
+        if (atom.source.length && "rub".indexOf(atom.source[0]) >= 0) break;
         return atom.source.startsWith("'") && !atom.source.startsWith("'''")
             ? SyntaxNode.token("Left_SingleQuote", "'") : null;
-    default: return null;
+    default: break;
     }
+    while (first !is null) {
+        string next;
+        switch (first.label) {
+        case "expr.Binary", "expr.Compare": next = "left"; break;
+        case "expr.IfExp": next = "body"; break;
+        case "expr.Range": next = "lower"; break;
+        case "Attribute", "Subscript": next = "obj"; break;
+        case "expr.FuncCall": next = "func"; break;
+        case "expr.Literal": next = "inner"; break;
+        case "expr.Unary", "SingleQuoted", "DoubleQuoted", "CommandSub", "ExprSub",
+                "Eggex", "expr.List", "expr.Dict", "expr.Tuple":
+            auto opening = first.fields[0].value;
+            opening.trackIdentity = true;
+            return opening;
+        default: return null;
+        }
+        auto fields = first.fields;
+        first = null;
+        foreach (field; fields) if (field.name == next) { first = field.value; break; }
+    }
+    return null;
 }
 
 private SyntaxNode syntaxPrefixedDoubleQuote(SyntaxNode quoted, string id, string opening) {
@@ -3629,19 +3686,11 @@ private SyntaxNode syntaxPrefixedDoubleQuote(SyntaxNode quoted, string id, strin
 private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) {
     if (auto atom = expr in atoms.words) {
         if (auto tuple = cast(ListExpr)expr) {
-            auto left = syntaxTupleStart(*atom);
-            if (left is null) return null;
             SyntaxNode[] elements;
             foreach (item; tuple.items_) elements ~= syntaxExpressionNode(item, atoms);
             if (!completeSyntax(elements)) return null;
-            // A prefixed string keeps its opening token. The tuple and
-            // its first element must refer to that same token object.
-            if (atom.token.kind == TokenKind.stringValue && atom.source.length &&
-                    "rub".indexOf(atom.source[0]) >= 0) {
-                if (!elements.length || elements[0].label != "SingleQuoted") return null;
-                left = elements[0].fields[0].value;
-                left.trackIdentity = true;
-            }
+            auto left = syntaxTupleStart(*atom, elements.length ? elements[0] : null);
+            if (left is null) return null;
             return SyntaxNode.record("expr.Tuple", [SyntaxField("left", left),
                 SyntaxField("elts", SyntaxNode.array(elements)), SyntaxField("ctx", SyntaxNode.leaf("expr_context.Store"))]);
         }
@@ -3669,6 +3718,16 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
     if (auto variable = cast(VariableExpr)expr)
         return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
     if (auto regex = cast(EggexExpr)expr) return regex.syntax_;
+    auto scalar = cast(ScalarStringExpr)expr;
+    auto array = cast(ArrayStringExpr)expr;
+    if (scalar !is null || array !is null) {
+        auto child = syntaxExpressionNode(scalar !is null ? scalar.child_ : array.child_, atoms);
+        if (child is null) return null;
+        auto left = scalar !is null ? SyntaxNode.token("Left_DollarBracket", "$[")
+            : SyntaxNode.token("Left_AtBracket", "@[");
+        return SyntaxNode.record("ExprSub", [SyntaxField("left", left), SyntaxField("child", child),
+            SyntaxField("right", SyntaxNode.token("Op_RBracket", "]"))]);
+    }
     if (auto closure = cast(CommandClosureExpr)expr) return closure.syntax_;
     if (auto substitution = cast(CommandSubstitutionExpr)expr) return substitution.syntax_;
     if (auto closure = cast(ExpressionClosureExpr)expr) {
@@ -3781,9 +3840,7 @@ package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, co
     final switch (mode) {
     case SyntaxExpressionMode.test: expression = parser.parse(); break;
     case SyntaxExpressionMode.casePattern: expression = parser.parse(true); break;
-    case SyntaxExpressionMode.testList:
-        expression = parser.parseGroupedExpression(TokenKind.eof, "end of expression");
-        break;
+    case SyntaxExpressionMode.testList: expression = parser.parseTestList(); break;
     case SyntaxExpressionMode.parameterDefault:
         // A parameter default uses the narrower expr production. Grouped
         // comparisons and conditionals still parse as expression atoms.
@@ -3865,6 +3922,13 @@ string validateAssignmentTarget(string source, ShellOptions options = null, cons
     // targets receive runtime lookup rather than invented static inference.
     if (auto variable = cast(VariableExpr)object) return variable.name_;
     return "";
+}
+
+package Value evaluateTestList(string source, Memory mem, const SpliceSyntax* spliceSyntax) {
+    auto optionNumbers = mem.options.pushExpression();
+    scope (exit) mem.options.pop(optionNumbers);
+    auto parser = new Parser(source, false, mem.options, spliceSyntax);
+    return parser.parseTestList().eval(mem);
 }
 
 Value evaluate(string source, Memory mem, const SpliceSyntax* spliceSyntax = null) {

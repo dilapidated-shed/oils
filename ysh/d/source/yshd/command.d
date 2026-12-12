@@ -2,7 +2,7 @@ module yshd.command;
 
 import std.format : format;
 
-import yshd.expr : AssignmentScope, ResolvedPlace, evaluate, resolvePlace, augmentPlace;
+import yshd.expr : AssignmentScope, ResolvedPlace, evaluate, evaluateTestList, resolvePlace, augmentPlace;
 import yshd.options : SpliceSyntax;
 import yshd.state : Memory;
 import yshd.value : Value, ValueKind, YshError;
@@ -60,7 +60,7 @@ void executeVarDecl(VarDecl declaration, Memory mem, const SpliceSyntax* spliceS
         return;
     }
 
-    auto right = evaluate(declaration.rhsSource, mem, spliceSyntax);
+    auto right = evaluateTestList(declaration.rhsSource, mem, spliceSyntax);
     auto values = destructure(
         right, declaration.names.length, "Destructuring assignment");
 
@@ -85,7 +85,7 @@ void executeMutation(Mutation mutation, Memory mem, const SpliceSyntax* spliceSy
         return;
     }
 
-    auto right = evaluate(mutation.rhsSource, mem, spliceSyntax);
+    auto right = evaluateTestList(mutation.rhsSource, mem, spliceSyntax);
     auto values = destructure(
         right, mutation.targets.length, "Destructuring assignment");
 
