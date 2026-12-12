@@ -1252,9 +1252,10 @@ class Lexer {
             bool wordBoundary = position_ == 0 || " \t\r\n;|&()<>".indexOf(position_ ? input_[position_ - 1] : ' ') >= 0;
             if (c == '#' && !boundary.parameter && (boundary.expression || wordBoundary)) {
                 newlineState_ = 0;
-                while (position_ < input_.length && input_[position_] != '\n') {
-                    ++position_;
-                }
+                // Leave the LF for the command parser. Byte search also works
+                // when a comment contains non-UTF-8 data.
+                const lf = input_[position_ .. $].indexOf('\n');
+                position_ = lf < 0 ? input_.length : position_ + lf;
                 if (emitNewlines_) {
                     return separated;
                 }
@@ -2085,6 +2086,23 @@ unittest {
     assert(commandLexer.next().kind == TokenKind.integer);
     assert(commandLexer.next().kind == TokenKind.newline);
     assert(commandLexer.next().kind == TokenKind.setvarKeyword);
+}
+
+unittest {
+    import std.array : replicate;
+    // Ignore syntax and arbitrary bytes inside a comment. A backslash
+    // immediately before the LF does not turn it into a continuation.
+    auto comment = "# } $( " ~ "x".replicate(2048) ~ "\xff\\";
+    auto lexer = new Lexer(comment ~ "\nvar x = '# word' # eof", true);
+    auto lf = lexer.next();
+    assert(lf.kind == TokenKind.newline && lf.offset == comment.length);
+    assert(lexer.next().kind == TokenKind.varKeyword);
+    assert(lexer.next().text == "x");
+    assert(lexer.next().kind == TokenKind.equal);
+    auto quoted = lexer.next();
+    assert(quoted.kind == TokenKind.stringValue && quoted.text == "# word");
+    assert(lexer.next().kind == TokenKind.eof);
+    assert((new Lexer(comment, true)).next().kind == TokenKind.eof);
 }
 
 unittest {

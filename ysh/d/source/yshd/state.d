@@ -378,6 +378,14 @@ class Memory {
     SourcePosition currentCommandLocation;
     SourcePosition firstCommandOperandLocation;
     bool preserveLine;
+    // Bound the prefix scan for line and column information. On a 64-bit
+    // build each complete 512-byte block costs two words, even in a file
+    // consisting entirely of newlines. Short commands need no extra array.
+    private enum sourceStride = 512;
+    private struct LineMarker {
+        size_t lines;
+        size_t start;
+    }
     private struct SourceRoot {
         string source;
         size_t firstLine = 1;
@@ -387,18 +395,40 @@ class Memory {
         string original;
         size_t originalOffset;
         SourceGap[] gaps;
+        LineMarker[] markers;
+
+        void indexLines() {
+            if (gaps.length || source.length < sourceStride) return;
+            markers = new LineMarker[source.length / sourceStride];
+            LineMarker current;
+            foreach (i, ref marker; markers) {
+                auto lower = i * sourceStride;
+                foreach (j, char ch; source[lower .. lower + sourceStride]) {
+                    if (ch == '\n') {
+                        ++current.lines;
+                        current.start = lower + j + 1;
+                    }
+                }
+                marker = current;
+            }
+        }
     }
     private SourceRoot[] sourceRoots;
 
     void registerSource(string source, size_t firstLine = 1, string label = "[ stdin ]", bool pathLabel = false) {
-        if (findSourceRoot(source) is null) sourceRoots ~= SourceRoot(source, firstLine, label, "", pathLabel);
+        if (findSourceRoot(source) !is null) return;
+        auto root = SourceRoot(source, firstLine, label, "", pathLabel);
+        root.indexLines();
+        sourceRoots ~= root;
     }
 
     void registerDerivedSource(string source, string original, size_t offset, SourceGap[] gaps = null) {
         if (findSourceRoot(source) !is null) return;
         auto origin = sourcePosition(original, offset);
-        sourceRoots ~= SourceRoot(source, origin.line, origin.label, origin.lineText[0 .. origin.column],
+        auto root = SourceRoot(source, origin.line, origin.label, origin.lineText[0 .. origin.column],
             origin.pathLabel, original, offset, gaps);
+        root.indexLines();
+        sourceRoots ~= root;
     }
 
     private const(SourceRoot)* findSourceRoot(string source) const {
@@ -414,6 +444,7 @@ class Memory {
         SourcePosition result;
         result.length = length;
         string firstLinePrefix;
+        size_t start, scan;
         if (auto root = findSourceRoot(source)) {
             offset += cast(size_t)source.ptr - cast(size_t)root.source.ptr;
             if (root.gaps.length) {
@@ -429,14 +460,21 @@ class Memory {
             result.line = root.firstLine;
             result.pathLabel = root.pathLabel;
             firstLinePrefix = root.firstLinePrefix;
+            const block = offset / sourceStride;
+            if (block) {
+                const marker = root.markers[block - 1];
+                scan = block * sourceStride;
+                result.line += marker.lines;
+                start = marker.start;
+            }
         }
-        size_t start;
-        foreach (i, char ch; source[0 .. offset]) {
-            if (ch == '\n') { ++result.line; start = i + 1; }
+        foreach (i, char ch; source[scan .. offset]) {
+            if (ch == '\n') { ++result.line; start = scan + i + 1; }
         }
         if (start) firstLinePrefix = "";
-        auto end = offset;
-        while (end < source.length && source[end] != '\n') ++end;
+        import std.string : indexOf;
+        const lf = source[offset .. $].indexOf('\n');
+        const end = lf < 0 ? source.length : offset + lf;
         result.lineHasNewline = end < source.length;
         result.lineText = source[start .. end];
         if (firstLinePrefix.length) result.lineText = firstLinePrefix ~ result.lineText;
@@ -1478,6 +1516,50 @@ class Memory {
         if (cell.readOnly) {
             throw new FatalRuntimeError(format("Can't assign to readonly value '%s'", name));
         }
+    }
+}
+
+unittest {
+    import std.array : replicate;
+    foreach (kind; 0 .. 4) {
+        auto mem = new Memory();
+        auto data = "x".replicate(1536).dup;
+        if (kind == 1) data[] = '\n';
+        if (kind == 2) foreach (i; [0, 511, 512, 513, 1023, 1025, 1535]) data[i] = '\n';
+        if (kind == 3) foreach (i; 0 .. data.length) data[i] = "aé中\n"[i % "aé中\n".length];
+        const text = data.idup;
+        mem.registerSource(text, 37, "trial", true);
+        size_t line = 37, start;
+        foreach (offset; 0 .. text.length + 1) {
+            auto end = offset;
+            while (end < text.length && text[end] != '\n') ++end;
+            auto expect = SourcePosition("trial", line, text[start .. end],
+                offset - start, 2, true, end < text.length);
+            assert(mem.sourcePosition(text, offset, 2) == expect);
+            auto lo = offset / 2;
+            assert(mem.sourcePosition(text[lo .. $], offset - lo, 2) == expect);
+            if (offset < text.length && text[offset] == '\n') { ++line; start = offset + 1; }
+        }
+    }
+    auto mem = new Memory();
+    auto source = "pre" ~ "x".replicate(520) ~ "\n" ~ "b".replicate(517);
+    mem.registerSource(source, 5, "source", true);
+    auto copy = source[3 .. $].dup.idup;
+    mem.registerDerivedSource(copy, source, 3);
+    foreach (i; 0 .. copy.length + 1)
+        assert(mem.sourcePosition(copy, i) == mem.sourcePosition(source, i + 3));
+    auto compressed = source[0 .. 10] ~ source[35 .. $];
+    mem.registerDerivedSource(compressed, source, 0, [SourceGap(9, 25)]);
+    foreach (i; 0 .. compressed.length + 1)
+        assert(mem.sourcePosition(compressed, i) == mem.sourcePosition(source, i > 9 ? i + 25 : i));
+    // Removing 12 bytes at 506 crosses the first marker. Removing a
+    // second span takes out the LF and leaves the compressed EOF at 1024.
+    auto twice = source[0 .. 506] ~ source[518 .. 522] ~ source[527 .. $];
+    assert(twice.length == 1024);
+    mem.registerDerivedSource(twice, source, 0, [SourceGap(505, 12), SourceGap(509, 5)]);
+    foreach (i; 0 .. twice.length + 1) {
+        auto original = i + (i >= 506 ? 12 : 0) + (i >= 510 ? 5 : 0);
+        assert(mem.sourcePosition(twice, i) == mem.sourcePosition(source, original));
     }
 }
 
