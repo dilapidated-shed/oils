@@ -1,6 +1,6 @@
 # Grease D semantic replay, 20 December 2026
 
-On Linux x86-64, [the D implementation](https://github.com/dilapidated-shed/oils/commit/ae22e6393efa5974b8fefac46be517db496fcba5) passes every active case that passes with the Python reference. It still fails 63 active assertions. It has no Grease D package or device qualification.
+On Linux x86-64, [the D implementation](https://github.com/dilapidated-shed/oils/commit/ae22e6393efa5974b8fefac46be517db496fcba5) passes every active case that passes with the Python reference. It still fails 63 active assertions. [Grease's Linux D package](https://github.com/dilapidated-shed/grease/tree/ce560e76df4c4d27febdbd3933120bc5da96f175/host) followed this run. Device qualification remains separate.
 
 | Same 84 fixtures, 1,163 cases | D | Python | Only D passed | Only Python passed | Both failed |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -22,11 +22,11 @@ The [current audit](active-shared-failures.tsv) contains one row per remaining p
 | --- | ---: |
 | Placeholder or explicitly disabled test | 14 |
 | Empty, stale or inconsistent output or exit expectation | 16 |
-| Setup or shell mode prevents the intended check | 13 |
+| Setup or shell mode prevents the intended check | 14 |
 | A behavioral repair is confirmed separately | 6 |
 | Proposed or missing functionality | 6 |
 | Reference stub or reference defect | 3 |
-| Static scope rule, grammar conflict, completion gap or error ordering | 5 |
+| Static scope rule, grammar conflict or error ordering | 4 |
 
 ### Repairs hidden by the assertions
 
@@ -47,7 +47,19 @@ The [frame tests](../source/yshd/reflection_test.d), [directory tests](../source
 
 The reference has no implemented contract for typed Hay conditions, `shopt --table`, prototype freezing or automatic `_ESCAPER` behavior. The leading-dot command expansion example stops at `proc` in OSH. The args example cannot resolve `description`. Neither implementation supports container places such as `&d.key`. Treating a successful ordinary call as evidence of bytecode execution would also be wrong.
 
-The `complete -W` case with a twice-quoted apostrophe still loses a candidate. Adjacent `((` in the tuple comparison conflicts with arithmetic syntax. For pure `echo *.txt`, D rejects glob expansion first and Python rejects the command first. The status ordering remains different. The [ledger](active-shared-failures.tsv) distinguishes these from tests whose program merely echoes TODO.
+Adjacent `((` in the tuple comparison conflicts with arithmetic syntax. For pure `echo *.txt`, D rejects glob expansion first and Python rejects the command first. The status ordering remains different. The [ledger](active-shared-failures.tsv) distinguishes these from tests whose program merely echoes TODO.
+
+### Completion control
+
+Rechecking `ysh-completion` 5 changed its diagnosis to fixture setup. Run these commands from the repository root in each OSH. [The fixture helper](../../../testdata/completion/quoting.bash) runs the candidate through `%q` twice. The resulting word begins with a dollar sign and fails the prefix filter. Both implementations include the literal apostrophe candidate when it starts with `c`. The original fixture still prints an extra blank line.
+
+```sh
+. testdata/completion/quoting.bash
+compgen -W "$(print-comps-q2)"
+compexport -c 'q2-argv c'
+complete -W "can't cherry checkout" simple
+compexport -c 'simple c'
+```
 
 ## Interactive behavior
 
@@ -59,7 +71,11 @@ Both shells passed all 29 cases across the three `interactive-history*.test.sh` 
 
 The paired checks covered 54 token reports, 76 `ysh-ify` runs and 21 abbreviated syntax trees, including negative cases. Tokens now cover nested parameter operations, splices, nested extended globs, typed and lazy arguments, command closures, blocks and selected branches and loops. Binary XOR in `2^(3)` remains distinct from a closure prefix.
 
-Token reporting still rejects procedure, function and `for` headers in the tested forms, arithmetic subscripts and a nested default command substitution inside an expandable here-document. An OSH command with an ambiguous brace argument is rejected. Rewriting still rejects environment prefix assignments and multiple here-documents on one command. Those checks require status 2, no partial stdout and no side effects. A supported syntax tree does not imply token or rewrite support for the same program.
+The follow-up covers the previously rejected procedure, function and `for` headers, OSH arithmetic subscripts, slices and nested defaults in expandable here-documents. It also preserves backtick escapes during lossless command inspection, including in YSH. Execution keeps its own restrictions. The Python OSH parser rejects `cmd { echo hi; }` at the closing brace. D also rejects it, with an earlier diagnostic.
+
+The expanded checks exercise 92 paired token cases and 92 paired rewrites. The former refusal examples for nested defaults, environment prefixes and adjacent here-documents now require the reference output byte for byte. The Python rewriter can move quotes before an assignment name and repeat the first body of a multiple here-document. These outputs are compatibility results. Review rewritten programs before running them.
+
+Unsupported controls still require status 2, empty stdout and no file effects. They include shell-function and `case` captures inside a parameter default for tokens, and an ordinary redirect following a here-document for rewriting. Arithmetic `for ((…))` headers and some malformed-input diagnostics remain outside token parity. The 21 syntax-tree comparisons have their own coverage.
 
 ## Additional OSH results
 

@@ -14,7 +14,7 @@ package struct RewriteWord {
     BraceWordPart[] parts;
 }
 
-package enum QuotedRewriteKind { simple, braced, command, backtick, expression, escape }
+package enum QuotedRewriteKind { simple, braced, command, backtick, expression, escape, continuation }
 
 package struct QuotedRewritePart {
     QuotedRewriteKind kind;
@@ -33,7 +33,7 @@ package final class SourceRewrite {
     private string original;
     private Edit[] edits;
     private bool clipToCursor;
-    private size_t cursor;
+    private size_t[] visits;
 
     this(string original, bool clipToCursor = false) {
         this.original = original;
@@ -45,9 +45,40 @@ package final class SourceRewrite {
     }
 
     void reach(string source, size_t end) {
-        if (!clipToCursor) return;
-        auto position = originalOffset(source, end);
-        if (position > cursor) cursor = position;
+        visit(originalOffset(source, end));
+    }
+
+    private size_t cursor() const {
+        return visits.length ? visits[$ - 1] : 0;
+    }
+
+    // Visits normally append in order. Keep the few closing tokens of
+    // enclosing commands at the end when their bodies are visited later.
+    private void visit(size_t position) {
+        visits ~= position;
+        auto i = visits.length - 1;
+        while (i && visits[i - 1] > position) {
+            visits[i] = visits[i - 1];
+            --i;
+        }
+        visits[i] = position;
+    }
+
+    // _DoSimple writes the opening RHS quote before printing the bytes
+    // leading up to the environment binding (even a preceding semicolon).
+    private void writeBefore(string word, string text) {
+        if (!text.length) return;
+        auto start = originalOffset(word, 0);
+        size_t at;
+        foreach_reverse (position; visits) {
+            if (position <= start) {
+                at = position;
+                break;
+            }
+        }
+        if (edits.length && edits[$ - 1].start == at && edits[$ - 1].end == at)
+            edits[$ - 1].text ~= text;
+        else edits ~= Edit(at, at, text);
     }
 
     private size_t originalOffset(string source, size_t index) {
@@ -60,8 +91,17 @@ package final class SourceRewrite {
     void replace(string source, size_t start, size_t end, string text, bool observeEnd = true) {
         if (start > end) throw new ParseError("Source rewrite lost the original byte range");
         auto position = originalOffset(source, end);
-        if (observeEnd && clipToCursor && position > cursor) cursor = position;
+        if (observeEnd) visit(position);
         if (source[start .. end] == text) return;
+        // A later prefix may insert a quote just before unchanged trailing
+        // bytes of the previous word (e.g. the closing double quote).
+        if (!observeEnd) {
+            while (end > start && text.length && source[end - 1] == text[$ - 1]) {
+                --end;
+                --position;
+                text = text[0 .. $ - 1];
+            }
+        }
         edits ~= Edit(position - (end - start), position, text);
     }
 
@@ -105,19 +145,10 @@ package final class SourceRewrite {
     void command(RewriteWord[] words, QuotedRewritePart[] delegate(string) inspectQuote,
             string delegate(string) rewriteBacktick) {
         if (!words.length) return;
-        auto first = words[0].spelling;
-        // The reference's dot rewrite returns immediately, before visiting
-        // any arguments to the builtin.
-        if (first == ".") {
-            replace(first, 0, first.length, "source");
-            return;
-        }
-
         size_t assignments;
         while (assignments < words.length && assignmentNameEnd(words[assignments].spelling))
             ++assignments;
-        if (assignments) {
-            if (assignments != words.length) unsupported(first, 0, "environment prefix assignments");
+        if (assignments == words.length) {
             foreach (index, ref word; words) {
                 const equal = assignmentNameEnd(word.spelling);
                 auto prefix = index == 0 ? "setvar " : "";
@@ -127,6 +158,20 @@ package final class SourceRewrite {
                 replace(word.spelling, 0, word.spelling.length,
                     prefix ~ word.spelling[0 .. equal] ~ " = " ~ rhs, false);
             }
+            return;
+        }
+
+        foreach (word; words[0 .. assignments]) {
+            const start = assignmentNameEnd(word.spelling) + 1;
+            auto rhs = assignmentValue(word, start, "", inspectQuote, rewriteBacktick, true);
+            replace(word.spelling, start, word.spelling.length, rhs, false);
+        }
+        words = words[assignments .. $];
+        auto first = words[0].spelling;
+        // The reference's dot rewrite returns immediately, before visiting
+        // any arguments to the builtin.
+        if (first == ".") {
+            replace(first, 0, first.length, "source");
             return;
         }
 
@@ -146,9 +191,14 @@ package final class SourceRewrite {
     }
 
     private string assignmentValue(RewriteWord word, size_t rhsStart, string comma,
-            QuotedRewritePart[] delegate(string) inspectQuote, string delegate(string) rewriteBacktick) {
+            QuotedRewritePart[] delegate(string) inspectQuote, string delegate(string) rewriteBacktick,
+            bool environment = false) {
         auto rhs = word.spelling[rhsStart .. $];
-        if (!rhs.length) return "''" ~ comma;
+        if (!rhs.length) {
+            if (!environment) return "''" ~ comma;
+            writeBefore(word.spelling, "''");
+            return "";
+        }
         BraceWordPart[] parts;
         foreach (part; word.parts) {
             auto end = part.source.ptr + part.source.length;
@@ -181,11 +231,12 @@ package final class SourceRewrite {
         auto end = value.cursor;
         if (tree !is null && tree.fields.length && tree.fields[$ - 1].value.label == "word_part.TildeSub")
             end = cast(size_t)rhs.lastIndexOf('~');
+        if (environment) writeBefore(word.spelling, delimiter);
         reach(rhs, end);
         auto tail = rhs[end .. $];
         if (tail.length > output.length || output[$ - tail.length .. $] != tail)
             unsupported(rhs, end, "a clipped assignment word");
-        return delimiter ~ output[0 .. $ - tail.length] ~ delimiter ~ comma ~ tail;
+        return (environment ? "" : delimiter) ~ output[0 .. $ - tail.length] ~ delimiter ~ comma ~ tail;
     }
 
     private static size_t assignmentNameEnd(string spelling) {
@@ -201,7 +252,7 @@ package final class SourceRewrite {
     private string rewriteWord(RewriteWord word, QuotedRewritePart[] delegate(string) inspectQuote,
             string delegate(string) rewriteBacktick, bool assignment = false) {
         if (!word.parts.length || !assignment && detectBraceWord(word.parts).present) return word.spelling;
-        if (!assignment && clipToCursor && word.parts[0].token.kind == TokenKind.tilde && terminalTilde(word.spelling)) {
+        if (!assignment && word.parts[0].token.kind == TokenKind.tilde && terminalTilde(word.spelling)) {
             reach(word.spelling, 0);
             return word.spelling;
         }
@@ -288,14 +339,22 @@ package final class SourceRewrite {
         // a triple string, so the other two survive whole-word unquoting.
         auto before = width == 3 ? spelling[0 .. opening - 1] : "";
         auto expansions = inspectQuote(quoted);
-        if (wholeWord && expansions.length == 1 && expansions[0].start == 0 && expansions[0].end == quoted.length) {
-            final switch (expansions[0].kind) {
+        auto raw = quoted;
+        trimContinuations(quoted, expansions, false);
+        size_t leading, first;
+        while (first < expansions.length && expansions[first].kind == QuotedRewriteKind.continuation &&
+                expansions[first].start == leading)
+            leading = expansions[first++].end;
+        if (wholeWord && first + 1 == expansions.length && expansions[first].start == leading &&
+                expansions[first].end == quoted.length) {
+            auto part = quoted[leading .. $];
+            final switch (expansions[first].kind) {
             case QuotedRewriteKind.simple:
-                auto name = quoted[1];
-                if (quoted == "$@" || name >= 'a' && name <= 'z' || name >= 'A' && name <= 'Z' || name == '_' ||
+                auto name = part[1];
+                if (part == "$@" || name >= 'a' && name <= 'z' || name >= 'A' && name <= 'Z' || name == '_' ||
                         name >= '0' && name <= '9') {
                     reach(spelling, spelling.length);
-                    return before ~ (quoted == "$@" ? "@ARGV" : quoted);
+                    return before ~ (part == "$@" ? "@ARGV" : part);
                 }
                 break;
             case QuotedRewriteKind.braced:
@@ -304,24 +363,57 @@ package final class SourceRewrite {
                 return before ~ quoted;
             case QuotedRewriteKind.backtick:
                 reach(spelling, spelling.length);
-                return before ~ backtick(quoted, rewriteBacktick);
+                return before ~ quoted[0 .. leading] ~ backtick(part, rewriteBacktick);
             case QuotedRewriteKind.escape:
             case QuotedRewriteKind.expression:
+            case QuotedRewriteKind.continuation:
                 break;
             }
         }
-        auto end = quoted.length ? spelling.length - width : 0;
+        auto end = quoted.length ? opening + quoted.length : 0;
         if (expansions.length && expansions[$ - 1].end == quoted.length) {
             auto last = expansions[$ - 1];
-            if (last.kind == QuotedRewriteKind.expression ||
+            if (last.kind == QuotedRewriteKind.expression || last.kind == QuotedRewriteKind.escape ||
                     last.kind == QuotedRewriteKind.simple && skippedDollarPart(quoted[last.start .. last.end]))
                 end = last.start + opening;
         }
         reach(spelling, end);
-        return spelling[0 .. opening] ~ rewriteInterior(quoted, expansions, rewriteBacktick) ~ spelling[$ - width .. $];
+        return spelling[0 .. opening] ~ rewriteInterior(raw, expansions, rewriteBacktick) ~ spelling[$ - width .. $];
     }
 
-    string rewriteInterior(string quoted, QuotedRewritePart[] expansions, string delegate(string) rewriteBacktick) {
+    // A continued newline isn't a word part. The reference cursor copies
+    // it only when it visits a later part.
+    private static void trimContinuations(ref string body, ref QuotedRewritePart[] parts, bool stripTabs) {
+        while (parts.length && parts[$ - 1].kind == QuotedRewriteKind.continuation &&
+                parts[$ - 1].end == body.length) {
+            auto end = parts[$ - 1].start;
+            if (stripTabs) {
+                auto start = end;
+                while (start && body[start - 1] == '\t') --start;
+                if (!start || body[start - 1] == '\n') end = start;
+            }
+            body = body[0 .. end];
+            parts = parts[0 .. $ - 1];
+        }
+    }
+
+    // DoRedirect emits no header trivia if the document has no parts.
+    static bool trimHereDocument(ref string body, ref QuotedRewritePart[] parts, bool stripTabs) {
+        trimContinuations(body, parts, stripTabs);
+        if (!body.length) return false;
+        if (parts.length && parts[$ - 1].end == body.length) {
+            auto last = parts[$ - 1];
+            if (last.kind == QuotedRewriteKind.expression ||
+                    last.kind == QuotedRewriteKind.simple && skippedDollarPart(body[last.start .. last.end])) {
+                body = body[0 .. last.start];
+                parts = parts[0 .. $ - 1];
+            }
+        }
+        return true;
+    }
+
+    string rewriteInterior(string quoted, QuotedRewritePart[] expansions,
+            string delegate(string) rewriteBacktick, bool hereDocument = false) {
         auto output = appender!string;
         size_t start;
         foreach (part_; expansions) {
@@ -329,7 +421,8 @@ package final class SourceRewrite {
             output.put(quoted[start .. part_.start]);
             if (part_.kind == QuotedRewriteKind.simple) output.put(specialParameter(expansion));
             else if (part_.kind == QuotedRewriteKind.backtick) output.put(backtick(expansion, rewriteBacktick));
-            else if (part_.kind == QuotedRewriteKind.escape) output.put("'" ~ expansion[1 .. $] ~ "'");
+            else if (hereDocument && part_.kind == QuotedRewriteKind.escape)
+                output.put("'" ~ expansion[1 .. $] ~ "'");
             else output.put(expansion);
             start = part_.end;
         }
@@ -350,6 +443,23 @@ unittest {
         "declare -a x=(\"$@\" b)\ntry echo @ARGV\n");
     assert(rewriteShellSource("name=a-b path=~user/bin home=~user\n", osh) ==
         "setvar name = 'a-b', path = \"~user/bin\", home = ~user\n");
+    assert(rewriteShellSource("A=one B=\"$@\" [ \"$x\" ] >file\n", osh) ==
+        "'A=one'\" B=@ARGV\" test $x >file\n");
+    assert(rewriteShellSource("echo \"a $@\"; A=one . \"$x\"\n", osh) ==
+        "echo \"a $[join(ARGV)]'\"; A=one' source \"$x\"\n");
+    assert(rewriteShellSource("while foo; do A= B=one cmd; done\n", osh) ==
+        "while foo {''' A= B=one' cmd; }\n");
+    assert(rewriteShellSource("A=\"\\$\" cmd\n", osh) == "\"A=\"\"\\$\" cmd\n");
+    assert(rewriteShellSource("A=\"\\\n$@\\\n\" cmd\n", osh) == "\"A=@ARGV\" cmd\n");
+    assert(rewriteShellSource("cat 3<<A 4<<'B' # header\nfirst $@\nA\nsecond $#\nB\necho \"$@\"\n", osh) ==
+        "cat 3<<< \"\"\" 4<<'B' # header\nfirst $[join(ARGV)]\n\"\"\"\n" ~
+        "<<< ''' # header\nfirst $@\nA\nsecond $#\n'''\necho @ARGV\n");
+    assert(rewriteShellSource("cat <<A <<B <<C\nA\nB\nC\n", osh) ==
+        "cat <<< \"\"\"\"\"\"\n<<< \"\"\"\"\"\"\n<<< \"\"\"\"\"\"\n");
+    assert(rewriteShellSource("cat <<-A <<B\n\t\\\nA\n$@\\\nB\n", osh) ==
+        "cat <<< \"\"\"\"\"\"\n<<< \"\"\"\n\t\\\nA\n$[join(ARGV)]\"\"\"\n");
+    assertThrown!ParseError(rewriteShellSource("A=one cat <<A <<B\nfirst\nA\nunfinished\n", osh));
+    assertThrown!ParseError(rewriteShellSource("cat <<A >out <<B\nfirst\nA\nsecond\nB\n", osh));
     assertThrown!ParseError(rewriteShellSource("echo earlier\ncat <<EOF >out\nfoo\nEOF\n", osh));
 
     auto ysh = new ShellOptions(true);

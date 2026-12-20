@@ -188,9 +188,13 @@ fallbacks and extra directory matches follow the original completion rules.
 
 The native `--tool tokens` command reports source bytes and offsets for simple
 commands, pipelines, logical lists, ordinary redirects, parameter operations,
-typed arguments, closures, nested extended globs and selected blocks and
-conditionals. `--tool ysh-ify`
-rewrites supported shell syntax without executing the input. Both commands
+typed arguments, closures, nested extended globs, procedure and function
+signatures, ordinary loops, timed and negated pipelines, selected blocks and
+conditionals. OSH arithmetic subscripts and slices use the arithmetic lexer.
+`--tool ysh-ify` rewrites supported shell syntax, including environment
+bindings and adjacent here-documents, without executing the input. See the
+[inspection replay](qualification/semantic-replay.md#inspection-without-execution)
+for reference quirks and outstanding limits. Both commands
 return status 2 before writing a partial report when they encounter a form
 outside their translated grammar. `--ast-format abbrev-text -n` prints
 abbreviated trees for supported commands and expressions, including redirects,

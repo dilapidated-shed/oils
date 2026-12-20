@@ -24,6 +24,18 @@ def main():
     # Several pairs are retained from tools/ysh-ify-test.sh. Include exact
     # examples of its byte formatting, even when the output is a rough rewrite.
     sources = (
+        b'cat <<EOF\nabc\\\nEOF\n',
+        b'A="$@\\\n" B="\\\n$@" cmd\n',
+        b'cat <<A <<B\nabc\\\nA\n\\\nB\n',
+        b'A=one cmd <in <<EOF\nhello\nEOF\n',
+        b'echo earlier\nA=one cmd\n',
+        b'A=one B="$@" [ "$x" ] >file\n',
+        b'echo "a $@"; A=one . "$x"\n',
+        b'while foo; do A= B=one cmd; done\n',
+        b'A="\\$" cmd\n',
+        b'cat <<A <<B\nfirst\nA\nsecond\nB\n',
+        b'cat 3<<A 4<<\'B\' # header\nfirst $@\nA\nsecond $#\nB\necho "$@"\n',
+        b'cat <<A <<B <<C\nA\nB\nC\n',
         b'# comment\necho one \\\n  two\n',
         b'ls && echo "$@" || die "foo"\n',
         b'echo "$1" "${foo}" "$(echo hi)" "__$(echo hi)__"\n',
@@ -107,6 +119,7 @@ def main():
             new = observe(osh, work, source)
             assert old.returncode == new.returncode == 0, (source, old, new)
             assert old.stdout == new.stdout and old.stderr == new.stderr == b"", (source, old, new)
+            assert not Path(work, "file").exists()
 
         for source in ysh_sources:
             old = observe(reference, work, source, "-o", "ysh:all")
@@ -116,6 +129,8 @@ def main():
 
         script = Path(work, "program.sh")
         scripts = (
+            b'A=$(touch unwanted) cmd >out\n',
+            b'cat >out <<A <<B\n$(touch unwanted)\nA\n$@\nB\n',
             b'touch unwanted; echo "$(touch unwanted)"\n',
             b'cat >out 3<<EOF\n$(touch unwanted) $@\nEOF\n'
             b'echo `touch unwanted`\n',
@@ -130,10 +145,11 @@ def main():
                 assert not Path(work, "unwanted").exists()
                 assert not Path(work, "out").exists()
 
-        for rejected in (b'echo earlier\nA=one cmd\n', b'echo earlier\nfor name; do echo "$name"; done\n',
+        for rejected in (b'echo earlier\nA=one cmd >out then-word\n', b'echo earlier\nfor name; do echo "$name"; done\n',
                          b'echo `echo hi # final comment`\n',
                          b'cat <<EOF >out\nhello\nEOF\n',
-                         b'cat <<A <<B\nfirst\nA\nsecond\nB\n',
+                         b'cat <<A >out <<B\nfirst\nA\nsecond\nB\n',
+                         b'A=one cat <<A <<B\nfirst\nA\nunfinished\n',
                          b'echo "$@"\ncat 3<<EOF\nunfinished\n',
                          b'echo earlier\ncat >out then-word\n', b'echo earlier\nif true; then\n'):
             result = observe(osh, work, rejected)

@@ -46,9 +46,34 @@ def validate(reference, native, directory, mode):
         ("quoted document", ("-c", "cat <<-'A'\n\t$word\n\tA\n"), b"", 0),
         ("pipeline documents", ("-c", "cat <<A | cat <<B\n$(touch unwanted)\nA\n$word\nB\n"), b"", 0),
         ("empty document", ("-c", "cat 0<<EOF\nEOF\n"), b"", 0),
+        ("default capture", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted)}\nEOF\n"), b"", 0),
+        ("continued capture", ("-c", "cat <<-E\n\t${x:-$(echo a\n\t\t  touch unwanted\n\t)}!\n\tE\n"), b"", 0),
+        ("quoted default", ("-c", "cat <<-'E'\n\t${x:-$(touch unwanted)}\n\tE\n"), b"", 0),
+        ("brace words", ("-c", "echo path{1..3} {a,b} {fd_1} suffix{a}b"), b"", 0),
+        ("backticks", ("-c", 'echo `touch unwanted` "a `echo \\$x` b"'), b"", 0),
+        ("escaped backticks", ("-c", "echo `echo \\`touch unwanted\\``"), b"", 0),
+        ("document backticks", ("-c", "cat <<EOF\n`touch unwanted`\nEOF\n"), b"", 0),
+        ("subscript", ("-c", "echo ${x[i+1]}"), b"", 2 if mode == "ysh" else 0),
+        ("subscript capture", ("-c", "echo ${x[$(touch unwanted)]}"), b"", 2 if mode == "ysh" else 0),
+        ("dollar brackets", ("-c", "echo $[1+2]"), b"", 0),
+        ("timed pipeline", ("-c", "time ! touch unwanted | cat"), b"", 0),
+        ("negated capture", ("-c", "echo first\ncat <<EOF\n${x:-$(! touch unwanted)}\nEOF\n"), b"", 0),
+        ("continued time keyword", ("-c", "time\\\n touch unwanted"), b"", 0),
+        ("joined default", ("-c", 'cat <<EOF\n${x:-"$(touch unwanted)" but more}\nEOF\n'), b"", 2 if mode == "ysh" else 0),
     ]
+    if mode == "osh":
+        cases.extend([
+            ("shell loop", ("-c", 'for i in "a" "$b"; do continue; done'), b"", 0),
+            ("nested subscripts", ("-c", "echo ${x[1 ? 2 : 3]} ${x[${y[2]}]} ${x[0]:-$(touch unwanted)}"), b"", 0),
+            ("array slices", ("-c", "echo ${x[@]: -1:2} ${x[0]:$j:1}"), b"", 0),
+            ("arithmetic capture", ("-c", "echo $(echo $((1 + 2))) $((v[2] + 2#11))"), b"", 0),
+        ])
     if mode == "ysh":
         cases.extend([
+            ("procedure", ("-c", "proc walk (x) { for i, v in @xs { break 1 } }"), b"", 0),
+            ("grouped signature", ("-c", "typed proc p(a, ...rest; x Int = 2; y = null; b Command) { return 2 }"), b"", 0),
+            ("multiline function", ("-c", "func add(\n x Int, # arg\n y Int = 3\n) => Int { return (x + y) }"), b"", 0),
+            ("range loop", ("-c", "for i in (1 ..= 3) { touch unwanted }"), b"", 0),
             ("splice", ("-c", "echo @(touch unwanted)"), b"", 0),
             ("multiline words", ("-c", '''echo """\n  $name\n  $(touch unwanted)\n  """'''), b"", 0),
             ("prefixed strings", ("-c", "echo r'''raw''' u'''\\u{3bc}''' b'''\\y61'''"), b"", 0),
@@ -62,7 +87,9 @@ def validate(reference, native, directory, mode):
         assert not (directory / "unwanted").exists(), (mode, name)
 
     unsupported = (
-        "echo first\ncat <<EOF\n${x:-$(touch unwanted)}\nEOF\n",
+        "echo first\ncat <<EOF\n${x:-$(touch unwanted; f() { echo hi; })}\nEOF\n",
+        "echo first\ncat <<EOF\n${x:-$(touch unwanted; case x in x) echo yes ;; esac)}\nEOF\n" if mode == "osh"
+        else "echo first\ncat <<EOF\n${x:-$(touch unwanted; case (x) { (1) { echo done } })}\nEOF\n",
     )
     for source in unsupported:
         expected = observe(reference, directory, "-c", source)

@@ -262,6 +262,24 @@ private class ArithmeticParser {
     }
 }
 
+// A runtime arithmetic word can consist of several source tokens (16#ff,
+// 0xabc, a quoted string joined to a parameter, etc.).
+package string arithmeticLiteralId(string source, out size_t length) {
+    auto ch = source[0];
+    length = 1;
+    if (nameStart(ch)) {
+        while (length < source.length && namePart(source[length])) ++length;
+        return "Lit_ArithVarLike";
+    }
+    if (digit(ch)) {
+        while (length < source.length && digit(source[length])) ++length;
+        return "Lit_Digits";
+    }
+    if (ch == '#') return "Lit_Pound";
+    if (ch == '@') return "Lit_At";
+    return null;
+}
+
 private SyntaxNode arithmeticWordSyntax(string source, CaptureSyntaxParser capture) {
     import yshd.braces : BraceWordPart;
     import yshd.lexer : ShellToken = Token, TokenKind;
@@ -269,22 +287,16 @@ private SyntaxNode arithmeticWordSyntax(string source, CaptureSyntaxParser captu
     SyntaxNode[] parts;
     size_t position;
     while (position < source.length) {
-        auto start = position++;
-        auto ch = source[start];
-        string id;
-        if (nameStart(ch)) {
-            while (position < source.length && namePart(source[position])) ++position;
-            id = "Lit_ArithVarLike";
-        } else if (digit(ch)) {
-            while (position < source.length && digit(source[position])) ++position;
-            id = "Lit_Digits";
-        } else if (ch == '#') id = "Lit_Pound";
-        else if (ch == '@') id = "Lit_At";
+        auto start = position;
+        size_t length;
+        auto id = arithmeticLiteralId(source[start .. $], length);
+        position += length;
         if (id.length) {
             parts ~= SyntaxNode.token(id, source[start .. position]);
             continue;
         }
 
+        auto ch = source[start];
         SyntaxNode part;
         if (ch == '`' || (ch == '$' && position < source.length && "([".indexOf(source[position]) >= 0)) {
             size_t consumed;
@@ -316,6 +328,12 @@ private SyntaxNode arithmeticWordSyntax(string source, CaptureSyntaxParser captu
 
 private string arithmeticOperatorId(string spelling) {
     switch (spelling) {
+    case ";": return "Arith_Semi";
+    case "(": return "Arith_LParen";
+    case ")": return "Arith_RParen";
+    case "]": return "Arith_RBracket";
+    case "?": return "Arith_QMark";
+    case ":": return "Arith_Colon";
     case ",": return "Arith_Comma";
     case "+": return "Arith_Plus";
     case "-": return "Arith_Minus";
@@ -353,6 +371,23 @@ private string arithmeticOperatorId(string spelling) {
     case "^=": return "Arith_CaretEqual";
     case "|=": return "Arith_PipeEqual";
     default: assert(false, "Unknown arithmetic syntax operator");
+    }
+}
+
+// Recover the lexical spans discarded by the precedence parser. A null ID
+// denotes an operand word that still needs shell substitution/quote lexing.
+package void arithmeticSpans(string source, scope void delegate(string, string) visit) {
+    auto lexer = new ArithmeticLexer(source);
+    while (true) {
+        size_t cursor = lexer.position;
+        auto token = lexer.next();
+        while (cursor < token.offset) {
+            auto start = cursor;
+            do { ++cursor; } while (cursor < token.offset && source[cursor - 1] != '\n');
+            visit("Ignored_Space", source[start .. cursor]);
+        }
+        if (!token.text.length) break;
+        visit(token.word ? null : arithmeticOperatorId(token.text), source[token.offset .. lexer.position]);
     }
 }
 
