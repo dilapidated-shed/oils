@@ -2,7 +2,7 @@ module yshd.syntax_tree;
 
 import std.string : indexOf, startsWith;
 import yshd.braces : BraceWordPart;
-import yshd.lexer : TokenKind;
+import yshd.lexer : TokenKind, TripleQuoteMargins;
 
 package enum SyntaxNodeKind { leaf, record, array }
 
@@ -218,23 +218,26 @@ private SyntaxNode escapedLiteral(string spelling, string token = "Lit_EscapedCh
     ]);
 }
 
-// The expression lexer includes the prefix in the opening token. In
-// command mode the prefix is a separate token on the source tape.
-package SyntaxNode syntaxPrefixedSingleQuoteLeft(string raw, bool expression) {
-    if (raw.length < 3 || raw[1] != '\'' || raw[1 .. $].startsWith("'''")) return null;
-    string id;
-    switch (raw[0]) {
-    case 'u': id = "Left_USingleQuote"; break;
-    case 'b': id = "Left_BSingleQuote"; break;
-    case 'r': id = "Left_RSingleQuote"; break;
+// The expression lexer consumes the entire opener. In a command the
+// parser recognizes the third quote after reading an empty string.
+package string singleQuoteId(char prefix, bool triple) {
+    switch (prefix) {
+    case 'u': return triple ? "Left_UTSingleQuote" : "Left_USingleQuote";
+    case 'b': return triple ? "Left_BTSingleQuote" : "Left_BSingleQuote";
+    case 'r': return triple ? "Left_RTSingleQuote" : "Left_RSingleQuote";
+    case 0: return triple ? "Left_TSingleQuote" : "Left_SingleQuote";
     default: return null;
     }
-    return SyntaxNode.token(id, expression ? raw[0 .. 2] : raw[1 .. 2]);
 }
 
 package SyntaxNode syntaxPrefixedSingleQuote(BraceWordPart atom, bool expression) {
-    auto left = syntaxPrefixedSingleQuoteLeft(atom.source, expression);
-    if (left is null) return null;
+    auto raw = atom.source;
+    if (raw.length < 3) return null;
+    const prefixSize = raw[0] == '\'' ? 0 : 1;
+    const triple = raw[prefixSize .. $].startsWith("'''");
+    auto id = singleQuoteId(prefixSize ? raw[0] : '\0', triple);
+    if (id is null || raw[prefixSize] != '\'') return null;
+    auto left = SyntaxNode.token(id, expression ? raw[0 .. prefixSize + (triple ? 3 : 1)] : "'");
     return SyntaxNode.record("SingleQuoted", [
         SyntaxField("left", left),
         SyntaxField("sval", SyntaxNode.leaf(atom.token.text)),
@@ -303,7 +306,7 @@ package string literalId(string spelling) {
     }
 }
 
-private enum QuoteSyntax { doubleQuoted, parameterWord, hereDocument, strictHereDocument }
+private enum QuoteSyntax { doubleQuoted, tripleDoubleQuoted, parameterWord, hereDocument, strictHereDocument }
 package alias CaptureSyntaxParser = SyntaxNode delegate(string, bool, out size_t, TokenKind);
 
 /// Quoted literal tokens end at physical line boundaries. A substitution may
@@ -322,7 +325,8 @@ private bool syntaxQuotedParts(string source, ref SyntaxNode[] parts, QuoteSynta
             continue;
         }
         const parameterToken = parameterWord && "/#%\"".indexOf(ch) >= 0;
-        if (ch != '$' && ch != '`' && ch != '\\' && !(hereDocument && ch == '"') && !parameterToken) {
+        const literalQuote = ch == '"' && (hereDocument || mode == QuoteSyntax.tripleDoubleQuoted);
+        if (ch != '$' && ch != '`' && ch != '\\' && !literalQuote && !parameterToken) {
             ++i;
             continue;
         }
@@ -393,6 +397,49 @@ package SyntaxNode syntaxDoubleQuoted(string source, CaptureSyntaxParser capture
     return syntaxQuotedParts(source, parts, QuoteSyntax.doubleQuoted, capture) ? SyntaxNode.group("DQ", parts) : null;
 }
 
+// Match word_compile.RemoveLeadingSpaceDQ on the original physical token
+// spans. The evaluator's trimmed string has lost both the token identities
+// and the empty literals immediately before a substitution.
+private SyntaxNode[] trimQuotedSyntax(string body, SyntaxNode[] parts) {
+    if (parts.length < 2) return parts;
+    string literal(SyntaxNode part) {
+        return hasTokenId(part, "Lit_Chars") ? part.fields[1].value.label : null;
+    }
+    auto margins = TripleQuoteMargins(literal(parts[0]), literal(parts[$ - 1]), true);
+    if (margins.skipFirst) parts = parts[1 .. $];
+    const indent = margins.indent;
+    if (!indent.length) return parts;
+    parts = parts[0 .. $ - 1];
+    foreach (ref part; parts) {
+        if (!hasTokenId(part, "Lit_Chars")) continue;
+        auto bytes = part.fields[1].value.label;
+        const start = bytes.ptr - body.ptr;
+        if (start > 0 && body[start - 1] == '\n' && bytes.startsWith(indent))
+            part = SyntaxNode.token("Lit_CharsWithoutPrefix", bytes[indent.length .. $]);
+    }
+    return parts;
+}
+
+package SyntaxNode syntaxFullDoubleQuote(string raw, CaptureSyntaxParser capture, bool expression) {
+    const dollar = raw.startsWith(`$"`);
+    const triple = raw[dollar ? 1 : 0 .. $].startsWith(`"""`);
+    const delimiter = triple ? 3 : 1;
+    const opening = (dollar ? 1 : 0) + delimiter;
+    if (raw.length < opening + delimiter) return null;
+    auto body = raw[opening .. $ - delimiter];
+    SyntaxNode[] parts;
+    auto mode = triple ? QuoteSyntax.tripleDoubleQuoted : QuoteSyntax.doubleQuoted;
+    if (!syntaxQuotedParts(body, parts, mode, capture)) return null;
+    if (triple) parts = trimQuotedSyntax(body, parts);
+    auto id = triple ? (expression && dollar ? "Left_DollarTDoubleQuote" : "Left_TDoubleQuote")
+        : "Left_DollarDoubleQuote";
+    return SyntaxNode.record("DoubleQuoted", [
+        SyntaxField("left", SyntaxNode.token(id, triple && !expression ? `"` : raw[0 .. opening])),
+        SyntaxField("parts", SyntaxNode.array(parts)),
+        SyntaxField("right", SyntaxNode.token("Right_DoubleQuote", `"`)),
+    ]);
+}
+
 package SyntaxNode syntaxQuotedParameterWord(string source, CaptureSyntaxParser capture) {
     SyntaxNode[] parts;
     if (!syntaxQuotedParts(source, parts, QuoteSyntax.parameterWord, capture)) return null;
@@ -421,6 +468,8 @@ private SyntaxNode syntaxWordStart(BraceWordPart source, SyntaxNode part) {
     switch (part.label) {
     case "SQ": return SyntaxNode.token("Left_SingleQuote", "'");
     case "DQ": return SyntaxNode.token("Left_DoubleQuote", "\"");
+    case "SingleQuoted":
+    case "DoubleQuoted":
     case "word_part.EscapedLiteral": return part.fields[0].value;
     case "word_part.Splice":
     case "word_part.ArithSub":
@@ -643,7 +692,8 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
                 node = syntaxAnsiQuoted(part.token.text);
                 break;
             }
-            if (parsed.length == 1 && spelling.length && "rub".indexOf(spelling[0]) >= 0) {
+            if (parsed.length == 1 && spelling.length &&
+                    ("rub".indexOf(spelling[0]) >= 0 || spelling.startsWith("'''"))) {
                 node = syntaxPrefixedSingleQuote(part, false);
                 break;
             }
@@ -651,10 +701,15 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
             node = SyntaxNode.group("SQ", [SyntaxNode.leaf(part.token.text)]);
             break;
         case TokenKind.doubleQuoted:
-            if (spelling.length < 2 || spelling.startsWith("\"\"\"")) return null;
-            node = syntaxDoubleQuoted(part.token.text, capture);
+            if (spelling.length < 2) return null;
+            node = spelling.startsWith(`"""`) ? syntaxFullDoubleQuote(spelling, capture, false)
+                : syntaxDoubleQuoted(part.token.text, capture);
             break;
         case TokenKind.dollar:
+            if (spelling.startsWith(`$"`)) {
+                node = syntaxFullDoubleQuote(spelling, capture, false);
+                break;
+            }
             node = simpleVariable(spelling);
             if (node !is null) break;
             goto case;
@@ -759,4 +814,25 @@ package SyntaxNode syntaxWord(BraceWordPart[] parsed, CaptureSyntaxParser captur
     auto word = SyntaxNode.group("w", parts);
     if (parts.length) word.wordStart = syntaxWordStart(parsed[0], parts[0]);
     return word;
+}
+
+unittest {
+    import std.algorithm.searching : count;
+    import yshd.program : syntaxTreeText;
+    import yshd.options : ShellOptions;
+    auto options = new ShellOptions(true);
+    const multiline = `"""
+  $name
+  inside "quotes"
+  $(touch unwanted)
+  """`;
+    auto argument = syntaxTreeText("cat <<< " ~ multiline, options);
+    assert(argument.indexOf("is_multiline:T") >= 0 && argument.indexOf(`left:<Left_TDoubleQuote "\"">`) >= 0);
+    assert(argument.count(`<Lit_CharsWithoutPrefix "">`) == 2, argument);
+    assert(argument.count("Right_DoubleQuote") == 3 && argument.indexOf("CommandSub") >= 0);
+    auto declaration = syntaxTreeText("var x = $" ~ multiline, options);
+    assert(declaration.indexOf(`left:<Left_DollarTDoubleQuote "$\"\"\"">`) >= 0);
+    auto tuple = syntaxTreeText("var x = r'''raw''', u'''\\u{3bc}''', b'''\\y61'''", options);
+    assert(tuple.indexOf("Left_RTSingleQuote") >= 0 && tuple.indexOf("left:...0x") >= 0);
+    assert(tuple.indexOf("Left_UTSingleQuote") >= 0 && tuple.indexOf("Left_BTSingleQuote") >= 0);
 }

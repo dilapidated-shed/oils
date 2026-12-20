@@ -3,7 +3,7 @@ module yshd.lexer;
 import yshd.program : CaptureBoundaries;
 
 import std.format : format;
-import std.string : indexOf, startsWith;
+import std.string : indexOf, lastIndexOf, startsWith;
 
 import yshd.value : YshError;
 import yshd.options : ShellOptions, SpliceSyntax;
@@ -215,6 +215,22 @@ private bool identifierStart(char c) {
 
 private bool identifierContinue(char c) {
     return identifierStart(c) || asciiDigit(c);
+}
+
+/// word_compile.RemoveLeadingSpaceSQ/DQ tests whole literal tokens. A
+/// single whitespace token is content. With multiple tokens either edge
+/// can be whitespace even without a newline, for example """ $name """.
+package struct TripleQuoteMargins {
+    bool skipFirst;
+    string indent;
+
+    this(string firstLiteral, string lastLiteral, bool multiple) {
+        if (!multiple) return;
+        skipFirst = firstLiteral.length != 0;
+        foreach (ch; firstLiteral) if (" \t\r\n".indexOf(ch) < 0) { skipFirst = false; break; }
+        foreach (ch; lastLiteral) if (ch != ' ' && ch != '\t') return;
+        indent = lastLiteral;
+    }
 }
 
 private bool shellWordBoundary(char c) {
@@ -1621,66 +1637,31 @@ class Lexer {
         }
     }
 
-    private static bool stringWhitespace(char c) {
-        return c == ' ' || c == '\t' || c == '\r';
-    }
-
-    private struct QuotedCommandSpan {
+    private struct QuotedPartSpan {
         size_t start;
         size_t end;
     }
 
-    /// Apply YSH's triple-quoted indentation rule: discard whitespace through
-    /// the first newline, use the indentation before the closing delimiter as
-    /// the per-line prefix, and remove that prefix where present.
-    private static string trimTripleQuoted(string raw, const(QuotedCommandSpan)[] commands = []) {
-        size_t start;
-        size_t firstNewline;
-        bool foundFirstNewline;
-        bool leadingWhitespace = true;
-        while (firstNewline < raw.length) {
-            if (raw[firstNewline] == '\n') {
-                foundFirstNewline = true;
-                break;
-            }
-            if (!stringWhitespace(raw[firstNewline])) {
-                leadingWhitespace = false;
-            }
-            ++firstNewline;
-        }
-        if (foundFirstNewline && leadingWhitespace) {
-            start = firstNewline + 1;
-        }
-
-        size_t lastLine = raw.length;
-        while (lastLine > start && raw[lastLine - 1] != '\n') {
-            --lastLine;
-        }
-
-        auto indentStart = lastLine;
-        bool closingIndentOnly = true;
-        foreach (c; raw[indentStart .. $]) {
-            if (!stringWhitespace(c)) {
-                closingIndentOnly = false;
-                break;
-            }
-        }
-
-        string indent;
-        size_t contentEnd = raw.length;
-        if (closingIndentOnly) {
-            indent = raw[indentStart .. $];
-            contentEnd = indentStart;
-        }
-
-        auto body = raw[start .. contentEnd];
+    // Literal runs end at a newline or a non-literal part. Only a run
+    // starting in column zero can lose the closing delimiter's indentation.
+    private static string trimTripleQuoted(string raw, const(QuotedPartSpan)[] parts) {
+        auto first = raw[0 .. parts.length ? parts[0].start : $];
+        const newline = first.indexOf('\n');
+        if (newline >= 0) first = first[0 .. newline + 1];
+        auto last = raw[parts.length ? parts[$ - 1].end : 0 .. $];
+        if (last.length && last[$ - 1] == '\n') last = null;
+        else last = last[last.lastIndexOf('\n') + 1 .. $];
+        auto margins = TripleQuoteMargins(first, last, first.length < raw.length);
+        const start = margins.skipFirst ? first.length : 0;
+        auto indent = margins.indent;
+        auto body = raw[start .. $ - indent.length];
         if (indent.length == 0) {
             return body.idup;
         }
 
         string result;
         size_t lineStart;
-        size_t commandIndex;
+        size_t partIndex;
         while (lineStart < body.length) {
             size_t lineEnd = lineStart;
             while (lineEnd < body.length && body[lineEnd] != '\n') {
@@ -1689,10 +1670,9 @@ class Lexer {
 
             auto line = body[lineStart .. lineEnd];
             const rawLineStart = start + lineStart;
-            while (commandIndex < commands.length && commands[commandIndex].end <= rawLineStart) ++commandIndex;
-            const literalLine = commandIndex == commands.length || rawLineStart <= commands[commandIndex].start;
-            if (literalLine && line.length >= indent.length &&
-                    line[0 .. indent.length] == indent) {
+            while (partIndex < parts.length && parts[partIndex].end <= rawLineStart) ++partIndex;
+            const literalLine = partIndex == parts.length || rawLineStart <= parts[partIndex].start;
+            if (rawLineStart && literalLine && line.startsWith(indent)) {
                 line = line[indent.length .. $];
             }
             result ~= line;
@@ -1819,18 +1799,28 @@ class Lexer {
         auto start = position_;
         position_ += prefix ? 4 : 3;
         auto contentStart = position_;
+        QuotedPartSpan[] parts;
 
         while (position_ + 2 < input_.length) {
             if (input_[position_ .. position_ + 3] == "'''") {
                 auto raw = input_[contentStart .. position_];
                 position_ += 3;
-                auto trimmed = trimTripleQuoted(raw);
+                auto trimmed = trimTripleQuoted(raw, parts);
                 if (!prefix && expressionStrings) foreach (ch; trimmed)
                     if (ch == '\\') throw new LexError("Backslash is ambiguous in implicit raw expression strings; use r'''");
                 auto text = decodeJ8StringContent(
                     trimmed, prefix ? prefix : 'r', contentStart);
                 return Token(TokenKind.stringValue, text, start);
             }
+            if ((prefix == 'u' || prefix == 'b') && input_[position_] == '\\') {
+                const begin = position_;
+                string ignored;
+                decodeJ8Escape(input_, prefix, 0, position_, ignored);
+                parts ~= QuotedPartSpan(begin - contentStart, position_ - contentStart);
+                continue;
+            }
+            if (input_[position_] == '\'')
+                parts ~= QuotedPartSpan(position_ - contentStart, position_ + 1 - contentStart);
             ++position_;
         }
 
@@ -1946,13 +1936,13 @@ class Lexer {
             tripleQuoteAllowed();
         position_ += triple ? 3 : 1;
         auto contentStart = position_;
-        QuotedCommandSpan[] commands;
+        QuotedPartSpan[] parts;
         while (position_ < input_.length) {
             if (input_[position_] == '`') {
                 checkBacktickOption();
                 auto commandStart = position_;
                 readBacktickCommand(input_, position_, true);
-                if (triple) commands ~= QuotedCommandSpan(commandStart - contentStart, position_ - contentStart);
+                if (triple) parts ~= QuotedPartSpan(commandStart - contentStart, position_ - contentStart);
                 continue;
             }
             if (input_[position_] == '$' &&
@@ -1968,7 +1958,7 @@ class Lexer {
                         position_ = input_.length;
                         throw error;
                     }
-                    if (triple) commands ~= QuotedCommandSpan(substitutionStart - contentStart, position_ - contentStart);
+                    if (triple) parts ~= QuotedPartSpan(substitutionStart - contentStart, position_ - contentStart);
                     continue;
                 }
                 if (open == '(' && !startsWith("$((")) {
@@ -1982,29 +1972,43 @@ class Lexer {
                         documentPreview_, newlineErrorOffset_, captureBoundaries, &required);
                     if (required > captureReadEnd) captureReadEnd = required;
                     if (end != size_t.max) {
-                        if (triple) commands ~= QuotedCommandSpan(position_ - contentStart, end + 1 - contentStart);
+                        if (triple) parts ~= QuotedPartSpan(position_ - contentStart, end + 1 - contentStart);
                         position_ = end + 1;
                         continue;
                     }
                 }
                 if (captureBoundaries !is null) captureReadEnd = input_.length;
                 auto close = open == '[' ? ']' : ')';
+                const begin = position_;
                 skipDollarDelimited(open, close, position_);
+                if (triple) parts ~= QuotedPartSpan(begin - contentStart, position_ - contentStart);
                 continue;
             }
             if (input_[position_] == '"' && (!triple ||
                     (position_ + 2 < input_.length && input_[position_ .. position_ + 3] == "\"\"\""))) {
                 auto text = input_[contentStart .. position_];
                 position_ += triple ? 3 : 1;
-                if (triple) text = trimTripleQuoted(text, commands);
+                if (triple) text = trimTripleQuoted(text, parts);
                 return Token(TokenKind.doubleQuoted, text, start);
+            }
+            if (triple && input_[position_] == '$' && position_ + 1 < input_.length) {
+                auto end = position_ + 1;
+                if (identifierStart(input_[end])) {
+                    do { ++end; } while (end < input_.length && identifierContinue(input_[end]));
+                } else if ("0123456789@*?#$!-".indexOf(input_[end]) >= 0) ++end;
+                parts ~= QuotedPartSpan(position_ - contentStart, end - contentStart);
+                position_ = end;
+                continue;
             }
             if (input_[position_] == '\\') {
                 if (position_ + 1 == input_.length) {
                     break;
                 }
+                if (triple) parts ~= QuotedPartSpan(position_ - contentStart, position_ + 2 - contentStart);
                 position_ += 2;
             } else {
+                if (triple && input_[position_] == '"')
+                    parts ~= QuotedPartSpan(position_ - contentStart, position_ + 1 - contentStart);
                 ++position_;
             }
         }
@@ -2064,6 +2068,16 @@ unittest {
     assert(tripleLexer.next().text == "alpha\nμ\n");
     assert(tripleLexer.next().text == "a\n");
     assert(tripleLexer.next().text == "\\u{61}\n");
+
+    // Leading/trailing whitespace is significant in a single literal
+    // token, and a first line after the opener does not start in column 0.
+    assert((new Lexer("''' '''")).next().text == " ");
+    assert((new Lexer("'''\n'''")).next().text == "\n");
+    assert((new Lexer("'''  one\n  two\n  '''")).next().text == "  one\ntwo\n");
+    assert((new Lexer(`"""  $name  """`)).next().text == "$name");
+    assert((new Lexer(`""" $(echo ok) """`)).next().text == "$(echo ok)");
+    assert((new Lexer(`u'''  \u{3bc}  '''`)).next().text == "μ");
+    assert((new Lexer(`b'''a\'''b'''`)).next().text == "a'''b");
 
     auto stringLexer = new Lexer("u'\\u{3bc}' b'\\yff' r'raw \\u{61}'");
     auto unicodeString = stringLexer.next();

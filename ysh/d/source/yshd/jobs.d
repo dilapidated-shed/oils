@@ -327,6 +327,17 @@ class JobTable {
         return status;
     }
 
+    // ProcessGroupId() in core/process.py gives kill a positive leader PID.
+    // Without terminal job control the group field is zero. Never forward that
+    // sentinel to kill(2), where it would signal the shell's whole group.
+    int signalTarget(string spec) {
+        auto job = find(spec, true);
+        if (job is null || !job.pids.length || job.pids[0] <= 0 ||
+                job.states[0] == ChildState.done)
+            throw new UsageError("kill: got invalid job ID '" ~ spec ~ "'");
+        return job.pids[0];
+    }
+
     private bool selectable(Job job, bool resumableOnly) {
         return job.visible && !job.consumed && (!resumableOnly || !job.done());
     }

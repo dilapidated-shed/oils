@@ -292,7 +292,7 @@ private int runInteractiveStdin(Memory mem, bool printStatus) {
             // An exec redirection can change the descriptors between prompts.
             auto terminal = TerminalEditor.supports(inputFile, outputFile);
             if (terminal && !triedEditor) {
-                editor = TerminalEditor.open();
+                editor = TerminalEditor.open(mem);
                 triedEditor = true;
             }
             if (!terminal || editor is null) {

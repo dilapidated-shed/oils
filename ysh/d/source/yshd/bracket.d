@@ -76,13 +76,11 @@ private bool defined(string operand, Memory mem) {
     try { offset = integer(key, true); }
     catch (UsageError error) { return invalid("invalid BashArray index"); }
     if (offset < 0) {
-        BigInt length;
-        foreach (index, unused; value.shellContainer) {
-            auto next = BigInt(index) + 1;
-            if (next > length) length = next;
-        }
+        import yshd.arith : shellArrayLength;
+        auto length = shellArrayLength(value.shellContainer);
         offset += length;
-        if (offset < 0) throw new FatalRuntimeError("-v got array index out of bounds: " ~ key);
+        if (offset < 0) throw new FatalRuntimeError("fatal: -v got index " ~ key ~
+            ", which is out of bounds for array of length " ~ toDecimalString(length));
     }
     return value.shellContainer.contains(toDecimalString(offset));
 }
