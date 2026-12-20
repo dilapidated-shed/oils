@@ -411,6 +411,9 @@ package final class SourceTokenTape {
             if (item.kind == TokenKind.eof) break;
             cursor = lexer.offset;
             auto raw = bytes[item.offset .. cursor];
+            // After an operand, ^ is binary XOR even when the next
+            // expression starts with an adjacent (, [ or double quote.
+            const caretPrefix = atomExpected && raw == "^";
             if (item.kind == TokenKind.slash && (eggex || atomExpected)) {
                 eggex = !eggex;
                 atomExpected = false;
@@ -427,17 +430,17 @@ package final class SourceTokenTape {
                 id = "Node_IsNot";
             } else if (raw == "not" && lexer.peek().kind == TokenKind.inKeyword) {
                 id = "Node_NotIn";
-            } else if ((raw == "$" || raw == "@" || raw == "^") && rest.startsWith("[")) {
+            } else if ((raw == "$" || raw == "@" || caretPrefix) && rest.startsWith("[")) {
                 auto opening = lexer.next();
                 if (opening.kind != TokenKind.leftBracket) unsupported(offset(raw));
                 cursor = lexer.offset;
                 id = raw == "$" ? "Left_DollarBracket" : raw == "^" ? "Left_CaretBracket" : "Left_AtBracket";
-            } else if ((raw == "$" || raw == "@" || raw == "^") && rest.startsWith("(")) {
+            } else if ((raw == "$" || raw == "@" || caretPrefix) && rest.startsWith("(")) {
                 cursor = item.offset + commandSub(output, bytes[item.offset .. $]);
                 lexer.skipScalarExpansion(cursor);
                 atomExpected = false;
                 continue;
-            } else if ((raw == "$" || raw == "^") && rest.startsWith(`"`)) {
+            } else if ((raw == "$" || caretPrefix) && rest.startsWith(`"`)) {
                 if (lexer.next().kind != TokenKind.doubleQuoted) unsupported(offset(raw));
                 cursor = lexer.offset;
                 quote(output, bytes[item.offset .. cursor], true, true);
@@ -1096,6 +1099,13 @@ unittest {
     assert(lazyArgs.indexOf("Expr_TEqual") >= 0 && lazyArgs.indexOf("KW_Else") >= 0, lazyArgs);
     assert(tokens("call f(1)").count("Eof_Real") == 2);
     assert(tokens("call f(1)\n").count("Eof_Real") == 1);
+    foreach (operand; ["(3)", "[3]", `"3"`]) {
+        auto binary = tokens("var reply = 2^" ~ operand);
+        assert(binary.count("Arith_Caret") == 1 && binary.indexOf("Left_Caret") < 0, binary);
+    }
+    auto osh = new ShellOptions();
+    assertThrown!ParseError(sourceTokenReport("echo first\ncmd { echo hi; }", osh, "[ -c flag ]", false));
+    assert(sourceTokenReport("{ echo hi; }", osh, "[ -c flag ]", false).output.count("Lit_LBrace") == 1);
 
     auto directory = buildPath(tempDir(), format("grease-source-tokens-%s", getpid()));
     mkdir(directory);

@@ -1824,9 +1824,14 @@ class ProgramParser {
                 parseCommandArguments(simpleSyntax ? &typedSyntax : null);
                 if (typedSyntax is null) simpleSyntax = false;
             } else if (current_.kind == TokenKind.leftBrace) {
-                if (sourceRewrite_ !is null && parserOptions_ !is null && !parserOptions_.get("parse_brace"))
-                    sourceRewrite_.unsupported(source_, current_.offset, "a literal command block argument in OSH mode");
                 const opening = current_.offset;
+                if (parserOptions_ !is null && !parserOptions_.get("parse_brace")) {
+                    if (sourceRewrite_ !is null)
+                        sourceRewrite_.unsupported(source_, opening, "a literal command block argument in OSH mode");
+                    // OSH can treat the braces as ordinary arguments. A block
+                    // parse cannot certify either token boundary in that mode.
+                    if (sourceTokenTape_ !is null) sourceTokenTape_.token(source_[opening .. opening + 1], null);
+                }
                 // Grease traverses command words, leaving the block operand alone.
                 auto body = collectBlock();
                 const closing = lastBlockEnd_ - 1;
