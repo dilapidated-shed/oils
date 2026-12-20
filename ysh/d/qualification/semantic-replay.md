@@ -1,11 +1,11 @@
 # Grease D semantic replay, 20 December 2026
 
-On Linux x86-64, [the D implementation](https://github.com/dilapidated-shed/oils/commit/da7163bfede54777b4e99d80acdf89304759f2e8) passes every active case that passes with the Python reference. It still fails 63 active assertions. It has no Grease D package or device qualification.
+On Linux x86-64, [the D implementation](https://github.com/dilapidated-shed/oils/commit/ae22e6393efa5974b8fefac46be517db496fcba5) passes every active case that passes with the Python reference. It still fails 63 active assertions. It has no Grease D package or device qualification.
 
 | Same 84 fixtures, 1,163 cases | D | Python | Only D passed | Only Python passed | Both failed |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | [Merge of PR 64](https://github.com/dilapidated-shed/oils/commit/233713a7177c341a5393c1305059b8be722374ba) | 1,098 | 1,087 | 11 | 0 | 65 |
-| `da7163b` | 1,100 | 1,087 | 13 | 0 | 63 |
+| `ae22e63` | 1,100 | 1,087 | 13 | 0 | 63 |
 
 Both full replays completed with zero timeouts and zero regressions against either protected set of earlier passes. The full driver also reports an overlapping 1,119-case comparison. Do not add the two totals. No fixture, expected result, allowance, checkpoint or acceptance driver changed.
 
@@ -117,9 +117,9 @@ tail -n +2 ysh/d/qualification/active-shared-failures.tsv | cut -f1-3 | diff -u 
 | Local evidence | SHA-256 |
 | --- | --- |
 | Active table at `233713a` | `7bd9e21151c791689d06823e797e8df61cee0c5d3b9462c2044ac8601f4d4b97` |
-| Active table at `da7163b` | `2adc8e125248abf566717268cca842d73d0ecafec7bd51fcef1993673a554059` |
+| Active table at `ae22e63` | `2adc8e125248abf566717268cca842d73d0ecafec7bd51fcef1993673a554059` |
 | Seven-fixture paired table | `9a1059f39db4ae151b8315658ccde74b64e9da01c63d8fd07c19f8a4fc510a3f` |
-| Local `ysh-d` at `da7163b` | `92ecf826627f9e02497acf1552c93086ce95224b048a9c911e2d214fa4ebda7e` |
+| Local `ysh-d` at `ae22e63` | `23cf83741fbb5eb7cba708c37bfa8c65932388642b5487d801cce265d8477055` |
 
 The audit and observation script follow the implementation commit. Rebuilding in a different directory or on another host may change the executable digest.
 
@@ -134,4 +134,16 @@ The audit and observation script follow the implementation commit. Rebuilding in
 
 ### Consumer tests on the local D binary
 
-Using the [Grease receipt inputs](https://github.com/dilapidated-shed/grease/blob/c2b7e91fa8ef9f536c9af65f5c2a1b17cccb79b9/.github/workflows/grease-receipt.yml) with the D binary above, `fallocate-keep-size.ysh` increased allocated blocks from 0 to 2,048 on a new empty file without changing its length. In a 4,096-byte file starting with `fragment`, `ib-mapped-index.ysh` persisted `pensieve` and retained all remaining bytes. `accelerometer-inspection.ysh` accepted the C fixture from [the pinned producer](https://github.com/Ashtray-Archer/utilities-android-phone-user/blob/c8e148889645113040f243d5d3c6801274eae3f1/accelerometer/tests/inspection_fixture.c). Removing only the `compact.encode_status` row produced exit 5. The Cat Food smoke printed `grease=42` and `update-tools.ysh` parsed with `--ast-format none -n`. These runs used the local executable directly. No package, gitlink or installed command changed.
+Using the [Grease receipt inputs](https://github.com/dilapidated-shed/grease/blob/c2b7e91fa8ef9f536c9af65f5c2a1b17cccb79b9/.github/workflows/grease-receipt.yml) with the D binary above, `fallocate-keep-size.ysh` increased allocated blocks from 0 to 2,048 on a new empty file without changing its length. In a 4,096-byte file starting with `fragment`, `ib-mapped-index.ysh` persisted `pensieve` and retained all remaining bytes. `accelerometer-inspection.ysh` accepted the C fixture from [the pinned producer](https://github.com/Ashtray-Archer/utilities-android-phone-user/blob/c8e148889645113040f243d5d3c6801274eae3f1/accelerometer/tests/inspection_fixture.c). Removing only the `compact.encode_status` row produced exit 5. All three examples used the D executable directly.
+
+### Staged Cat Food command
+
+Parsing only `update-tools.ysh` missed a failure in its sourced helper `ci/repositories.sh`. In a function body the syntax pass mistook the leading `[` of a test command for a lazy argument list. Parsing the definition now succeeds. Executing that command under YSH's `simple_test_builtin` still returns 2 as in Python, while OSH runs the test. Lazy arguments following a command name still use expression syntax.
+
+With a local Cat Food checkout containing the commit cited above, run the [offline check](qualify-catfood-links.grease) from the Oils root.
+
+```sh
+ysh/d/.build/ysh-d ysh/d/qualification/qualify-catfood-links.grease /path/to/catfood
+```
+
+The check exports the pinned Cat Food tree to a private directory, stages D at `.build/grease/bin/grease` in an empty workbench and runs the unmodified updater with its production manifest in links-only mode. The first and repeat passes both validated the manifest, linked `bin/grease` to the staged executable and printed `grease=42` through that link. This tests the last host installation step. It bypasses fetching, building and stamping. It does not qualify a full bootstrap, change the source pin or alter a user's installation.
