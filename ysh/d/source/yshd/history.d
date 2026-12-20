@@ -244,3 +244,16 @@ private long historyNumber(string argument) {
     try { return to!long(argument); }
     catch (ConvException) { throw new UsageError("history: expected an integer, got " ~ argument); }
 }
+
+// frontend/lexer_def.py:HISTORY_DEF protects single quotes and escapes.
+// The pre-lexer still expands history operators inside double quotes.
+unittest {
+    auto history = new CommandHistory();
+    history.record("echo 33\n");
+    foreach (ysh; [false, true]) {
+        auto options = new ShellOptions(ysh);
+        auto expanded = history.expand(`echo "!!" '!!' \!\! # !!`, options);
+        assert(expanded.changed && !expanded.error.length);
+        assert(expanded.line == `echo "echo 33" '!!' \!\! # !!`);
+    }
+}
