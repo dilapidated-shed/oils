@@ -57,6 +57,14 @@ def validate(reference, native, directory, mode):
         ("subscript capture", ("-c", "echo ${x[$(touch unwanted)]}"), b"", 2 if mode == "ysh" else 0),
         ("dollar brackets", ("-c", "echo $[1+2]"), b"", 0),
         ("timed pipeline", ("-c", "time ! touch unwanted | cat"), b"", 0),
+        ("function", ("-c", "commit_index() { echo $(touch unwanted); }"), b"", 0),
+        ("redirected function", ("-c", "function run { touch unwanted; } >unwanted"), b"", 0),
+        ("function capture", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; f() { echo hi; })}\nEOF\n"), b"", 0),
+        ("case alternatives", ("-c", 'case "$x" in (a | b) touch unwanted ;& ?) echo second ;;& *) echo last ;; esac'), b"", 0),
+        ("case in function", ("-c", 'f() { case "$x" in phone|c67) ;; *) touch unwanted ;; esac; }'), b"", 0),
+        ("nested case", ("-c", 'case "$x" in\n (*) case "$y" in _|z*) echo other ;; esac ;;\nesac'), b"", 0),
+        ("case subject", ("-c", 'case $(touch unwanted) in ("a b"|$(touch unwanted)) echo word ;; esac'), b"", 0),
+        ("bare case", ("-c", "case x in x) touch unwanted ;; esac"), b"", 2 if mode == "ysh" else 0),
         ("negated capture", ("-c", "echo first\ncat <<EOF\n${x:-$(! touch unwanted)}\nEOF\n"), b"", 0),
         ("continued time keyword", ("-c", "time\\\n touch unwanted"), b"", 0),
         ("joined default", ("-c", 'cat <<EOF\n${x:-"$(touch unwanted)" but more}\nEOF\n'), b"", 2 if mode == "ysh" else 0),
@@ -64,6 +72,7 @@ def validate(reference, native, directory, mode):
     if mode == "osh":
         cases.extend([
             ("shell loop", ("-c", 'for i in "a" "$b"; do continue; done'), b"", 0),
+            ("case in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; case x in x) echo yes ;; esac)}\nEOF\n"), b"", 0),
             ("nested subscripts", ("-c", "echo ${x[1 ? 2 : 3]} ${x[${y[2]}]} ${x[0]:-$(touch unwanted)}"), b"", 0),
             ("array slices", ("-c", "echo ${x[@]: -1:2} ${x[0]:$j:1}"), b"", 0),
             ("arithmetic capture", ("-c", "echo $(echo $((1 + 2))) $((v[2] + 2#11))"), b"", 0),
@@ -71,6 +80,9 @@ def validate(reference, native, directory, mode):
     if mode == "ysh":
         cases.extend([
             ("procedure", ("-c", "proc walk (x) { for i, v in @xs { break 1 } }"), b"", 0),
+            ("declaration in capture", ("-c", "echo $(var x = 1;)"), b"", 0),
+            ("missing separator", ("-c", "echo $(var x = 1)"), b"", 2),
+            ("missing separator in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; var r = 5)}\nEOF\n"), b"", 2),
             ("grouped signature", ("-c", "typed proc p(a, ...rest; x Int = 2; y = null; b Command) { return 2 }"), b"", 0),
             ("multiline function", ("-c", "func add(\n x Int, # arg\n y Int = 3\n) => Int { return (x + y) }"), b"", 0),
             ("range loop", ("-c", "for i in (1 ..= 3) { touch unwanted }"), b"", 0),
@@ -87,8 +99,8 @@ def validate(reference, native, directory, mode):
         assert not (directory / "unwanted").exists(), (mode, name)
 
     unsupported = (
-        "echo first\ncat <<EOF\n${x:-$(touch unwanted; f() { echo hi; })}\nEOF\n",
-        "echo first\ncat <<EOF\n${x:-$(touch unwanted; case x in x) echo yes ;; esac)}\nEOF\n" if mode == "osh"
+        "echo first\ncat <<EOF\n${x:-$(touch unwanted; x=(a b))}\nEOF\n",
+        "echo first\ncat <<EOF\n${x:-$(touch unwanted; [[ -n $x ]])}\nEOF\n" if mode == "osh"
         else "echo first\ncat <<EOF\n${x:-$(touch unwanted; case (x) { (1) { echo done } })}\nEOF\n",
     )
     for source in unsupported:

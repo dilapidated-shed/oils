@@ -4034,7 +4034,8 @@ class ProgramParser {
         return SyntaxNode.token(id, operation ~ "=");
     }
 
-    private bool scanShellFunction(out ShellFunctionDefinition definition, bool* readAhead = null) {
+    private bool scanShellFunction(out ShellFunctionDefinition definition, bool* readAhead = null,
+            SourceTokenTape tape = null) {
         if (current_.kind != TokenKind.name && current_.kind != TokenKind.trueKeyword &&
                 current_.kind != TokenKind.falseKeyword) return false;
         bool explicitKeyword = current_.text == "function" && completeCommandWord(source_, current_);
@@ -4066,9 +4067,12 @@ class ProgramParser {
         }
         if (readAhead !is null) *readAhead = true;
         moveTo(end);
+        size_t leftParen, rightParen;
         if (current_.kind == TokenKind.leftParen) {
+            leftParen = current_.offset;
             advance();
             if (current_.kind != TokenKind.rightParen) return false;
+            rightParen = current_.offset;
             advance();
         } else if (!explicitKeyword) return false;
         while (current_.kind == TokenKind.newline) advance();
@@ -4077,9 +4081,37 @@ class ProgramParser {
             error.locate(source_, current_.offset);
             throw error;
         }
+        if (tape !is null && !completeCommandWord(source_, current_))
+            throw new ParseError("Expected a separate opening brace in a shell function");
         auto bodyStart = current_.offset;
         auto body = collectBlock();
         auto bodyEnd = lastBlockEnd_;
+        // Lookahead also visits ordinary calls. Publish spans only after
+        // the parser has confirmed a definition and its complete body.
+        if (tape !is null) {
+            import std.string : stripRight;
+            auto content = new Lexer(body, true, 0, true, parserOptions_);
+            Token first;
+            do { first = content.next(); } while (first.kind == TokenKind.newline);
+            if (first.kind == TokenKind.eof || first.kind == TokenKind.semicolon)
+                throw new ParseError("Expected a command in a shell function");
+            // Without parse_brace the closing brace is a reserved word.
+            // A shell command needs a separator before that word.
+            auto line = body.stripRight(" \t\r");
+            if (parserOptions_ !is null && !parserOptions_.get("parse_brace") &&
+                    ";\n&".indexOf(line[$ - 1]) < 0)
+                throw new ParseError("Expected a separator before the closing brace");
+            if (explicitKeyword) tape.token(source_[0 .. "function".length], "KW_Function");
+            tape.token(name, literalId(name));
+            if (rightParen) {
+                tape.token(source_[leftParen .. leftParen + 1], "Op_LParen");
+                tape.token(source_[rightParen .. rightParen + 1], "Right_ShFunction");
+            }
+            if (!isRedirectOperator(current_.kind)) {
+                tape.token(source_[bodyStart .. bodyStart + 1], "Lit_LBrace");
+                tape.token(source_[bodyEnd - 1 .. bodyEnd], "Lit_RBrace");
+            }
+        }
         definition.documentation = blockDocumentation(source_[bodyStart + 1 .. bodyEnd - 1]);
         definition.nameOffset = start;
         definition.bodyOffset = bodyStart;
@@ -4101,7 +4133,13 @@ class ProgramParser {
             }
             auto suffix = commandFragment(suffixStart, 0, suffixEnd, scanner);
             auto group = source_[bodyStart .. bodyEnd];
-            body = group ~ " " ~ suffix;
+            if (tape !is null) {
+                // The nested redirect parser owns the braces and operands.
+                // Preserve original offsets instead of joining copied strings.
+                if (!source_[suffixStart .. $].startsWith(suffix))
+                    throw new ParseError("Token output is not yet translated for a deferred function redirect");
+                body = source_[bodyStart .. suffixStart + suffix.length];
+            } else body = group ~ " " ~ suffix;
             if (retainSyntaxTree_ && captureBoundaries_ !is null) {
                 captureBoundaries_.registerSyntaxCopy(body[0 .. group.length], group, 0);
                 captureBoundaries_.registerSyntaxCopy(body[group.length + 1 .. $], suffix, 0);
@@ -4128,7 +4166,7 @@ class ProgramParser {
             hereDocumentPolicy_, retainSyntaxTree_ ? captureBoundaries_ : null);
         parser.retainSyntaxTree_ = retainSyntaxTree_;
         ShellFunctionDefinition definition;
-        if (!parser.scanShellFunction(definition)) return false;
+        if (!parser.scanShellFunction(definition, null, sourceTokenTape_)) return false;
         if (sourceRewrite_ !is null) {
             if (definition.reflectionSource is null)
                 sourceRewrite_.unsupported(source_, start, "a redirected shell function");
@@ -6961,9 +6999,14 @@ class ProgramParser {
     private void scanCase() {
         const previousMode = syntaxOnly_;
         auto rewrite = sourceRewrite_;
+        // This pass only locates a delimiter. Observe the actual arm
+        // parse once, when the surrounding scope has been installed.
+        auto tape = sourceTokenTape_;
+        sourceTokenTape_ = null;
         syntaxOnly_ = true;
         sourceRewrite_ = null;
         scope (exit) {
+            sourceTokenTape_ = tape;
             sourceRewrite_ = rewrite;
             syntaxOnly_ = previousMode;
         }
@@ -7154,13 +7197,36 @@ class ProgramParser {
         mem.lastStatus = status;
     }
 
-    private string collectPatternWord(bool pattern = true, SyntaxNode* syntax = null) {
+    private string collectPatternWord(bool pattern = true, SyntaxNode* syntax = null, bool shellCase = false) {
         auto start = current_.offset;
         auto previousMode = syntaxOnly_;
         syntaxOnly_ = true;
         scope (exit) syntaxOnly_ = previousMode;
         BraceWordPart[] parts;
-        readScalarWord(null, pattern, false, false, syntax !is null ? &parts : null);
+        const inspect = shellCase && sourceTokenTape_ !is null;
+        size_t end;
+        readScalarWord(null, pattern, false, false, syntax !is null || inspect ? &parts : null,
+            false, inspect ? &end : null);
+        if (inspect) {
+            if (!pattern && parserOptions_ !is null && parserOptions_.get("no_parse_bare_word")) {
+                bool bare = true;
+                foreach (part; parts) {
+                    const k = part.token.kind;
+                    if (k == TokenKind.charValue || k == TokenKind.stringValue || k == TokenKind.doubleQuoted ||
+                            k == TokenKind.dollar || k == TokenKind.backtickSubstitution ||
+                            k == TokenKind.extendedGlobOpen || isProcessSubstitution(k)) {
+                        bare = false;
+                        break;
+                    }
+                }
+                if (bare) {
+                    auto error = new ParseError("This is a constant string.  You may want a variable like $x (no_parse_bare_word)");
+                    error.locate(source_, start, end - start);
+                    throw error;
+                }
+            }
+            sourceTokenTape_.word(source_[start .. end], parts);
+        }
         if (syntax !is null) {
             import yshd.syntax_tree : SyntaxWordMode;
             *syntax = syntaxWord(parts, &syntaxCapture, SyntaxTilde.literal, SyntaxWordMode.literalBraces);
@@ -7175,13 +7241,16 @@ class ProgramParser {
         SyntaxNode[] syntaxArms;
         bool missingTerminator;
         try {
-            subjectSource = collectPatternWord(false, retain ? &subjectSyntax : null);
+            if (sourceTokenTape_ !is null)
+                sourceTokenTape_.token(source_[keyword.offset .. keyword.offset + keyword.text.length], "KW_Case");
+            subjectSource = collectPatternWord(false, retain ? &subjectSyntax : null, true);
             skipCaseNewlines();
             lexer_.retainedCasePattern = true;
             scope (exit) lexer_.retainedCasePattern = false;
             if (sourceRewrite_ !is null && current_.kind == TokenKind.inKeyword)
                 sourceRewrite_.replace(source_, keyword.offset + keyword.text.length, current_.offset + current_.text.length,
                     rewriteCaseSubject(subjectSource));
+            if (current_.kind == TokenKind.inKeyword) recordKeyword();
             require(TokenKind.inKeyword, "in");
             skipCaseNewlines();
             while (current_.kind != TokenKind.esacKeyword) {
@@ -7189,11 +7258,15 @@ class ProgramParser {
                 CaseArm arm;
                 arm.kind = CasePatternKind.words;
                 const hasParen = current_.kind == TokenKind.leftParen;
-                if (hasParen) advance();
+                if (hasParen) {
+                    if (sourceTokenTape_ !is null)
+                        sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Op_LParen");
+                    advance();
+                }
                 SyntaxNode[] syntaxPatterns;
                 while (true) {
                     SyntaxNode word;
-                    auto pattern = collectPatternWord(true, retain ? &word : null);
+                    auto pattern = collectPatternWord(true, retain ? &word : null, true);
                     if (retain) syntaxPatterns ~= word;
                     // An isolated brace is a word in this grammar. Keep it
                     // literal when we reparse this retained pattern later.
@@ -7206,6 +7279,8 @@ class ProgramParser {
                 lexer_.retainedCasePattern = false;
                 if (sourceRewrite_ !is null && current_.kind == TokenKind.rightParen)
                     sourceRewrite_.replace(source_, current_.offset, current_.offset + 1, " {");
+                if (sourceTokenTape_ !is null && current_.kind == TokenKind.rightParen)
+                    sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Right_CasePat");
                 require(TokenKind.rightParen, ")");
                 skipCaseNewlines();
                 arm.body = collectOldCaseBody();
@@ -7232,12 +7307,16 @@ class ProgramParser {
                         }
                     }
                     if (sourceRewrite_ !is null) sourceRewrite_.replace(source_, offset, offset + length, "}");
-                    if (retain) {
+                    if (retain || sourceTokenTape_ !is null) {
+                        string id;
                         final switch (arm.terminator) {
-                        case CaseTerminator.stop: right = SyntaxNode.token("Op_DSemi", ";;"); break;
-                        case CaseTerminator.fallThrough: right = SyntaxNode.token("Op_SemiAmp", ";&"); break;
-                        case CaseTerminator.retest: right = SyntaxNode.token("Op_DSemiAmp", ";;&"); break;
+                        case CaseTerminator.stop: id = "Op_DSemi"; break;
+                        case CaseTerminator.fallThrough: id = "Op_SemiAmp"; break;
+                        case CaseTerminator.retest: id = "Op_DSemiAmp"; break;
                         }
+                        auto spelling = source_[offset .. offset + length];
+                        if (retain) right = SyntaxNode.token(id, spelling);
+                        if (sourceTokenTape_ !is null) sourceTokenTape_.token(spelling, id);
                     }
                 } else if (current_.kind != TokenKind.esacKeyword) {
                     throw new ParseError("Expected ;; or esac after old case arm");
@@ -7256,6 +7335,7 @@ class ProgramParser {
             if (sourceRewrite_ !is null)
                 sourceRewrite_.replace(source_, current_.offset, current_.offset + current_.text.length,
                     missingTerminator ? "}\n}" : "}");
+            recordKeyword();
             advance();
         } catch (YshError error) {
             if (error.status == 2) throw error;
@@ -11850,6 +11930,58 @@ unittest {
     assert(here.indexOf("word_part.TildeSub") < 0);
     auto redirected = syntaxTreeText("~/echo >out", options);
     assert(redirected.indexOf(`blame_tok:<Lit_Tilde "~">`) >= 0);
+}
+
+unittest {
+    import core.sys.posix.unistd : getpid;
+    import std.algorithm.searching : count;
+    import std.exception : assertThrown;
+    import std.file : exists, mkdir, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+
+    auto directory = buildPath(tempDir(), format("grease-function-tokens-%s", getpid()));
+    mkdir(directory);
+    scope (exit) rmdirRecurse(directory);
+    auto sentinel = buildPath(directory, "unwanted");
+    foreach (ysh; [true, false]) {
+        auto options = new ShellOptions(ysh);
+        string tokens(string source) {
+            return sourceTokenReport(source, options, "[ -c flag ]", false).output;
+        }
+        assert(tokens("f () { :; }") == `
+    0 Lit_Chars            'f'
+    1 WS_Space             ' '
+    2 Op_LParen            '('
+    3 Right_ShFunction     ')'
+    4 WS_Space             ' '
+    5 Lit_LBrace           '{'
+    6 WS_Space             ' '
+    7 Lit_Colon            ':'
+    8 Op_Semi              ';'
+    9 WS_Space             ' '
+   10 Lit_RBrace           '}'
+   11 Eof_Real             ''
+`[1 .. $]);
+        auto multiple = tokens("commit_index() { echo a; }\nfunction say-hi ( )\n{ commit_index; }\n");
+        assert(multiple.count("Right_ShFunction") == 2 && multiple.count("KW_Function") == 1);
+        auto redirected = tokens(format(`function run { echo $(touch "%s"); } >"%s"`, sentinel, sentinel));
+        assert(redirected.count("KW_Function") == 1 && redirected.count("Right_ShFunction") == 0);
+        assert(redirected.count("Lit_LBrace") == 1 && redirected.count("Lit_RBrace") == 1);
+        assert(redirected.count("Eof_RParen") == 1 && redirected.count("Redir_Great") == 1);
+        assert(!exists(sentinel));
+        assertThrown!ParseError(tokens("echo before\nf() { echo incomplete"));
+        assert(tokens("f() { cat; } <<EOF\nok\nEOF\n").count("Undefined_Tok") == 1);
+        assertThrown!ParseError(tokens("f() { cat; } <<EOF; echo later\nok\nEOF\n"));
+        assertThrown!ParseError(tokens("f() { }"));
+        if (ysh) {
+            assertThrown!ParseError(tokens("f() { echo $((1 + 2)); }"));
+            assert(tokens("f() { echo ok }").count("Right_ShFunction") == 1);
+            assert(tokens("ordinary (1)").count("Right_ShFunction") == 0);
+        } else {
+            assert(tokens("f() { echo $((1 + 2)); }").count("Left_DollarDParen") == 1);
+            assertThrown!ParseError(tokens("f() { echo ok }"));
+        }
+    }
 }
 
 unittest {

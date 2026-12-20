@@ -189,7 +189,8 @@ fallbacks and extra directory matches follow the original completion rules.
 The native `--tool tokens` command reports source bytes and offsets for simple
 commands, pipelines, logical lists, ordinary redirects, parameter operations,
 typed arguments, closures, nested extended globs, procedure and function
-signatures, ordinary loops, timed and negated pipelines, selected blocks and
+signatures, shell functions and `case` arms, ordinary loops, timed and
+negated pipelines, selected blocks and
 conditionals. OSH arithmetic subscripts and slices use the arithmetic lexer.
 `--tool ysh-ify` rewrites supported shell syntax, including environment
 bindings and adjacent here-documents, without executing the input. See the

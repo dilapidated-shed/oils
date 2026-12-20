@@ -62,6 +62,7 @@ package final class SourceTokenTape {
     private MaskedSource[] maskedSources_;
     private MaskedSource[] fragments_;
     private bool expressionEof_;
+    private bool finalExpressionCommand_;
     private bool endsAtBacktick_;
 
     this(string source, ShellOptions options) {
@@ -322,8 +323,10 @@ package final class SourceTokenTape {
             spans_ ~= SourceSpan(offset(original) + start, offset(original) + original.length, null, null, true);
         // ExprCommand reads its terminator in expression mode. When that
         // terminator is EOF the outer command lexer reads it again.
-        if ((id == "KW_Call" || id == "Lit_Equals") && offset(original) + original.length == source_.length)
-            expressionEof_ = true;
+        if (offset(original) + original.length == source_.length) {
+            finalExpressionCommand_ = true;
+            expressionEof_ = id == "KW_Call" || id == "Lit_Equals";
+        }
     }
 
     void expressionSpan(string bytes) {
@@ -523,6 +526,14 @@ package final class SourceTokenTape {
         child.endsAtBacktick_ = endsAtBacktick;
         parseProgram(inner, ReturnMode.shell, options_, null, false, false, false,
             null, null, HereDocumentPolicy.disallow, null, null, null, null, child);
+        // The slice ends before the closing delimiter. An expression
+        // command needs its own newline or semicolon before that token.
+        if (child.finalExpressionCommand_) {
+            auto error = new ParseError(endsAtBacktick ? "Unexpected token in expression mode" :
+                "Syntax error in expression (near Id.Eof_RParen)");
+            error.locate(source_, offset(inner) + inner.length);
+            throw error;
+        }
         child.appendTokens(output);
     }
 
@@ -1398,6 +1409,8 @@ unittest {
     auto patterns = tokens(`echo "${x##*/}" ${name//a/b} ${!ref} ${#value} ${12}`);
     foreach (id; ["VOp1_DPound", "Lit_Other", "VOp2_Slash", "VSub_Bang", "VSub_Pound", "VSub_Number"])
         assert(patterns.indexOf(id) >= 0, patterns);
+    assertThrown!ParseError(tokens("echo $(var x = 1)"));
+    assert(tokens("echo $(var x = 1;)").count("Eof_RParen") == 1);
     auto lazyArgs = tokens(`if (x) { cmd [x === 1] { echo pre+(a|?(b|c)) } } else { echo other }`);
     assert(lazyArgs.count("Op_Pipe") == 2 && lazyArgs.count("Right_ExtGlob") == 2);
     assert(lazyArgs.count("Lit_LBrace") == 3 && lazyArgs.count("Lit_RBrace") == 3);
@@ -1410,6 +1423,14 @@ unittest {
     }
     auto osh = new ShellOptions();
     auto original = tokens("echo `echo \\$x` \"a `touch unwanted` b\"");
+    auto arms = tokens(`case "$x" in (a | b) touch unwanted ;& ?) echo second ;;& *) echo last ;; esac`);
+    assert(arms.count("Right_CasePat") == 3 && arms.count("Op_LParen") == 1);
+    assert(arms.count("Op_DSemi ") == 1 && arms.count("Op_SemiAmp") == 1 && arms.count("Op_DSemiAmp") == 1);
+    assertThrown!ParseError(tokens("case bare in x) touch unwanted ;; esac"));
+    assertThrown!ParseError(tokens("echo before\ncase $x in x) touch unwanted ;;"));
+    auto nestedCase = tokens("proc check { case $x in x) case $y in y) echo hi ;; esac ;; esac }");
+    assert(nestedCase.count("KW_Case") == 2 && nestedCase.count("KW_Esac") == 2);
+    assert(nestedCase.count("Right_CasePat") == 2 && nestedCase.count("Op_DSemi ") == 2);
     assert(original.count("Left_Backtick") == 2 && original.count("Eof_Backtick") == 2);
     assert(original.count("Lit_EscapedChar") == 1 && original.indexOf("VSub_DollarName") < 0);
     assert(options.get("no_parse_backticks"));
