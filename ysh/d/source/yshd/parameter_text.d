@@ -8,6 +8,24 @@ import yshd.source_report : formatSourcePrefix;
 import yshd.state : Memory;
 import yshd.value : FatalRuntimeError;
 
+// Escape HTML text and quoted attributes once, without interpreting the
+// input as shell source or assuming that existing ampersands start entities.
+package string escapeHtmlParameter(string value) {
+    import std.array : appender;
+    auto result = appender!string();
+    foreach (char ch; value) {
+        switch (ch) {
+        case '&': result.put("&amp;"); break;
+        case '<': result.put("&lt;"); break;
+        case '>': result.put("&gt;"); break;
+        case '"': result.put("&quot;"); break;
+        case '\'': result.put("&#39;"); break;
+        default: result.put(ch); break;
+        }
+    }
+    return result.data;
+}
+
 // Length and slicing count Unicode scalars. Keep the original bytes, including
 // malformed bytes in parts of a string that the operation never examines.
 private class InvalidCharacter : FatalRuntimeError {

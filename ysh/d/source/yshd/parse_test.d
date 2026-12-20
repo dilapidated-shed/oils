@@ -16,6 +16,48 @@ version (unittest) {
     }
 
     unittest {
+        import yshd.expr : ParseError;
+        import yshd.options : ShellOptions;
+        import std.exception : assertThrown;
+        import yshd.state : ReturnMode;
+        foreach (code; ["proc p { echo p }", "typed proc p { echo p }", "func f() { return (1) }"]) {
+            auto opts = new ShellOptions(false);
+            assertThrown!ParseError(parseProgram(code, ReturnMode.shell, opts));
+            opts.set(code[0] == 'f' ? "parse_func" : "parse_proc", true);
+            parseProgram(code, ReturnMode.shell, opts);
+        }
+    }
+
+    unittest {
+        import yshd.expr : ParseError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        auto source = `
+            func plus_one(return) { return (return + 1) }
+            proc save (; var) {
+                var case = plus_one(var)
+                setglobal saved = case
+            }
+            save (41)
+        `;
+        parseProgram(source);
+        executeProgram(source, mem);
+        assert(mem.get("saved").integerValue == 42);
+        rejects("proc p (; true) {}");
+        rejects("proc p (; var, var) {}");
+        // The parameter is valid. Both branches still share the proc's
+        // declaration scope (spec/ysh-user-feedback, case 8).
+        bool duplicate;
+        try {
+            parseProgram(`proc p (; var) {
+                if (var === 2) { var tmp = 1 } else { var tmp = 2 }
+            }`);
+        } catch (ParseError error) {
+            duplicate = error.msg == "Variable was already declared: tmp";
+        }
+        assert(duplicate);
+    }
+
+    unittest {
         import std.exception : assertThrown;
         import yshd.expr : ParseError;
         import yshd.options : ShellOptions;

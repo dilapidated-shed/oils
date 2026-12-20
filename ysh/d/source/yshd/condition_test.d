@@ -11,6 +11,34 @@ version (unittest) {
     import yshd.value : YshError;
 
     unittest {
+        const definition = `same() { [ "$1" = "$2" ]; }`;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        mem.options.set("ysh:all", true);
+        mem.options.set("errexit", false);
+        auto tree = syntaxTreeText(`[ "$left" = "$right" ]`, mem.options);
+        assert(tree.indexOf("Lit_LBracket") >= 0 && tree.indexOf("Lit_RBracket") >= 0, tree);
+        assert(tree.indexOf("ArgList") < 0, tree);
+        executeProgram(definition, mem);
+        assert(mem.lastStatus == 0);
+        executeProgram("same x x", mem);
+        assert(mem.lastStatus == 2);
+        mem.errorFile.rewind();
+        assert(mem.errorFile.readln().indexOf("simple_test_builtin") >= 0);
+        executeProgram("assert [1 + 1 === 2]", mem);
+        assert(mem.lastStatus == 0);
+        assertThrown!ParseError(parseProgram("assert [1 + ]", mem.returnMode, mem.options));
+        assertThrown!ParseError(parseProgram("[[ x = x ]]", mem.returnMode, mem.options));
+
+        auto osh = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram(definition ~ "; same x x", osh);
+        assert(osh.lastStatus == 0);
+        executeProgram("same x y", osh);
+        assert(osh.lastStatus == 1);
+        executeProgram("[[ x = x ]]", osh);
+        assert(osh.lastStatus == 0);
+    }
+
+    unittest {
         auto options = new ShellOptions();
         auto chain = syntaxTreeText("⟦ a -a b ∧ ¬ c ⟧", options);
         assert(chain == q"EOS

@@ -22,6 +22,41 @@ version (unittest) {
     }
 
     unittest {
+        import std.string : indexOf;
+        import yshd.program : syntaxTreeText;
+        import yshd.value : YshError;
+
+        auto mem = shell();
+        mem.setShellVar("markup", Value.str("<μ 'x' & \"y\"> &amp; $(echo hi)"));
+        executeProgram(`
+            echo "before ${markup|html} after"
+            n=-12
+            echo ${n %05d}
+            n=255
+            echo "${n %04X} <${1 %9.3s}>"
+            echo "${n%5} ${n%%5*}"
+        `, mem);
+        assert(contents(mem.outputFile) ==
+            "before &lt;μ &#39;x&#39; &amp; &quot;y&quot;&gt; &amp;amp; $(echo hi) after\n" ~
+            "-0012\n00FF <      one>\n25 2\n");
+        assert(contents(mem.errorFile) == "");
+
+        mem.options.set("ysh:all", true);
+        auto tree = syntaxTreeText(`echo ${x|html} "${x %05d}"`, mem.options);
+        assert(tree.indexOf(`suffix_op.Static tok:<VOpYsh_Pipe "|"> arg:html`) >= 0, tree);
+        assert(tree.indexOf(`suffix_op.Static tok:<VOpYsh_Space " "> arg:"%05d"`) >= 0, tree);
+        mem.outputFile = File.tmpfile();
+        executeProgram(`var number = 7; echo ${number %03d}`, mem);
+        assert(contents(mem.outputFile) == "007\n");
+        foreach (source; [`echo ${x|unknown}`, `echo ${x|$(echo html)}`, `echo ${x %d%d}`,
+                `echo ${x %*d}`, `echo ${x %d; echo more}`, `echo ${x %(%Y)T}`, `echo ${x %n}`])
+            assertThrown!ParseError(parseProgram(source, mem.returnMode, mem.options), source);
+        assertThrown!UnsetVariableError(executeProgram(`echo "${missing|html}"`, mem));
+        assertThrown!YshError(executeProgram(`echo "${markup %d}"`, mem));
+        assert(contents(mem.outputFile) == "007\n");
+    }
+
+    unittest {
         auto mem = shell();
         executeProgram(`
             IFS=:

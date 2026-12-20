@@ -5,20 +5,18 @@ the experimental operators, intentional pattern fixes and independent tests.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
-The [shared failure audit](qualification/active-shared-failures.tsv) records
-the 66 active cases missed by both interpreters at `41f6e233`. For 52 cases
-they emitted identical standard output and returned the same status. That
-comparison excludes standard error. The table is historical evidence and
-does not grant any exceptions to the test runner.
+The [December 20 replay](qualification/semantic-replay.md) covers all 84
+active fixtures. D passed 1,100 of 1,163 cases, including all 1,087 Python
+passes. The [audit](qualification/active-shared-failures.tsv) accounts for
+the 63 remaining shared failures. It grants no exceptions to the test runner.
+The replay includes separate shell and terminal results, the supported
+source forms, and the [work required to deliver D through Grease](qualification/semantic-replay.md#delivery-through-grease).
 
-The next changes cover default arguments and bound methods, triple-quoted
-strings, Unicode slices, shell arrays and variables, prompts, `bind`, `fc`,
-`kill`, and more of the token, syntax tree and rewrite interfaces. Interactive
-bindings require GNU Readline at runtime. `read --raw-line --j8` is an
-extension beyond the Python reference. Source rewriting still rejects
-unsupported forms before publishing output. The acceptance suite covers
-only part of Grease, so passing all reference cases cannot establish a
-complete translation.
+Native D implements default arguments and bound methods, triple-quoted
+strings, Unicode slices, shell arrays and variables, prompts, `bind`, `fc`
+and `kill`. Interactive bindings require GNU Readline at runtime.
+`read --raw-line --j8` and two static parameter operations go beyond the
+Python reference. Coverage remains partial.
 
 The active `ysh-object` case 9 requires a type error for bracket assignment
 on a plain object, while Python currently accepts it. D retains this check.
@@ -189,7 +187,9 @@ name candidates. It preserves action order and duplicate matches. Directory
 fallbacks and extra directory matches follow the original completion rules.
 
 The native `--tool tokens` command reports source bytes and offsets for simple
-commands, pipelines, logical lists and ordinary redirects. `--tool ysh-ify`
+commands, pipelines, logical lists, ordinary redirects, parameter operations,
+typed arguments, closures, nested extended globs and selected blocks and
+conditionals. `--tool ysh-ify`
 rewrites supported shell syntax without executing the input. Both commands
 return status 2 before writing a partial report when they encounter a form
 outside their translated grammar. `--ast-format abbrev-text -n` prints

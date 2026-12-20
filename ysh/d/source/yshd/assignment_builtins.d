@@ -63,7 +63,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem,
     }
     foreach (offset, word; words[index .. $]) {
         if (command == "unset") {
-            if (functions) { mem.builtins.shellFunctions.erase(word); continue; }
+            if (functions) { mem.builtins.shellFunctions.undefine(word); continue; }
             try {
                 auto bracket = word.indexOf('[');
                 bool found;
@@ -94,7 +94,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem,
                     if (!identifier(word)) throw new UsageError("unset: invalid variable name");
                     found = mem.unsetShellVariable(word);
                 }
-                if (!found && !variables) mem.builtins.shellFunctions.erase(word);
+                if (!found && !variables) mem.builtins.shellFunctions.undefine(word);
             } catch (YshError error) { mem.errorFile.writeln("unset: ", error.msg); status = 1; }
             continue;
         }

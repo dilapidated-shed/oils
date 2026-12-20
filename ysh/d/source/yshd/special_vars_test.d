@@ -60,7 +60,55 @@ version (unittest) {
         assert(mem.getCell("SHELLOPTS").readOnly && !mem.getCell("SHELLOPTS").exported);
         executeProgram("set -u; set -o pipefail; set +u", mem);
         assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
+        executeProgram("shopt --set xtrace; set -x", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail:xtrace");
+        executeProgram("shopt --unset xtrace; shopt --set nullglob", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
+        executeProgram("shopt --set xtrace { shopt --set xtrace }", mem);
+        assert(!mem.options.get("xtrace"));
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
         assertThrown!FatalRuntimeError(executeProgram("SHELLOPTS=x", mem));
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        mem.baseEnvironment.set("SHELLOPTS", Value.str("custom_xtrace"));
+        mem.initializeShellEnvironment();
+        mem.initializeDirectory();
+        executeProgram("shopt -s xtrace", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "custom_xtrace:xtrace");
+        executeProgram("set +x", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "custom_xtrace");
+        assert(mem.getCell("SHELLOPTS").exported);
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        foreach (name; ["UID", "EUID", "PPID"])
+            mem.baseEnvironment.set(name, Value.str("spoofed"));
+        mem.baseEnvironment.set("HOSTNAME", Value.str("custom-host"));
+        mem.baseEnvironment.set("OSTYPE", Value.str("custom-os"));
+        mem.initializeShellEnvironment();
+        assert(mem.wordVariable("UID") == to!string(getuid()));
+        assert(mem.wordVariable("EUID") == to!string(geteuid()));
+        assert(mem.wordVariable("PPID") == to!string(getppid()));
+        assert(mem.wordVariable("HOSTNAME") == "custom-host");
+        assert(mem.wordVariable("OSTYPE") == "custom-os");
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        auto source = "echo one\n" ~
+            "for (( i = 0; i < $LINENO; step_line=LINENO, i++ )); do\n" ~
+            "  echo $LINENO $i\n" ~
+            "  continue\n" ~
+            "done\n" ~
+            "echo $LINENO $step_line\n";
+        mem.registerSource(source, 1, "loop.sh", true);
+        executeProgram(source, mem);
+        mem.outputFile.rewind();
+        foreach (line; ["one\n", "3 0\n", "3 1\n", "6 2\n", ""])
+            assert(mem.outputFile.readln() == line);
     }
 
     unittest {

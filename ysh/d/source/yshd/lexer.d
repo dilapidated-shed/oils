@@ -958,7 +958,14 @@ class Lexer {
     }
 
     private Token shellKeyword(TokenKind kind, string text, size_t start) {
-        return Token(emitNewlines_ ? kind : TokenKind.name, text, start);
+        // These shell-only keywords are Expr_Name tokens in declarations
+        // and parameters (see frontend/lexer_def.py's EXPR_WORDS).
+        // expressionCommand_ can still be set at the 'elif' after a
+        // compact block. Restrict this conversion to binding positions.
+        const binding = expressionCommand_ && (previousToken_.kind == TokenKind.varKeyword ||
+            previousToken_.kind == TokenKind.constKeyword || previousToken_.kind == TokenKind.comma);
+        const asName = !emitNewlines_ || (!commandStart_ && (declarationHeader_ || binding));
+        return Token(asName ? TokenKind.name : kind, text, start);
     }
 
     private Token nextPlainToken() {
@@ -1795,6 +1802,17 @@ class Lexer {
         return text;
     }
 
+    // Check literal bytes before dedenting or decoding escapes. An encoded
+    // surrogate or out-of-range scalar is just as invalid as its \u escape.
+    // Byte and raw literals do not acquire a Unicode-only restriction.
+    private size_t unicodeLiteralWidth() {
+        import yshd.io_ysh : utf8ScalarLength;
+        auto width = utf8ScalarLength(input_, position_);
+        if (!width)
+            throw new LexError(format("Invalid UTF-8 in Unicode literal at byte %s", position_));
+        return width;
+    }
+
     private Token prefixedTripleQuotedToken(char prefix) {
         auto start = position_;
         position_ += prefix ? 4 : 3;
@@ -1821,7 +1839,7 @@ class Lexer {
             }
             if (input_[position_] == '\'')
                 parts ~= QuotedPartSpan(position_ - contentStart, position_ + 1 - contentStart);
-            ++position_;
+            position_ += prefix == 'u' ? unicodeLiteralWidth() : 1;
         }
 
         position_ = input_.length;
@@ -1850,8 +1868,9 @@ class Lexer {
             }
 
             if (prefix == 'r' || c != '\\') {
-                text ~= c;
-                ++position_;
+                const width = prefix == 'u' ? unicodeLiteralWidth() : 1;
+                text ~= input_[position_ .. position_ + width];
+                position_ += width;
                 continue;
             }
 
@@ -2046,6 +2065,21 @@ package string readBacktickCommand(string source, ref size_t position, bool quot
         ++position;
     }
     throw new LexError("Unexpected EOF while looking for closing backtick");
+}
+
+unittest {
+    import std.exception : assertThrown;
+    auto maximum = "\xf4\x8f\xbf\xbf";
+    foreach (delimiter; ["'", "'''"]) {
+        auto start = "u" ~ delimiter ~ "before\\n";
+        assert((new Lexer(start ~ maximum ~ delimiter)).next().text == "before\n" ~ maximum);
+        foreach (bad; ["\xf4\x90\x80\x80", "\xed\xa0\x80", "\xc0\x80", "\xe0\x80\xaf",
+                       "\xf0\x9f", "\x80", "\xff", "\\u{dfff}", "\\u{110000}"]) {
+            assertThrown!LexError((new Lexer(start ~ bad ~ delimiter)).next());
+        }
+        assert((new Lexer("b" ~ delimiter ~ "\\yff" ~ delimiter)).next().text == "\xff");
+        assert((new Lexer("r" ~ delimiter ~ "\xff" ~ delimiter)).next().text == "\xff");
+    }
 }
 
 unittest {

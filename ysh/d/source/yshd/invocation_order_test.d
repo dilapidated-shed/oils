@@ -28,6 +28,25 @@ version (unittest) {
         return result;
     }
 
+    unittest {
+        import yshd.program : Errexit;
+        import std.string : indexOf;
+        auto mem = memory();
+        mem.options.set("ysh:all", true);
+        bool caught;
+        try {
+            executeProgram("func ident(x) {\n  return (x)\n}\neval (ident(ident(42)))\n", mem);
+        } catch (Errexit failure) {
+            caught = true;
+            assert(failure.status == 2);
+            assert(failure.location.line == 4 && failure.location.column == 0);
+            assert(failure.location.lineText == "eval (ident(ident(42)))");
+        }
+        auto diagnostic = contents(mem.errorFile);
+        assert(caught && diagnostic.indexOf("eval (ident(ident(42)))\n       ^") >= 0, diagnostic);
+        assert(diagnostic.indexOf("'eval' got unexpected typed args") >= 0);
+    }
+
     private string directory() {
         static size_t sequence;
         auto path = buildPath(tempDir(), "ysh-d-invocation-order-" ~

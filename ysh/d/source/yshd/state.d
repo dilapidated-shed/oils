@@ -99,10 +99,30 @@ class FrameCells {
     }
 }
 
+/// __sh_function__ is a live view. Protect the dictionary itself, since
+/// aliases and Dict methods can bypass the name lookup in setvar. Dispatch
+/// and reflection both rely on every entry being a shell function.
+final class ShellFunctionTable : YshDict {
+    import yshd.func_proc : YshProc;
+    import yshd.value : YshTypeError;
+
+    void define(YshProc proc) {
+        assert(proc.shellCompatible);
+        super.set(proc.name, Value.proc(proc));
+    }
+
+    void undefine(string name) { super.erase(name); }
+
+    private enum readOnly = "__sh_function__ is read-only";
+    override void set(string key, Value value) { throw new YshTypeError(readOnly); }
+    override void erase(string key) { throw new YshTypeError(readOnly); }
+    override void clear() { throw new YshTypeError(readOnly); }
+}
+
 class BuiltinRegistry {
     Cell[string] cells;
-    YshDict shellFunctions;
-    this() { shellFunctions = new YshDict(); }
+    ShellFunctionTable shellFunctions;
+    this() { shellFunctions = new ShellFunctionTable(); }
 }
 
 /// The enclosed field is core/state.py's lexical __E__ link. Dynamic callers
@@ -788,6 +808,10 @@ class Memory {
         this.outputFile = outputFile;
         this.errorFile = errorFile;
         options = new ShellOptions();
+        // The embedded evaluator accepts typed definitions by default. The
+        // CLI supplies its own OSH or YSH options before parsing user input.
+        options.set("parse_proc", true);
+        options.set("parse_func", true);
         searchPath = new SearchPath(this);
         environmentDefaults = new YshDict();
         trace = new TraceState();
@@ -880,10 +904,9 @@ class Memory {
         shellEnvironmentInitialized = true;
         if (options.get("no_init_globals")) return;
         foreach (name, value; baseEnvironment) {
-            // CopyVarsFromEnv can override the host defaults. The shell's
-            // internal state and argument registers keep their own bindings.
-            if (name != "PS4" && name != "UID" && name != "EUID" && name != "PPID" &&
-                    name != "HOSTNAME" && name != "OSTYPE" && name != "COMP_WORDBREAKS" &&
+            // Only configurable defaults accept overrides. In particular,
+            // keep the process UID, EUID and PPID sampled at shell startup.
+            if (name != "PS4" && name != "HOSTNAME" && name != "OSTYPE" && name != "COMP_WORDBREAKS" &&
                     globalFrame.cells.find(name) !is null) continue;
             auto cell = new Cell(value);
             cell.exported = true;
@@ -914,17 +937,31 @@ class Memory {
     // core/state.py:MutableOpts.SetOldOption updates the existing cell,
     // preserving its export flag, inherited entries and option order.
     void setOldOption(string name, bool enabled) {
+        options.setOld(name, enabled);
+        updateShellOpts(name, enabled);
+    }
+
+    // shopt also accepts individual set -o flags. Keep temporary option
+    // overlays local and leave group changes to their own defaults.
+    void setShopt(string name, bool enabled) {
+        options.set(name, enabled);
+        if (ShellOptions.isGroup(name)) return;
+        auto spec = ShellOptions.spec(ShellOptions.number(name, true));
+        if (spec.builtin == "set") updateShellOpts(name, enabled);
+    }
+
+    private void updateShellOpts(string name, bool enabled) {
         import std.algorithm : canFind, filter;
         import std.array : split, join, array;
-        options.setOld(name, enabled);
-        if (options.get("no_init_globals")) return;
+        if (options.get("no_init_globals") || options.getBase(name) != enabled) return;
         auto cell = globalFrame.cells.get("SHELLOPTS");
         if (cell is null || cell.value.kind != ValueKind.stringValue) return;
         auto text = cell.value.stringValue;
+        auto names = text.split(":");
         if (enabled) {
-            if (!text.canFind(name)) cell.store(Value.str(text.length ? text ~ ":" ~ name : name));
-        } else if (text.canFind(name)) {
-            cell.store(Value.str(text.split(":").filter!(n => n != name).array.join(":")));
+            if (!names.canFind(name)) cell.store(Value.str(text.length ? text ~ ":" ~ name : name));
+        } else if (names.canFind(name)) {
+            cell.store(Value.str(names.filter!(n => n != name).array.join(":")));
         }
     }
 

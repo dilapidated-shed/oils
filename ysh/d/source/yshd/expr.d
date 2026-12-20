@@ -515,6 +515,13 @@ private class ShellArrayExpr : Expr {
     }
 }
 
+// Check the stream value, not the spelling of the expression. An ordinary
+// object may have a property called stdin, and a saved alias may have any name.
+private Value checkedLookup(Value result, Memory mem) {
+    if (result.kind == ValueKind.stdinValue) mem.requireImpure("Standard input references");
+    return result;
+}
+
 private class VariableExpr : Expr {
     private string name_;
 
@@ -525,7 +532,7 @@ private class VariableExpr : Expr {
     override Value eval(Memory mem) {
         if (mem.getCell(name_) is null && builtinFunctionName(name_))
             return Value.builtin(new YshNativeFunction(name_));
-        return mem.get(name_);
+        return checkedLookup(mem.get(name_), mem);
     }
 
     Value evalLeft(Memory mem, AssignmentScope assignmentScope) {
@@ -771,7 +778,7 @@ private class SubscriptExpr : Expr {
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
         auto index = index_.eval(mem);
-        return subscriptGet(object, index, mem);
+        return checkedLookup(subscriptGet(object, index, mem), mem);
     }
 }
 
@@ -786,10 +793,11 @@ private class AttributeExpr : Expr {
 
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
-        if (object.kind == ValueKind.objectValue) return objectAttribute(object, name_, false);
+        if (object.kind == ValueKind.objectValue)
+            return checkedLookup(objectAttribute(object, name_, false), mem);
         if (object.kind == ValueKind.dict) {
             auto found = object.dictValue.find(name_);
-            if (found !is null) return *found;
+            if (found !is null) return checkedLookup(*found, mem);
             throw new YshError(format("Dict key not found: '%s'", name_));
         }
         if (valueMethodExists(object.kind, name_, false))
@@ -843,10 +851,12 @@ class ParsedArguments {
             } else if (argument.named) {
                 if (value.kind != ValueKind.dict)
                     throw new YshTypeError("named " ~ argument.spread ~ " spread requires Dict");
-                foreach (key, item; value.dictValue) result.named.set(key, item);
+                foreach (key, item; value.dictValue) result.named.set(key, checkedLookup(item, mem));
             } else {
                 if (value.kind != ValueKind.list)
                     throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
+                if (mem.pureEvaluation)
+                    foreach (item; value.listValue.items) checkedLookup(item, mem);
                 result.positional ~= value.listValue.items;
             }
         }
@@ -939,8 +949,9 @@ private Value callBuiltinFunction(string name, Value[] arguments,
         if (arguments.length != 2 || arguments[0].kind != ValueKind.commandValue ||
                 arguments[1].kind != ValueKind.frameValue)
             throw new YshTypeError("bindFrame() expects Command and Frame");
-        // The reference validates the operands but does not yet bind a fragment.
-        return Value.nullValue();
+        import yshd.program : YshCommand;
+        auto command = cast(YshCommand)arguments[0].callableValue;
+        return Value.closure(ValueKind.commandValue, command.bindFrame(arguments[1].frameValue));
     }
 
     switch (name) {
@@ -1075,7 +1086,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
             ? arguments[0].dictValue.find(arguments[1].stringValue)
             : arguments[0].objectValue.properties.find(arguments[1].stringValue);
         if (found !is null) {
-            return *found;
+            return checkedLookup(*found, mem);
         }
         return arguments.length == 3 ? arguments[2] : Value.nullValue();
 
@@ -1084,7 +1095,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
                 arguments[0].kind != ValueKind.stringValue) {
             throw new YshTypeError(name ~ "() expects one Str argument");
         }
-        return mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet");
+        return checkedLookup(mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet"), mem);
 
     case "setVar":
         if (arguments.length != 2 || arguments[0].kind != ValueKind.stringValue)
@@ -1613,7 +1624,8 @@ private Value callValueMethod(Value receiver, string name,
                     list.items.length == 0) {
                 throw new YshTypeError("pop() expects a non-empty List");
             }
-            auto result = list.items[$ - 1];
+            // Reject a forbidden result before removing the caller's item.
+            auto result = checkedLookup(list.items[$ - 1], mem);
             list.items = list.items[0 .. $ - 1];
             return result;
         }
@@ -1827,6 +1839,9 @@ private class YshNativeFunction {
     string name;
     this(string name) { this.name = name; }
     Value invoke(Value[] arguments, YshDict named, Memory mem, SourcePosition position) {
+        // Check the actual builtin at invocation so binding or passing
+        // a method before evalExpr cannot bypass the pure evaluator.
+        if (name.startsWith("vm.")) mem.requireImpure("VM inspection operations");
         if (name == "vm.getFrame") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
                     arguments[1].kind != ValueKind.integer || (named !is null && named.length))
@@ -1985,6 +2000,13 @@ private bool isFunction(Value value) {
 
 private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
         SourcePosition position = SourcePosition.init) {
+    // Check each call result, including intermediate values in a composition.
+    // A bound Dict.get, for example, never goes through AttributeExpr again.
+    return checkedLookup(dispatchFunction(callee, arguments, named, mem, position), mem);
+}
+
+private Value dispatchFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
+        SourcePosition position) {
     if (!isFunction(callee)) throw new YshTypeError("YSH expression call requires Func");
     if (auto userFunction = cast(YshFunction)callee.callableValue) {
         auto debugSite = DebugScope(mem, position);
@@ -2117,7 +2139,7 @@ private class CallExpr : Expr {
         // Resolve the callee before evaluating arguments, which may rebind it.
         if (builtinName.length) {
             auto args = arguments_.eval(mem);
-            return callBuiltinFunction(builtinName, args.positional, args.named, mem);
+            return checkedLookup(callBuiltinFunction(builtinName, args.positional, args.named, mem), mem);
         }
         auto callee = callee_.eval(mem);
         auto args = arguments_.eval(mem);

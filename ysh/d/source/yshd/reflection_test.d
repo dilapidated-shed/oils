@@ -11,6 +11,81 @@ version (unittest) {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         mem.options.set("ysh:all", true);
         executeProgram(`
+            var amount = 9
+            var saved = null
+            proc remember {
+                var amount = 41
+                setglobal saved = vm.getFrame(-1)
+            }
+            remember
+            var original = ^(var result = amount)
+            var bound = bindFrame(original, saved)
+            call io->eval(bindFrame(^(setvar amount += 1), saved))
+            assert [io->evalToDict(bound) === {result: 42}]
+            assert [io->evalToDict(original) === {result: 9}]
+            assert [io->evalToDict(bindFrame(bound, vm.getFrame(0))) === {result: 9}]
+            assert [dict(saved).amount === 42]
+            assert [amount === 9]
+            call io->eval(bound, in_captured_frame=true)
+            assert [dict(saved).result === 42]
+            assert [getVar('result') === null]
+            proc check-source (; ; ; block) {
+                var rebound = bindFrame(block, saved)
+                assert [block.sourceCode() !== null]
+                assert [rebound.sourceCode() === block.sourceCode()]
+            }
+            check-source { echo never-run }
+            try { call bindFrame(original, {}) }
+            assert [_error.code === 3]
+            try { call bindFrame(42, saved) }
+            assert [_error.code === 3]
+            try { call bindFrame(original) }
+            assert [_error.code === 3]
+        `, mem);
+        assert(mem.currentFrame is mem.globalFrame);
+        assert(mem.lastStatus == 0);
+    }
+
+    unittest {
+        // A rebound command can read a variable in a foreign frame without
+        // redirecting its setglobal into that frame's module.
+        import yshd.state : Frame;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        mem.options.set("ysh:all", true);
+        auto caller = mem.globalFrame;
+        auto library = new Frame();
+        mem.setActiveGlobalFrame(library);
+        executeProgram(`
+            var result = 0
+            var cmd = ^(setglobal result = input)
+            proc in-dir (; ; ; block) {
+                cd / (; ; block)
+                assert [result === 42]
+            }
+        `, mem);
+        auto cmd = mem.get("cmd");
+        auto forward = mem.get("in-dir");
+        mem.setActiveGlobalFrame(caller);
+        mem.declareLocal("cmd", cmd);
+        mem.declareLocal("in-dir", forward);
+        executeProgram(`
+            var input = 42
+            var result = 9
+            call io->eval(bindFrame(cmd, vm.getFrame(0)))
+            in-dir {
+                assert [PWD === '/']
+                setglobal result += 1
+            }
+            assert [result === 10]
+        `, mem);
+        assert(mem.globalFrame is caller && mem.currentFrame is caller);
+        assert(mem.lastStatus == 0);
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        mem.options.set("ysh:all", true);
+        executeProgram(`
             var saved = null
             proc make-frame {
                 var value = 41
