@@ -20,6 +20,11 @@ unsupported forms before publishing output. The acceptance suite covers
 only part of Grease, so passing all reference cases cannot establish a
 complete translation.
 
+The active `ysh-object` case 9 requires a type error for bracket assignment
+on a plain object, while Python currently accepts it. D retains this check.
+Use dot assignment for plain objects. For indexable objects D checks for
+`__index__` and writes the object's own slot without calling the getter.
+
 The December 10 [hosted full-suite run](https://github.com/dilapidated-shed/oils/actions/runs/48587603654)
 tested source `1db9fcb078de017c73e4bbf2b6d0abbdd7c08c22` on all 84 active YSH
 fixtures. Native D passed 1,097 of 1,163 assertions, including all 1,087 that

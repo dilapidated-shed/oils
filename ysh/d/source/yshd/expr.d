@@ -616,6 +616,15 @@ private long normalizeSliceBound(long bound, size_t length) {
     return result;
 }
 
+private Value requireIndexMethod(YshObject object) {
+    auto prototype = object.prototype;
+    auto method = prototype is null ? null : prototype.properties.find("__index__");
+    if (method !is null && (method.kind == ValueKind.functionValue ||
+            method.kind == ValueKind.builtinFunctionValue))
+        return *method;
+    throw new YshTypeError("Obj has no index method");
+}
+
 private Value subscriptGet(Value object, Value index, Memory mem) {
     final switch (object.kind) {
     case ValueKind.stringValue:
@@ -673,12 +682,7 @@ private Value subscriptGet(Value object, Value index, Memory mem) {
         return *found;
 
     case ValueKind.objectValue:
-        auto prototype = object.objectValue.prototype;
-        auto method = prototype is null ? null : prototype.properties.find("__index__");
-        if (method !is null && (method.kind == ValueKind.functionValue ||
-                method.kind == ValueKind.builtinFunctionValue))
-            return invokeFunction(*method, [object, index], null, mem);
-        throw new YshTypeError("Obj has no index method");
+        return invokeFunction(requireIndexMethod(object.objectValue), [object, index], null, mem);
 
     case ValueKind.nullValue:
     case ValueKind.boolean:
@@ -3339,6 +3343,9 @@ ResolvedPlace resolvePlace(string source, Memory mem,
         auto object = evalLeftObject(
             subscript.object_, mem, assignmentScope);
         auto index = subscript.index_.eval(mem);
+        // Ordinary objects require dot assignment (spec/ysh-object).
+        // Validate indexing without invoking a getter on the final slot.
+        if (object.kind == ValueKind.objectValue) requireIndexMethod(object.objectValue);
         return new ContainerResolvedPlace(object, index);
     }
 

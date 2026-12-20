@@ -103,6 +103,11 @@ version (unittest) {
     unittest {
         check(`
             var o = Object(null, {answer: 40})
+            try { setvar o['answer'] = 99 }
+            assert [3 === _error.code]
+            assert [40 === o.answer]
+            func getter(self, k) { return (self.answer) }
+            setvar o = Object(Object(null, {__index__: getter}), {answer: 40})
             var calls = 0
             func key() { setglobal calls += 1; return ('answer') }
             func change() { setglobal o.answer = 90; return (2) }
