@@ -5,6 +5,21 @@ the experimental operators, intentional pattern fixes and independent tests.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
+The [shared failure audit](qualification/active-shared-failures.tsv) records
+the 66 active cases missed by both interpreters at `41f6e233`. For 52 cases
+they emitted identical standard output and returned the same status. That
+comparison excludes standard error. The table is historical evidence and
+does not grant any exceptions to the test runner.
+
+The next changes cover default arguments and bound methods, triple-quoted
+strings, Unicode slices, shell arrays and variables, prompts, `bind`, `fc`,
+`kill`, and more of the token, syntax tree and rewrite interfaces. Interactive
+bindings require GNU Readline at runtime. `read --raw-line --j8` is an
+extension beyond the Python reference. Source rewriting still rejects
+unsupported forms before publishing output. The acceptance suite covers
+only part of Grease, so passing all reference cases cannot establish a
+complete translation.
+
 The December 10 [hosted full-suite run](https://github.com/dilapidated-shed/oils/actions/runs/48587603654)
 tested source `1db9fcb078de017c73e4bbf2b6d0abbdd7c08c22` on all 84 active YSH
 fixtures. Native D passed 1,097 of 1,163 assertions, including all 1,087 that

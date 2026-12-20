@@ -11,6 +11,7 @@ import yshd.traps : TrapState;
 import yshd.jobs : JobTable;
 import yshd.process : ProcessSubstitutionScope;
 import yshd.history : CommandHistory;
+import yshd.bind : ShellBindings;
 import yshd.trace : TraceState;
 import yshd.crash_dump : CrashDump;
 import yshd.command_lookup : SearchPath;
@@ -317,6 +318,7 @@ class Memory {
     private YshObject activeEnvironment;
     private Cell environmentCell;
     private CommandHistory commandHistory_;
+    ShellBindings bindings;
     TrapState traps;
     JobTable jobs;
     // A terminal-owning pipeline can run its last stage in this interpreter.
@@ -589,7 +591,15 @@ class Memory {
     }
     bool shellArgumentDefined(size_t index) { return shellArgumentDefined(BigInt(index)); }
     long rootPid;
-    long shellStartTime;
+    string lastArgument;
+    private long startMicroseconds;
+    @property long shellStartTime() const { return startMicroseconds / 1_000_000; }
+    private static long wallMicroseconds() {
+        import core.sys.posix.sys.time : timeval, gettimeofday;
+        timeval wall;
+        if (gettimeofday(&wall, null) != 0) throw new YshError("gettimeofday failed");
+        return cast(long)wall.tv_sec * 1_000_000 + wall.tv_usec;
+    }
     bool shellEnvironmentInitialized;
     long lastBackgroundPid = -1;
     bool isMain = true;
@@ -787,8 +797,7 @@ class Memory {
         workingDirectory = getcwd();
         import core.sys.posix.unistd : getpid;
         rootPid = getpid();
-        import core.stdc.time : time;
-        shellStartTime = time(null);
+        startMicroseconds = wallMicroseconds();
         directoryStack = new DirectoryStack();
         globalFrame = new Frame();
         currentFrame = globalFrame;
@@ -819,7 +828,19 @@ class Memory {
         environmentCell = new Cell(Value.object(activeEnvironment));
         globalFrame.cells.set("ENV", environmentCell);
         globalFrame.cells.set("ARGV", new Cell(Value.list([])));
-        // InitDefaultVars sets IFS even when no_init_globals is enabled.
+        // InitDefaultVars runs before the environment import for both applets.
+        import core.sys.posix.unistd : getuid, geteuid, getppid;
+        import core.sys.posix.sys.utsname : utsname, uname;
+        import std.conv : to;
+        import std.string : fromStringz, toLower;
+        utsname system;
+        if (uname(&system) != 0) throw new YshError("uname failed");
+        globalFrame.cells.set("UID", new Cell(Value.str(to!string(getuid()))));
+        globalFrame.cells.set("EUID", new Cell(Value.str(to!string(geteuid()))));
+        globalFrame.cells.set("PPID", new Cell(Value.str(to!string(getppid()))));
+        globalFrame.cells.set("HOSTNAME", new Cell(Value.str(system.nodename.ptr.fromStringz().idup)));
+        globalFrame.cells.set("OSTYPE", new Cell(Value.str(system.sysname.ptr.fromStringz().idup.toLower())));
+        globalFrame.cells.set("COMP_WORDBREAKS", new Cell(Value.str(" \t\n\"'><=;|&(:")));
         globalFrame.cells.set("IFS", new Cell(Value.str(" \t\n")));
         globalFrame.cells.set("OPTIND", new Cell(Value.str("1")));
         globalFrame.cells.set("PS4", new Cell(Value.str("${SHX_indent}${SHX_punct}${SHX_pid_str} ")));
@@ -859,12 +880,51 @@ class Memory {
         shellEnvironmentInitialized = true;
         if (options.get("no_init_globals")) return;
         foreach (name, value; baseEnvironment) {
-            // OSH inherits PS4. IFS, OPTIND and the state registers keep
-            // their shell-owned initialization.
-            if (name != "PS4" && globalFrame.cells.find(name) !is null) continue;
+            // CopyVarsFromEnv can override the host defaults. The shell's
+            // internal state and argument registers keep their own bindings.
+            if (name != "PS4" && name != "UID" && name != "EUID" && name != "PPID" &&
+                    name != "HOSTNAME" && name != "OSTYPE" && name != "COMP_WORDBREAKS" &&
+                    globalFrame.cells.find(name) !is null) continue;
             auto cell = new Cell(value);
             cell.exported = true;
             globalFrame.cells.set(name, cell);
+        }
+    }
+
+    private void initializeShellOptions() {
+        import std.algorithm : canFind;
+        import std.array : split, join;
+        auto cell = globalFrame.cells.get("SHELLOPTS");
+        if (cell !is null) {
+            auto names = cell.value.stringValue.split(":");
+            foreach (index; options.visible(true)) {
+                auto name = ShellOptions.spec(index).name;
+                if (names.canFind(name)) options.setOld(name, true);
+            }
+        } else {
+            string[] names;
+            foreach (index; options.visible(true))
+                if (options.get(index)) names ~= ShellOptions.spec(index).name;
+            cell = new Cell(Value.str(names.join(":")));
+            globalFrame.cells.set("SHELLOPTS", cell);
+        }
+        cell.readOnly = true;
+    }
+
+    // core/state.py:MutableOpts.SetOldOption updates the existing cell,
+    // preserving its export flag, inherited entries and option order.
+    void setOldOption(string name, bool enabled) {
+        import std.algorithm : canFind, filter;
+        import std.array : split, join, array;
+        options.setOld(name, enabled);
+        if (options.get("no_init_globals")) return;
+        auto cell = globalFrame.cells.get("SHELLOPTS");
+        if (cell is null || cell.value.kind != ValueKind.stringValue) return;
+        auto text = cell.value.stringValue;
+        if (enabled) {
+            if (!text.canFind(name)) cell.store(Value.str(text.length ? text ~ ":" ~ name : name));
+        } else if (text.canFind(name)) {
+            cell.store(Value.str(text.split(":").filter!(n => n != name).array.join(":")));
         }
     }
 
@@ -881,6 +941,7 @@ class Memory {
             else setGlobal("PATH", path);
         }
         if (options.get("no_init_globals")) return;
+        initializeShellOptions();
         import core.sys.posix.sys.stat : stat_t, stat;
         import std.string : toStringz;
         auto env = baseEnvironment;
@@ -892,6 +953,7 @@ class Memory {
                 workingDirectory = path;
         }
         setGlobal("PWD", Value.str(workingDirectory));
+        globalFrame.cells.get("PWD").exported = true;
         env.set("PWD", Value.str(workingDirectory));
         directoryStack.replace(workingDirectory);
     }
@@ -989,9 +1051,12 @@ class Memory {
 
     @property YshDict baseEnvironment() { return initialEnvironment; }
 
-    /// The fallback for shell words only sees inherited values. A YSH prefix
-    /// binding is a property of the scoped ENV Obj, not a shell variable.
-    Value* environmentBinding(string name) { return baseEnvironment.find(name); }
+    /// Before shell initialization, embedded evaluators can still read their
+    /// inherited environment. After startup, OSH has imported exported cells
+    /// (which can be unset) and YSH reads inherited values through ENV.
+    Value* environmentBinding(string name) {
+        return shellEnvironmentInitialized ? null : baseEnvironment.find(name);
+    }
 
     private void bindEnvironment() {
         // Modules share the ENV cell. Keep its identity as the object changes.
@@ -1159,6 +1224,8 @@ class Memory {
     }
 
     private Value lookupVariableValue(string name, bool dynamic, bool allowUndefined) {
+        if (name == "_") return Value.str(lastArgument);
+        if (name == "SECONDS") return Value.integer((wallMicroseconds() - startMicroseconds) / 1_000_000);
         if (isDebugShellArray(name)) return debugShellArray(name);
         if (name == "PIPESTATUS") {
             auto values = new YshDict();
@@ -1198,6 +1265,7 @@ class Memory {
     }
 
     Cell getShellCell(string name) {
+        if (name == "_" || name == "SECONDS") return new Cell(get(name), true);
         if (isDebugShellArray(name)) return new Cell(debugShellArray(name), true);
         Frame frame;
         auto cell = lookupLocalOrGlobal(name, frame, options.get("dynamic_scope"));
@@ -1353,7 +1421,7 @@ class Memory {
         currentFrame.cells.set(name, new Cell(value));
     }
 
-    void setShellVar(string name, Value value, bool markExported = false) {
+    void setShellVar(string name, Value value, bool markExported = false, bool indexed = false) {
         Frame targetFrame;
         string targetName;
         auto cell = getShellAssignmentCell(name, targetFrame, targetName);
@@ -1361,7 +1429,7 @@ class Memory {
             cell = new Cell(value);
             targetFrame.cells.set(targetName, cell);
         } else assignShellCell(name, cell, value, cell.nameRef);
-        if (markExported) setShellExport(cell, true);
+        if (markExported || (!indexed && cell.exported)) setShellExport(cell, true);
     }
 
     private static void assignShellCell(string name, Cell cell, Value value, bool nameRef) {
@@ -1371,7 +1439,7 @@ class Memory {
         cell.store(value);
     }
 
-    private void setShellExport(Cell cell, bool exported) {
+    package void setShellExport(Cell cell, bool exported) {
         cell.exported = exported;
         if (exported && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue &&
                 options.get("strict_array"))
@@ -1407,7 +1475,7 @@ class Memory {
         cell.nameRef = nameRef;
         if (readOnly) cell.readOnly = readOnly == '-';
         if (newCell) frame.cells.set(target, cell);
-        if (exported) setShellExport(cell, exported == '-');
+        if (exported || cell.exported) setShellExport(cell, !exported || exported == '-');
     }
 
     private Frame[] declarationFrames(DeclarationScope scope_) {

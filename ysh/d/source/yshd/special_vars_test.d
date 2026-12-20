@@ -1,0 +1,96 @@
+module yshd.special_vars_test;
+
+version (unittest) {
+    import core.sys.posix.unistd : getppid, getuid, geteuid;
+    import std.conv : to;
+    import std.exception : assertThrown;
+    import std.stdio : File;
+    import yshd.program : executeProgram;
+    import yshd.state : Memory;
+    import yshd.value : FatalRuntimeError, Value, ValueKind;
+
+    private Memory emptyEnvironment() {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        mem.baseEnvironment.clear();
+        return mem;
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        mem.baseEnvironment.set("_", Value.str("inherited"));
+        mem.initializeShellEnvironment();
+        assert(mem.wordVariable("_") == "");
+        executeProgram(`
+            set -u
+            x='two words'
+            : $x
+            declare copy=ignored
+            _=ignored
+            echo "${_}!"
+            : "$x"
+            echo "$_"
+            : before
+            ! echo "negated:$_"
+            : before
+            : first | echo "pipeline:$_"
+            ( : child )
+        `, mem);
+        mem.outputFile.rewind();
+        foreach (line; ["words!", "two words", "negated:", "pipeline:"])
+            assert(mem.outputFile.readln() == line ~ "\n");
+        assert(mem.get("_").stringValue == "pipeline:");
+        assert(mem.rawCell("_").value.stringValue == "ignored");
+        assert(mem.get("SECONDS").kind == ValueKind.integer);
+        assert(mem.get("SECONDS").integerValue >= 0);
+        assert(mem.rawCell("SECONDS") is null);
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        mem.initializeShellEnvironment();
+        mem.initializeDirectory();
+        assert(mem.get("UID").stringValue == to!string(getuid()));
+        assert(mem.get("EUID").stringValue == to!string(geteuid()));
+        assert(mem.get("PPID").stringValue == to!string(getppid()));
+        assert(mem.get("HOSTNAME").stringValue.length);
+        assert(mem.get("OSTYPE").stringValue.length);
+        assert(mem.get("COMP_WORDBREAKS").stringValue == " \t\n\"'><=;|&(:");
+        assert(mem.getCell("PWD").exported);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall");
+        assert(mem.getCell("SHELLOPTS").readOnly && !mem.getCell("SHELLOPTS").exported);
+        executeProgram("set -u; set -o pipefail; set +u", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
+        assertThrown!FatalRuntimeError(executeProgram("SHELLOPTS=x", mem));
+    }
+
+    unittest {
+        foreach (ysh; [false, true]) {
+            auto mem = emptyEnvironment();
+            auto host = mem.wordVariable("HOSTNAME");
+            mem.options.set("ysh:all", ysh);
+            mem.baseEnvironment.set("HOSTNAME", Value.str("inherited"));
+            mem.baseEnvironment.set("SHELLOPTS", Value.str("custom:nounset"));
+            mem.baseEnvironment.set("INHERITED", Value.str("original"));
+            mem.initializeShellEnvironment();
+            mem.initializeDirectory();
+            if (ysh) {
+                assert(mem.getCell("SHELLOPTS") is null);
+                assert(mem.getCell("PWD") is null);
+                assert(mem.wordVariable("HOSTNAME") == host);
+                executeProgram(`echo "${INHERITED-unset} $[ENV.INHERITED]"`, mem);
+                mem.outputFile.rewind();
+                assert(mem.outputFile.readln() == "unset original\n");
+            } else {
+                assert(mem.wordVariable("HOSTNAME") == "inherited");
+                assert(mem.nounset);
+                executeProgram(`echo "$INHERITED"; unset INHERITED; echo "${INHERITED-unset}"`, mem);
+                mem.outputFile.rewind();
+                assert(mem.outputFile.readln() == "original\n");
+                assert(mem.outputFile.readln() == "unset\n");
+                executeProgram("set +u; set -o pipefail", mem);
+                assert(mem.getCell("SHELLOPTS").exported);
+                assert(mem.wordVariable("SHELLOPTS") == "custom:pipefail");
+            }
+        }
+    }
+}

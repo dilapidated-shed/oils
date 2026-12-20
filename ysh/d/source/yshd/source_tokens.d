@@ -3,14 +3,14 @@ module yshd.source_tokens;
 import std.algorithm : sort;
 import std.array : appender;
 import std.format : format;
-import std.string : indexOf, startsWith;
+import std.string : indexOf, lastIndexOf, startsWith;
 
 import yshd.braces : BraceWordPart;
 import yshd.expr : ParseError, expressionOperatorId, syntaxExpressionAtomId;
-import yshd.lexer : Lexer, Token, TokenKind, characterId;
+import yshd.lexer : Lexer, Token, TokenKind, TripleQuoteMargins, characterId;
 import yshd.options : ShellOptions;
 import yshd.pretty : formatSyntaxTree;
-import yshd.syntax_tree : SyntaxField, SyntaxNode, literalId;
+import yshd.syntax_tree : SyntaxField, SyntaxNode, literalId, singleQuoteId;
 
 struct SourceTokenReport {
     string output;
@@ -28,6 +28,9 @@ private struct SourceSpan {
     BraceWordPart[] parts;
     string kind;
     bool expression;
+    bool document;
+    bool quoted;
+    bool stripTabs;
 }
 
 private struct MaskedSource {
@@ -56,6 +59,7 @@ package final class SourceTokenTape {
     private ShellOptions options_;
     private SourceSpan[] spans_;
     private MaskedSource[] maskedSources_;
+    private MaskedSource[] fragments_;
 
     this(string source, ShellOptions options) {
         source_ = source;
@@ -74,11 +78,29 @@ package final class SourceTokenTape {
             auto start = cast(size_t)(fragment.ptr - mapping.parsed.ptr);
             return mapping.original[start .. start + fragment.length];
         }
+        foreach_reverse (mapping; fragments_) {
+            if (!isSlice(fragment, mapping.parsed)) continue;
+            auto start = cast(size_t)(fragment.ptr - mapping.parsed.ptr);
+            return mapping.original[start .. start + fragment.length];
+        }
         return null;
     }
 
     bool contains(string fragment) const {
         return originalBytes(fragment).ptr !is null;
+    }
+
+    // A pipeline stage can be assembled from a header and several
+    // noncontiguous here-documents. Each emitted token must still map
+    // entirely into one physical slice.
+    bool containsStart(string fragment) const {
+        return fragment.length && contains(fragment[0 .. 1]);
+    }
+
+    void recordFragment(string copy, string original) {
+        auto mapped = originalBytes(original);
+        if (mapped.ptr is null || mapped != copy) unsupported(0);
+        fragments_ ~= MaskedSource(copy, mapped);
     }
 
     // Command parsing masks redirects with spaces. They occupy the same byte
@@ -114,6 +136,15 @@ package final class SourceTokenTape {
         auto start = offset(original);
         if (!kind.length || original != spelling) unsupported(start);
         spans_ ~= SourceSpan(start, start + original.length, null, kind);
+    }
+
+    // Deferred bodies have their own source spans. More than one header
+    // can precede the newline that starts the first body.
+    void hereDocument(string bytes, bool quoted, bool stripTabs) {
+        auto original = originalBytes(bytes);
+        if (!original.length || original != bytes) unsupported(0);
+        auto start = offset(original);
+        spans_ ~= SourceSpan(start, start + bytes.length, null, null, false, true, quoted, stripTabs);
     }
 
     private void unsupported(size_t offset) {
@@ -349,9 +380,7 @@ package final class SourceTokenTape {
     }
 
     private void expression(ref SourceToken[] output, string bytes) {
-        import yshd.program : commandFragmentClose, expressionExpectsAtomAfter, parseProgram;
-        import yshd.state : ReturnMode;
-        import yshd.lexer : HereDocumentPolicy;
+        import yshd.program : expressionExpectsAtomAfter;
         auto lexer = new Lexer(bytes, false, 0, false, options_);
         size_t cursor;
         bool atomExpected = true;
@@ -384,20 +413,14 @@ package final class SourceTokenTape {
                 cursor = lexer.offset;
                 id = raw == "$" ? "Left_DollarBracket" : "Left_AtBracket";
             } else if ((raw == "$" || raw == "@") && rest.startsWith("(")) {
-                if (raw == "$" && rest.startsWith("((")) unsupported(offset(raw));
-                // The command scanner handles quoted parentheses. Re-enter
-                // shell mode for its body without ever running the command.
-                const start = cursor + 1;
-                const end = commandFragmentClose(bytes, start, options_, null);
-                auto inner = bytes[start .. end];
-                auto child = new SourceTokenTape(inner, options_);
-                parseProgram(inner, ReturnMode.shell, options_, null, false, false, false,
-                    null, null, HereDocumentPolicy.disallow, null, null, null, null, child);
-                emit(output, raw == "$" ? "Left_DollarParen" : "Left_AtParen", bytes[item.offset .. start]);
-                child.appendTokens(output);
-                emit(output, "Eof_RParen", bytes[end .. end + 1]);
-                cursor = end + 1;
+                cursor = item.offset + commandSub(output, bytes[item.offset .. $]);
                 lexer.skipScalarExpansion(cursor);
+                atomExpected = false;
+                continue;
+            } else if ((raw == "$" || raw == "^") && rest.startsWith(`"`)) {
+                if (lexer.next().kind != TokenKind.doubleQuoted) unsupported(offset(raw));
+                cursor = lexer.offset;
+                quote(output, bytes[item.offset .. cursor], true, true);
                 atomExpected = false;
                 continue;
             } else if (eggex && raw == "%" && rest.length && nameStart(rest[0])) {
@@ -420,6 +443,32 @@ package final class SourceTokenTape {
         }
     }
 
+    // Re-enter the command parser for captures in words, quotes and
+    // expressions. A quoted ')' belongs to the child, not its parent.
+    private size_t commandSub(ref SourceToken[] output, string bytes) {
+        import yshd.program : commandFragmentClose, parseProgram;
+        import yshd.state : ReturnMode;
+        import yshd.lexer : HereDocumentPolicy;
+        if (bytes.startsWith("$((")) unsupported(offset(bytes));
+        string kind;
+        switch (bytes[0]) {
+        case '$': kind = "Left_DollarParen"; break;
+        case '@': kind = "Left_AtParen"; break;
+        case '<': kind = "Left_ProcSubIn"; break;
+        case '>': kind = "Left_ProcSubOut"; break;
+        default: unsupported(offset(bytes));
+        }
+        const end = commandFragmentClose(bytes, 2, options_, null);
+        auto inner = bytes[2 .. end];
+        auto child = new SourceTokenTape(inner, options_);
+        parseProgram(inner, ReturnMode.shell, options_, null, false, false, false,
+            null, null, HereDocumentPolicy.disallow, null, null, null, null, child);
+        emit(output, kind, bytes[0 .. 2]);
+        child.appendTokens(output);
+        emit(output, "Eof_RParen", bytes[end .. end + 1]);
+        return end + 1;
+    }
+
     private size_t expressionSub(ref SourceToken[] output, string bytes, bool quoted) {
         import yshd.program : ProgramParser;
         if (bytes[0] == '$' && options_ !is null && !options_.get("parse_ysh_expr_sub"))
@@ -434,6 +483,7 @@ package final class SourceTokenTape {
 
     private size_t variable(ref SourceToken[] output, string bytes, bool doubleQuoted = false) {
         assert(bytes[0] == '$');
+        if (bytes.startsWith("$(")) return commandSub(output, bytes);
         if (bytes.startsWith("$[")) return expressionSub(output, bytes, doubleQuoted);
         size_t size = 1;
         string kind = "Lit_Dollar";
@@ -487,16 +537,20 @@ package final class SourceTokenTape {
         const delimiter = doubleQuoted ? '"' : '\'';
         size_t opening = 1;
         bool j8Escapes;
+        char prefix = '\0';
         string kind;
         if (bytes[0] == delimiter)
             kind = doubleQuoted ? "Left_DoubleQuote" : "Left_SingleQuote";
         else if (doubleQuoted && bytes.startsWith("$\"")) {
             kind = "Left_DollarDoubleQuote";
             ++opening;
+        } else if (doubleQuoted && inExpression && bytes.startsWith(`^"`)) {
+            kind = "Left_CaretDoubleQuote";
+            ++opening;
         } else if (!doubleQuoted && bytes.length > 2 && bytes[1] == '\'' &&
                 "rub".indexOf(bytes[0]) >= 0) {
-            kind = bytes[0] == 'r' ? "Left_RSingleQuote" :
-                bytes[0] == 'u' ? "Left_USingleQuote" : "Left_BSingleQuote";
+            prefix = bytes[0];
+            kind = singleQuoteId(prefix, false);
             j8Escapes = bytes[0] != 'r';
             if (inExpression) ++opening;
             else {
@@ -504,17 +558,50 @@ package final class SourceTokenTape {
                 bytes = bytes[1 .. $];
             }
         } else unsupported(offset(bytes));
-        if (bytes.length < opening + 1 || bytes[$ - 1] != delimiter ||
-                (bytes.length >= opening + 5 && bytes[opening] == delimiter &&
-                    bytes[opening + 1] == delimiter))
-            unsupported(offset(bytes));
+        if (bytes.length < opening + 1 || bytes[$ - 1] != delimiter) unsupported(offset(bytes));
+        const right = doubleQuoted ? "Right_DoubleQuote" : "Right_SingleQuote";
+        const triple = bytes.length >= opening + 5 && bytes[opening] == delimiter &&
+            bytes[opening + 1] == delimiter;
+        const closing = triple ? 3 : 1;
+        if (triple) {
+            // A command-mode triple opener is three tokens, including the
+            // empty quoted word that caused the parser to change modes.
+            if (!inExpression) {
+                emit(output, kind, bytes[0 .. opening]);
+                emit(output, right, bytes[opening .. opening + 1]);
+                bytes = bytes[opening + 1 .. $];
+                opening = 1;
+            } else opening += 2;
+            if (doubleQuoted) {
+                if (kind == "Left_CaretDoubleQuote") unsupported(offset(bytes));
+                kind = inExpression && kind == "Left_DollarDoubleQuote" ?
+                    "Left_DollarTDoubleQuote" : "Left_TDoubleQuote";
+            } else kind = singleQuoteId(prefix, true);
+        }
         emit(output, kind, bytes[0 .. opening]);
-        auto body = bytes[opening .. $ - 1];
+        quoteBody(output, bytes[opening .. $ - closing], delimiter, triple, j8Escapes);
+        foreach (i; bytes.length - closing .. bytes.length) emit(output, right, bytes[i .. i + 1]);
+    }
+
+    private void quoteBody(ref SourceToken[] output, string bytes, char delimiter,
+            bool triple = false, bool j8Escapes = false, bool stripTabs = false) {
+        const doubleQuoted = delimiter == '"';
+        auto body = bytes;
+        auto start = output.length;
+        size_t[] lineStarts;
         while (body.length) {
+            const lineStart = body.ptr == bytes.ptr || bytes[body.ptr - bytes.ptr - 1] == '\n';
+            if (stripTabs && lineStart && body[0] == '\t') {
+                while (body.length && body[0] == '\t') body = body[1 .. $];
+                emit(output, "Lit_CharsWithoutPrefix", "");
+                if (!body.length) break;
+            }
             size_t size = 1;
-            kind = "Lit_Chars";
+            string kind = "Lit_Chars";
             auto ch = body[0];
-            if (j8Escapes && ch == '\\') {
+            if (ch == delimiter) {
+                kind = doubleQuoted ? "Right_DoubleQuote" : "Right_SingleQuote";
+            } else if (j8Escapes && ch == '\\') {
                 // The lexer already validated these escapes. Recover their
                 // exact spellings for the token tape without decoding again.
                 if (body.length < 2) unsupported(offset(body));
@@ -561,14 +648,50 @@ package final class SourceTokenTape {
                     break;
                 }
             } else {
-                while (size < body.length && body[size - 1] != '\n' &&
+                if (triple && lineStart && body.ptr != bytes.ptr)
+                    lineStarts ~= output.length;
+                while (size < body.length && body[size - 1] != '\n' && body[size] != delimiter &&
                         (!j8Escapes || body[size] != '\\') &&
                         (!doubleQuoted || "$`\\".indexOf(body[size]) < 0)) ++size;
             }
             emit(output, kind, body[0 .. size]);
             body = body[size .. $];
         }
-        emit(output, doubleQuoted ? "Right_DoubleQuote" : "Right_SingleQuote", bytes[$ - 1 .. $]);
+        // The tape retains the initial and final whitespace tokens even
+        // though the expression tree omits them. Don't touch tokens inside
+        // substitutions: their indentation belongs to their own parser.
+        if (triple && output.length > start + 1 && output[$ - 1].kind == "Lit_Chars") {
+            auto indent = TripleQuoteMargins(null, output[$ - 1].bytes, true).indent;
+            if (indent.length) foreach (index; lineStarts) {
+                if (index == output.length - 1 || !output[index].bytes.startsWith(indent)) continue;
+                output[index] = SourceToken("Lit_CharsWithoutPrefix", output[index].bytes[indent.length .. $]);
+            }
+        }
+    }
+
+    private void renderDocument(ref SourceToken[] output, SourceSpan span) {
+        auto bytes = source_[span.start .. span.end];
+        const beforeNewline = bytes.length - (bytes[$ - 1] == '\n');
+        const end = bytes[0 .. beforeNewline].lastIndexOf('\n') + 1;
+        auto body = bytes[0 .. end];
+        auto terminator = bytes[end .. $];
+        if (span.quoted) {
+            while (body.length) {
+                const next = body.indexOf('\n') + 1;
+                auto line = body[0 .. next];
+                if (span.stripTabs) while (line.startsWith("\t")) line = line[1 .. $];
+                emit(output, "Lit_CharsWithoutPrefix", "");
+                emit(output, "Lit_Chars", line);
+                body = body[next .. $];
+            }
+        } else {
+            // The expandable body has its own virtual lexer and EOF.
+            quoteBody(output, body, '"', false, false, span.stripTabs);
+            emit(output, "Eof_Real", "");
+        }
+        if (span.stripTabs) while (terminator.startsWith("\t")) terminator = terminator[1 .. $];
+        emit(output, "Lit_CharsWithoutPrefix", "");
+        emit(output, "Undefined_Tok", terminator);
     }
 
     private void renderWord(ref SourceToken[] output, SourceSpan word) {
@@ -621,11 +744,22 @@ package final class SourceTokenTape {
                 } else if (variable(output, part.source) != part.source.length) unsupported(start);
                 literalStart = past;
                 break;
-            case TokenKind.backtickSubstitution: case TokenKind.processSubIn: case TokenKind.processSubOut:
+            case TokenKind.processSubIn: case TokenKind.processSubOut:
+                literal(output, source_[literalStart .. start]);
+                if (commandSub(output, part.source) != part.source.length) unsupported(start);
+                literalStart = past;
+                break;
+            case TokenKind.backtickSubstitution:
             case TokenKind.extendedGlobOpen:
                 unsupported(start);
                 break;
             case TokenKind.at:
+                if (part.source.startsWith("@(")) {
+                    literal(output, source_[literalStart .. start]);
+                    if (commandSub(output, part.source) != part.source.length) unsupported(start);
+                    literalStart = past;
+                    break;
+                }
                 if (part.source.startsWith("@[")) {
                     literal(output, source_[literalStart .. start]);
                     expressionSub(output, part.source, false);
@@ -671,11 +805,12 @@ package final class SourceTokenTape {
         foreach (span; spans_) {
             if (span.start < cursor) unsupported(span.start);
             gap(tokens, source_[cursor .. span.start], state);
-            if (span.expression) expression(tokens, source_[span.start .. span.end]);
+            if (span.document) renderDocument(tokens, span);
+            else if (span.expression) expression(tokens, source_[span.start .. span.end]);
             else if (span.kind.length) emit(tokens, span.kind, source_[span.start .. span.end]);
             else renderWord(tokens, span);
             cursor = span.end;
-            state = GapState.afterWord;
+            state = span.document ? GapState.lineStart : GapState.afterWord;
         }
         gap(tokens, source_[cursor .. $], state);
         if (state == GapState.operand) unsupported(source_.length);
@@ -754,7 +889,9 @@ unittest {
         "   15 Op_Newline           '\\n'\n" ~
         "   16 Eof_Real             ''\n");
     assert(report.diagnostic == "(17 tokens)\n");
-    assertThrown!ParseError(sourceTokenReport("echo $(echo body)", options, label, false));
+    auto captured = sourceTokenReport("echo $(echo body)", options, label, false);
+    assert(captured.output.indexOf("Left_DollarParen") >= 0 && captured.output.indexOf("Eof_RParen") >= 0);
+    assertThrown!ParseError(sourceTokenReport("echo $(echo $((1 + 2)))", options, label, false));
     assertThrown!ParseError(sourceTokenReport("echo value ∧ # trailing", options, label, false));
     auto strict = new ShellOptions(true);
     assertThrown!ParseError(sourceTokenReport("echo 12\"value\"", strict, label, false));

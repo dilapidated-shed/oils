@@ -59,6 +59,20 @@ struct FunctionParameter {
     string defaultSource;
 }
 
+// A default belongs to its parameter even when a required parameter follows.
+// Null is a possible default, so keep presence separate from the value.
+private void evaluateTypedDefaults(FunctionParameter[] parameters, Memory mem,
+        const SpliceSyntax* spliceSyntax, ref Value[] values, ref bool[] present) {
+    foreach (parameter; parameters) {
+        bool supplied = parameter.defaultSource.length != 0;
+        auto value = supplied ? evaluate(parameter.defaultSource, mem, spliceSyntax) : Value.nullValue();
+        if (value.kind == ValueKind.list || value.kind == ValueKind.dict)
+            throw new YshTypeError("Default values can't be mutable");
+        values ~= value;
+        present ~= supplied;
+    }
+}
+
 struct ProcSignature {
     FunctionParameter[] positional;
     string restPositional;
@@ -131,54 +145,13 @@ class YshFunction {
         moduleFrame = definitionMemory.globalFrame;
         builtins = definitionMemory.builtins;
 
-        evaluateDefaults(parameters, definitionMemory, defaults, hasDefaults);
-        evaluateDefaults(namedParameters, definitionMemory,
+        evaluateTypedDefaults(parameters, definitionMemory, &spliceSyntax_, defaults, hasDefaults);
+        evaluateTypedDefaults(namedParameters, definitionMemory, &spliceSyntax_,
             namedDefaults, namedHasDefaults);
-    }
-
-    private void evaluateDefaults(FunctionParameter[] source,
-            Memory definitionMemory, ref Value[] values,
-            ref bool[] present) {
-        bool sawDefault;
-        foreach (parameter; source) {
-            if (parameter.defaultSource.length == 0) {
-                if (sawDefault) {
-                    throw new YshError(
-                        "required parameter follows a default parameter");
-                }
-                values ~= Value.nullValue();
-                present ~= false;
-                continue;
-            }
-
-            sawDefault = true;
-            auto value = evaluate(parameter.defaultSource, definitionMemory, &spliceSyntax_);
-            if (value.kind == ValueKind.list || value.kind == ValueKind.dict) {
-                throw new YshError("Default values can't be mutable");
-            }
-            values ~= value;
-            present ~= true;
-        }
-    }
-
-    private size_t positionalRequired() const {
-        size_t required;
-        foreach (hasDefault; hasDefaults) {
-            if (!hasDefault) {
-                ++required;
-            }
-        }
-        return required;
     }
 
     Value invoke(Value[] arguments, YshDict namedArguments = null,
             Memory callerMemory = null) {
-        auto required = positionalRequired();
-        if (arguments.length < required) {
-            throw new YshError(format(
-                "Func '%s' requires %s positional args, got %s",
-                name, required, arguments.length));
-        }
         if (restPositionalName.length == 0 &&
                 arguments.length > parameters.length) {
             if (!parameters.length)
@@ -204,6 +177,8 @@ class YshFunction {
         }
 
         foreach (index, parameter; parameters) {
+            if (index >= arguments.length && !hasDefaults[index])
+                throw new YshError(format("'%s' wasn't passed typed param '%s'", name, parameter.name));
             auto value = index < arguments.length
                 ? arguments[index]
                 : defaults[index];
@@ -336,9 +311,9 @@ class YshProc {
                 defaults ~= value;
                 hasDefaults ~= true;
             }
-            evaluateProcDefaults(signature.positional, definitionMemory,
+            evaluateTypedDefaults(signature.positional, definitionMemory, &spliceSyntax_,
                 positionalDefaults, positionalHasDefaults);
-            evaluateProcDefaults(signature.named, definitionMemory,
+            evaluateTypedDefaults(signature.named, definitionMemory, &spliceSyntax_,
                 namedDefaults, namedHasDefaults);
             if (signature.hasBlock && signature.block.defaultSource.length) {
                 blockDefault = evaluate(signature.block.defaultSource, definitionMemory, &spliceSyntax_);
@@ -346,18 +321,6 @@ class YshProc {
                 if (blockDefault.kind != ValueKind.nullValue && blockDefault.kind != ValueKind.commandValue)
                     throw new YshTypeError("Default value for block should be Command or Null");
             }
-        }
-    }
-
-    private void evaluateProcDefaults(FunctionParameter[] parameters,
-            Memory mem, ref Value[] values, ref bool[] present) {
-        foreach (parameter; parameters) {
-            bool supplied = parameter.defaultSource.length != 0;
-            auto value = supplied ? evaluate(parameter.defaultSource, mem, &spliceSyntax_) : Value.nullValue();
-            if (value.kind == ValueKind.list || value.kind == ValueKind.dict)
-                throw new YshError("Default values can't be mutable");
-            values ~= value;
-            present ~= supplied;
         }
     }
 

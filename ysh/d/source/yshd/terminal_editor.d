@@ -13,6 +13,7 @@ import std.string : fromStringz, indexOf, toStringz;
 
 import yshd.io_stream : StreamReadError;
 import yshd.traps : TrapState;
+import yshd.state : Memory;
 
 struct TerminalLine {
     string text;
@@ -32,9 +33,22 @@ private alias CompleteLine = string[] delegate(string, size_t);
 
 private TerminalEditor activeEditor;
 
+package Memory editingMemory() {
+    return activeEditor is null ? null : activeEditor.memory;
+}
+
+package void* openReadline() {
+    foreach (name; ["libreadline.so.8", "libreadline.so.7", "libreadline.so"]) {
+        auto library = dlopen(name.ptr, RTLD_NOW | RTLD_LOCAL);
+        if (library) return library;
+    }
+    return null;
+}
+
 /// GNU Readline owns terminal editing. CommandHistory owns the shell's entries,
 /// including persistence, expansion and changes made by the history builtin.
 final class TerminalEditor {
+    private Memory memory;
     private void* library;
     private InstallHandler installHandler;
     private ReadlineAction removeHandler, readCharacter, freeLineState, cleanupCallback;
@@ -62,14 +76,13 @@ final class TerminalEditor {
         return descriptor < FD_SETSIZE && isatty(descriptor) && isatty(output.fileno());
     }
 
-    static TerminalEditor open() {
+    static TerminalEditor open(Memory mem) {
         // Keep the D executable usable in batch mode and on hosts that lack
         // GNU Readline. An absent library leaves the plain interactive reader.
-        foreach (name; ["libreadline.so.8", "libreadline.so.7", "libreadline.so"]) {
-            auto library = dlopen(name.ptr, RTLD_NOW | RTLD_LOCAL);
-            if (library is null) continue;
+        if (auto library = openReadline()) {
             auto editor = new TerminalEditor;
             editor.library = library;
+            editor.memory = mem;
             if (editor.bind()) return editor;
             dlclose(library);
         }

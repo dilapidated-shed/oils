@@ -58,6 +58,31 @@ def main():
         b'for x; do :; done\nfor y in z; do echo "$y"; done\n',
         b'declare "$@"\nlocal foo="$@"\ntypeset foo="$x"\n',
         b'for ((i=0;i<1;++i)); do echo "$i"; done\n',
+        b'cat <<EOF\n\\$@ $@ \\`echo\\` \\\\ \\" \\n $* $#\nEOF\n',
+        b'cat <<EOF\nab\\\ncd $x\nEOF\n',
+        b'cat <<EOF\n${x:-\\$@} $(echo \\$@) \\$# $#\nEOF\n',
+        b'cat 3<<EOF\nhi $@\nEOF\n',
+        b'cat {fd}<<EOF\nhi $@\nEOF\n',
+        b'cat 3<<-EOF\n\thi $@\n\tEOF\n',
+        b'cat <in <<EOF\nfoo\nEOF\n',
+        b'cat >err 3<<EOF\n$@\nEOF\n',
+        b'try echo "$@"\n',
+        b'echo `echo \\$a` `echo \\"foo\\"` `echo a\\ b`\n',
+        b'echo `echo \\`echo hi\\``\n',
+        b'x=~\nx=~alice\nx=~/hi\nx=~alice/bin\nx=foo:~bob/bin\nx=foo~bar\nx=a/b\nx=foo-bar\nx=a+b\nx=*.txt\nx=a=b\n',
+        b'x=~$y\nx=~/foo$y\nx=~:~other\nx=~:~b/~user\nx=~usr-1\nx=~usr_1\n',
+        b'x=@(a|b)\nx=a@(b|c)\nx=@(a|b)c\n',
+        b'a[1]="$@"\na[1]+=s\n',
+        b'declare -a x=(one "$@")\nlocal a=(x y)\ntypeset -A y=([hello]=world)\n',
+        b'declare -a a=("$@" b) b=(x y)\n',
+        b'x=one:two\nx=foo?bar\nx=foo%bar\nx=**\nx=*\nx=\'foo\'\nx=foo\nx=.a-2.1\n',
+        b'x=~for\nx=~9\nx=~0\nx=~12\nx=~123\nx=~...\nx=~a:~for\n',
+        b'x={a,b}\nx=/tmp/{a,b}\nx=hello*world\n',
+        b'echo `echo \\``\n',
+        b'x=<(echo hi)\n',
+        b'echo `echo "\\$@"` "`echo \\$@`"\n',
+        b'x=a[2]\nx=foo@@@a\nx=##\nx=#\nx=###\nx=####\nx=$\n',
+        b'echo $"$x" $"$@" $"abc $@" $"$#"\n',
     )
     ysh_sources = (
         b'proc p { echo "$@" }\nfunc f() { var x = 42; return (x) }\n',
@@ -67,6 +92,12 @@ def main():
         b'for x in (1 ..= 3) { echo "$x" }\nfor x in a b { echo "$x" }\n',
         b'echo "$@" (1)\necho "$@" -- { echo "$@" }\n',
         b'case (1) { (1) { echo "$@" } }\n',
+        b'try --allow-status-01 { echo "$@" }\n',
+        b'echo """$@""" """$x""" """${x}""" """$(echo x)""" """$#""" """$*"""\n',
+        b'echo $"""$@""" $"""$x""" $"""${x}""" $"""$(echo x)""" $"""$#""" $"""$*"""\n',
+        b'echo """\n  $@ $x\n  ${arg:-$@}\n  """\n',
+        b'echo """abc \\$@"""\n',
+        b'echo """$(echo foo) $@"""\n',
     )
     with tempfile.TemporaryDirectory() as work:
         osh = Path(work, "osh-d")
@@ -84,21 +115,31 @@ def main():
             assert old.stdout == new.stdout and old.stderr == new.stderr == b"", (source, old, new)
 
         script = Path(work, "program.sh")
-        script.write_bytes(b'touch unwanted; echo "$(touch unwanted)"\n')
-        for flags in ((str(script),), ("-c", script.read_text())):
-            old = observe(reference, work, b"", *flags)
-            new = observe(osh, work, b"", *flags)
-            assert old.returncode == new.returncode == 0, (old, new)
-            assert old.stdout == new.stdout and old.stderr == new.stderr == b"", (old, new)
-            assert not Path(work, "unwanted").exists()
+        scripts = (
+            b'touch unwanted; echo "$(touch unwanted)"\n',
+            b'cat >out 3<<EOF\n$(touch unwanted) $@\nEOF\n'
+            b'echo `touch unwanted`\n',
+        )
+        for source in scripts:
+            script.write_bytes(source)
+            for flags in ((str(script),), ("-c", script.read_text())):
+                old = observe(reference, work, b"", *flags)
+                new = observe(osh, work, b"", *flags)
+                assert old.returncode == new.returncode == 0, (old, new)
+                assert old.stdout == new.stdout and old.stderr == new.stderr == b"", (old, new)
+                assert not Path(work, "unwanted").exists()
+                assert not Path(work, "out").exists()
 
         for rejected in (b'echo earlier\nA=one cmd\n', b'echo earlier\nfor name; do echo "$name"; done\n',
                          b'echo `echo hi # final comment`\n',
+                         b'cat <<EOF >out\nhello\nEOF\n',
+                         b'cat <<A <<B\nfirst\nA\nsecond\nB\n',
+                         b'echo "$@"\ncat 3<<EOF\nunfinished\n',
                          b'echo earlier\ncat >out then-word\n', b'echo earlier\nif true; then\n'):
             result = observe(osh, work, rejected)
             assert result.returncode == 2 and not result.stdout and result.stderr, (rejected, result)
             assert not Path(work, "out").exists()
-    print(f"ysh-ify matched {len(sources) + len(ysh_sources) + 2} pairs without executing the source")
+    print(f"ysh-ify matched {len(sources) + len(ysh_sources) + 2 * len(scripts)} pairs without executing the source")
 
 
 if __name__ == "__main__":

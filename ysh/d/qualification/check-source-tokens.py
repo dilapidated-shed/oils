@@ -38,7 +38,22 @@ def validate(reference, native, directory, mode):
         ("redirects in pipeline", ("-c", "cat 2\\\n<file | echo {fd}>unwanted done"), b"", 0),
         ("combined output redirect", ("-c", "echo both &>>unwanted"), b"", 0),
         ("here string", ("-c", 'cat <<<"$word"'), b"", 0),
+        ("command substitution", ("-c", "echo first\necho $(touch unwanted)"), b"", 0),
+        ("redirect substitution", ("-c", "echo first\necho >$(touch unwanted)"), b"", 0),
+        ("nested substitution", ("-c", '''echo "a $(echo $(touch unwanted) | cat) b"'''), b"", 0),
+        ("process substitutions", ("-c", "echo <(touch unwanted) >(touch unwanted)"), b"", 0),
+        ("here document", ("-c", "echo first\ncat <<EOF\ncontent\nEOF\n"), b"", 0),
+        ("quoted document", ("-c", "cat <<-'A'\n\t$word\n\tA\n"), b"", 0),
+        ("pipeline documents", ("-c", "cat <<A | cat <<B\n$(touch unwanted)\nA\n$word\nB\n"), b"", 0),
+        ("empty document", ("-c", "cat 0<<EOF\nEOF\n"), b"", 0),
     ]
+    if mode == "ysh":
+        cases.extend([
+            ("splice", ("-c", "echo @(touch unwanted)"), b"", 0),
+            ("multiline words", ("-c", '''echo """\n  $name\n  $(touch unwanted)\n  """'''), b"", 0),
+            ("prefixed strings", ("-c", "echo r'''raw''' u'''\\u{3bc}''' b'''\\y61'''"), b"", 0),
+            ("multiline expressions", ("-c", '''var x = $"""\n  foo "$a"\n  $[1 + 2]\n  """'''), b"", 0),
+        ])
     for name, args, stdin, status in cases:
         expected = observe(reference, directory, *args, stdin=stdin)
         assert expected[0] == status, (mode, name, expected)
@@ -47,9 +62,7 @@ def validate(reference, native, directory, mode):
         assert not (directory / "unwanted").exists(), (mode, name)
 
     unsupported = (
-        "echo first\necho $(touch unwanted)",
-        "echo first\necho >$(touch unwanted)",
-        "echo first\ncat <<EOF\ncontent\nEOF\n",
+        "echo first\ncat <<EOF\n${x:-$(touch unwanted)}\nEOF\n",
     )
     for source in unsupported:
         expected = observe(reference, directory, "-c", source)

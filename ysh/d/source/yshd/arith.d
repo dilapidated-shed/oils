@@ -524,7 +524,7 @@ private struct Reference {
         if (array.kind == ValueKind.bashArrayValue && BigInt(key) < 0)
             throw new FatalRuntimeError("Invalid negative arithmetic array index");
         array.shellContainer.set(key, value);
-        mem.setShellVar(name, array);
+        mem.setShellVar(name, array, false, true);
     }
 }
 
@@ -577,12 +577,12 @@ private class ArithmeticContext {
         return eval(parsed);
     }
 
-    string indexKey(Node index, Value array) {
+    string indexKey(Node index, Value array, string site = null) {
         if (array.kind == ValueKind.bashAssocValue) {
             if (index.kind != Kind.word) throw new FatalRuntimeError("Assoc array keys must be quoted words or substitutions");
             return expandWord(index.text, mem, mem.options);
         }
-        return normalizeIndex(eval(index), array);
+        return normalizeIndex(eval(index), array, mem, site);
     }
 
     Reference place(Node node) {
@@ -611,7 +611,7 @@ private class ArithmeticContext {
             if (node.first.kind == Kind.variable) array = lookup(node.first.text, defined);
             else { array = Value.str(expandWord(node.first.text, mem, mem.options)); defined = true; }
             if (!defined) return number(Value.nullValue(), false);
-            auto key = indexKey(node.second, array);
+            auto key = indexKey(node.second, array, node.text);
             if (array.kind == ValueKind.stringValue) {
                 if (mem.options.get("strict_arith")) throw new FatalRuntimeError("Str can't be indexed in strict arithmetic");
                 return key == "0" ? number(array) : number(Value.nullValue(), false);
@@ -733,18 +733,28 @@ ShellArithmetic[2] parseShellArithmeticSlice(string source, ShellOptions options
     return result;
 }
 
-private string normalizeIndex(BigInt offset, Value array) {
+package BigInt shellArrayLength(YshDict elements) {
+    BigInt length;
+    foreach (key, unused; elements) {
+        auto candidate = BigInt(key) + 1;
+        if (candidate > length) length = candidate;
+    }
+    return length;
+}
+
+private string normalizeIndex(BigInt offset, Value array, Memory mem, string site) {
     if (offset < 0 && array.kind == ValueKind.bashArrayValue) {
-        BigInt length = 0;
-        foreach (key, unused; array.shellContainer) {
-            auto candidate = BigInt(key) + 1;
-            if (candidate > length) length = candidate;
+        auto length = shellArrayLength(array.shellContainer);
+        if (site.length && offset + length < 0) {
+            import yshd.source_report : formatSourceDiagnostic;
+            mem.diagnostic(formatSourceDiagnostic(mem.sourcePosition(site, 0, site.length),
+                "Index " ~ toDecimalString(offset) ~ " out of bounds for array of length " ~ toDecimalString(length)));
         }
         offset += length;
     }
     return toDecimalString(offset);
 }
 
-string evaluateShellIndex(string source, Value array, Memory mem) {
-    return normalizeIndex(evaluateShellArithmetic(source, mem), array);
+string evaluateShellIndex(string source, Value array, Memory mem, string site = null) {
+    return normalizeIndex(evaluateShellArithmetic(source, mem), array, mem, site);
 }
