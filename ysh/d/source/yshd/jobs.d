@@ -1,7 +1,6 @@
 module yshd.jobs;
 
-import std.conv : to;
-import std.string : startsWith;
+import std.conv : to, ConvException;
 import core.stdc.errno : errno, EINTR, ECHILD;
 import core.stdc.string : strerror;
 import core.sys.posix.sys.wait;
@@ -356,9 +355,12 @@ class JobTable {
                 }
                 return null;
             }
+            // Only % followed by decimal digits selects by number. A job
+            // name must not accidentally resolve to a signed job number.
+            foreach (c; word[1 .. $]) if (c < '0' || c > '9') return null;
             int id;
             try { id = to!int(word[1 .. $]); }
-            catch (Exception error) { return null; }
+            catch (ConvException error) { return null; }
             foreach (job; jobs) if (selectable(job, resumableOnly) && job.id == id) return job;
         } else {
             int pid;
@@ -387,7 +389,8 @@ class JobTable {
             foreach (word; ids) {
                 auto job = find(word);
                 if (job is null) {
-                    if (word.startsWith("%")) throw new UsageError("expected PID or jobspec, got '" ~ word ~ "'");
+                    // A jobspec can refer to a job already consumed by
+                    // wait. Only a non-job, non-PID operand is a usage error.
                     mem.errorFile.writeln("Job ", word, " wasn't found");
                     return 127;
                 }

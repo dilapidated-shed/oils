@@ -93,8 +93,19 @@ int runKill(string[] words, Memory mem, bool typed = false) {
     if (list) {
         if (index == words.length) {
             foreach (item; signalNames()) mem.outputFile.writef("%2d SIG%s\n", item.number, item.name);
-        } else foreach (word; words[index .. $]) mem.outputFile.writeln(translateSignal(word));
-        return 0;
+            return 0;
+        }
+        // Signal listing translates independent operands. Report every bad
+        // one, preserving valid results on either side and a failing status.
+        int status;
+        foreach (word; words[index .. $]) {
+            try { mem.outputFile.writeln(translateSignal(word)); }
+            catch (UsageError error) {
+                mem.diagnostic(error.msg);
+                status = 1;
+            }
+        }
+        return status;
     }
     auto number = hasNumber ? signalNumber(byNumber) : SIGTERM;
     if (hasName) number = signalNumber(byName);
@@ -125,6 +136,25 @@ unittest {
     assert(output.readln() == "EXIT\n");
     assert(output.readln() == to!string(SIGTERM) ~ "\n");
     assert(output.readln() == "TERM\n");
+}
+
+unittest {
+    import std.stdio : File;
+    foreach (flag; ["-l", "-L"]) {
+        auto output = File.tmpfile(), errors = File.tmpfile();
+        auto mem = new Memory(output, errors);
+        assert(runKill([flag, "TERM", "BAD", "0", "9999", "99999999999999999", "SIGTERM"], mem) == 1);
+        output.rewind();
+        errors.rewind();
+        assert(output.readln() == to!string(SIGTERM) ~ "\n");
+        assert(output.readln() == "EXIT\n");
+        assert(output.readln() == to!string(SIGTERM) ~ "\n");
+        assert(!output.readln().length);
+        assert(errors.readln() == "kill: got invalid signal name 'BAD'\n");
+        assert(errors.readln() == "kill: can't translate number '9999' to a name\n");
+        assert(errors.readln() == "kill: overflowing signal number 99999999999999999\n");
+        assert(!errors.readln().length);
+    }
 }
 
 version (Posix) unittest {
