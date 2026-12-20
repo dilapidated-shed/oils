@@ -1,0 +1,60 @@
+#!/usr/bin/env grease
+# Supplementary OSH observations. Keep the active YSH gates separate.
+set -eu -o pipefail
+var directory = $(dirname "$0")
+var root = $(realpath "$directory/../../..")
+cd "$root"
+var native = "$root/ysh/d/.build/ysh-d"
+test -x "$native"
+test -x "$root/bin/osh"
+mkdir -p "$root/ysh/d/.build/qualification"
+var output = $(mktemp -d "$root/ysh/d/.build/qualification/seven-osh.XXXXXX")
+echo "Evidence in $output"
+mkdir "$output/d"
+# Run separately under the same name. sh_spec applies OSH-specific
+# alternatives by label. The name also matters for vars-special case 17.
+ln -s "$native" "$output/d/osh"
+printf 'fixture\tcase\td\tpython\n' > "$output/paired.tsv"
+printf 'fixture\truntime\tharness_exit\n' > "$output/exits.tsv"
+
+proc observe (fixture, count) {
+  var expected = "$output/$fixture.indices"
+  seq 0 $[int(count) - 1] > "$expected"
+  for label in (['d', 'python']) {
+    var binary = "$output/d/osh"
+    if (label === 'python') { setvar binary = "$root/bin/osh" }
+    var stem = "$output/$label-$fixture"
+    var status = 0
+    if env PYTHONPATH=.:vendor python2.7 test/sh_spec.py -v --details --timeout=3 \
+        --tmp-env "$stem-tmp" --path-env "$root/spec/bin:$[ENV.PATH]" \
+        --env-pair LC_ALL=C.UTF-8 --env-pair "REPO_ROOT=$root" \
+        --env-pair "LIB_YSH=$root/stdlib/ysh" --env-pair LOCALE_ARCHIVE= \
+        --env-pair OILS_GC_ON_EXIT= --tsv-output "$stem.tsv" \
+        "spec/$fixture.test.sh" "$binary" > "$stem.log" 2>&1 {
+      setvar status = 0
+    } else { setvar status = $? }
+    printf '%s\t%s\t%d\n' "$fixture" "$label" "$status" >> "$output/exits.tsv"
+    # Retain failed cases, but refuse crashes, incomplete tables, unexpected
+    # labels, timeout verdicts and missing or reordered case numbers.
+    test "$status" -le 1
+    tail -n +2 "$stem.tsv" | cut -f 1 | diff -u "$expected" -
+    test "$(grep -Ec '^[0-9]+	osh	(pass|ok(-[0-9]+)?|FAIL)$' "$stem.tsv")" -eq "$count"
+    if test "$status" -eq 1 { grep -q '	FAIL$' "$stem.tsv" }
+    tail -n +2 "$stem.tsv" | cut -f 3 > "$stem.results"
+  }
+  paste "$expected" "$output/d-$fixture.results" "$output/python-$fixture.results" |
+    sed "s/^/$fixture	/" >> "$output/paired.tsv"
+}
+
+observe builtin-bind 9
+observe builtin-fc 14
+observe builtin-kill 20
+observe interactive 18
+observe array 78
+observe vars-special 42
+observe sh-options-bash 9
+test "$(wc -l < "$output/paired.tsv")" -eq 191
+printf 'source_revision\t%s\n' "$(git rev-parse HEAD)" > "$output/receipt.tsv"
+printf 'tracked_diff_sha256\t%s\n' "$(git diff HEAD --binary | sha256sum | cut -d ' ' -f 1)" >> "$output/receipt.tsv"
+sha256sum "$0" "$native" "$root/bin/osh" "$output/paired.tsv" "$output/exits.tsv" > "$output/sha256sums.txt"
+grep -E '^fixture|	FAIL' "$output/paired.tsv"
