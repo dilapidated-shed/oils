@@ -148,7 +148,15 @@ package final class SourceTokenTape {
         auto original = originalBytes(bytes);
         if (!original.length || original != bytes) unsupported(0);
         auto start = offset(original);
-        spans_ ~= SourceSpan(start, start + bytes.length, null, null, false, true, quoted, stripTabs, body);
+        auto end = start + original.length;
+        // Condition parsers trim the command slice. A here-doc terminator
+        // owns the rest of its physical line, including exactly one newline
+        // when present. Leave later blank lines to the command lexer.
+        if (original[$ - 1] != '\n') {
+            while (end < source_.length && " \t\r".indexOf(source_[end]) >= 0) ++end;
+            if (end < source_.length && source_[end] == '\n') ++end;
+        }
+        spans_ ~= SourceSpan(start, end, null, null, false, true, quoted, stripTabs, body);
     }
 
     private void unsupported(size_t offset) {
@@ -420,6 +428,8 @@ package final class SourceTokenTape {
 
     private void expression(ref SourceToken[] output, string bytes) {
         import yshd.program : expressionExpectsAtomAfter;
+        import yshd.expr : expressionAtomEnd;
+        import yshd.program : validateShellWords;
         auto lexer = new Lexer(bytes, false, 0, false, options_);
         size_t cursor;
         bool atomExpected = true;
@@ -430,6 +440,32 @@ package final class SourceTokenTape {
             if (item.kind == TokenKind.eof) break;
             cursor = lexer.offset;
             auto raw = bytes[item.offset .. cursor];
+            // The opening delimiter switches into shell word mode. Let the
+            // expression parser locate the closing delimiter, including
+            // pipes or parentheses inside quoted words and nested captures.
+            if (!eggex && ((raw == ":" && bytes[cursor .. $].startsWith("|")) ||
+                    (raw == "%" && bytes[cursor .. $].startsWith("(")))) {
+                const colon = raw == ":";
+                if (!atomExpected) {
+                    auto error = new ParseError("Syntax error in expression (near Id." ~
+                        (colon ? "Left_ColonPipe" : "Left_PercentParen") ~ ")");
+                    error.locate(source_, offset(raw), 2);
+                    throw error;
+                }
+                const end = item.offset + expressionAtomEnd(bytes[item.offset .. $], options_);
+                if (end < item.offset + 3 || end > bytes.length || bytes[end - 1] != (colon ? '|' : ')'))
+                    unsupported(offset(raw));
+                auto words = bytes[item.offset + 2 .. end - 1];
+                auto child = new SourceTokenTape(words, options_);
+                validateShellWords(words, options_, null, child);
+                emit(output, colon ? "Left_ColonPipe" : "Left_PercentParen", bytes[item.offset .. item.offset + 2]);
+                child.appendTokens(output);
+                emit(output, colon ? "Op_Pipe" : "Right_Initializer", bytes[end - 1 .. end]);
+                lexer.skipScalarExpansion(end);
+                cursor = end;
+                atomExpected = false;
+                continue;
+            }
             // After an operand, ^ is binary XOR even when the next
             // expression starts with an adjacent (, [ or double quote.
             const caretPrefix = atomExpected && raw == "^";
@@ -1411,6 +1447,14 @@ unittest {
         assert(patterns.indexOf(id) >= 0, patterns);
     assertThrown!ParseError(tokens("echo $(var x = 1)"));
     assert(tokens("echo $(var x = 1;)").count("Eof_RParen") == 1);
+    auto arrays = tokens(`var xs = [ :||, :| "a b" $(echo hi | cat) |, %(foo bar) ]`);
+    assert(arrays.count("Left_ColonPipe") == 2 && arrays.count("Op_Pipe") == 3);
+    assert(arrays.count("Left_PercentParen") == 1 && arrays.count("Right_Initializer") == 1);
+    assert(arrays.count("Eof_RParen") == 1);
+    assertThrown!ParseError(tokens("var x = 5%(1+1)"));
+    assert(tokens("var x = 5 % (1+1)").count("Arith_Percent") == 1);
+    auto lines = tokens("... echo\n  a b\n  ;");
+    assert(lines.count("Op_Newline") == 2 && lines.count("Lit_TDot") == 1 && lines.count("Op_Semi") == 1);
     auto lazyArgs = tokens(`if (x) { cmd [x === 1] { echo pre+(a|?(b|c)) } } else { echo other }`);
     assert(lazyArgs.count("Op_Pipe") == 2 && lazyArgs.count("Right_ExtGlob") == 2);
     assert(lazyArgs.count("Lit_LBrace") == 3 && lazyArgs.count("Lit_RBrace") == 3);
@@ -1467,6 +1511,28 @@ unittest {
     assertThrown!ParseError(tokens("echo first\ncat <<E\n${x:-$(" ~ capture ~ "}\nE\n"));
     assertThrown!ParseError(tokens("echo first\ncmd (^(echo bad)"));
     assert(!exists(sentinel));
+}
+
+unittest {
+    import yshd.program : sourceTokenReport;
+
+    foreach (strict; [false, true]) {
+        auto options = new ShellOptions(strict);
+        string tokens(string source) {
+            return sourceTokenReport(source, options, "[ -c flag ]", false).output;
+        }
+        auto condition = tokens("if ! cat <<'E'\nx\nE  \t\r\n\nthen echo y; fi\n");
+        assert(condition.indexOf(`   14 Undefined_Tok        'E  \t\r\n'
+   15 Op_Newline           '\n'
+   16 KW_Then              'then'`) >= 0, condition);
+        auto pipeline = tokens("while cat <<-A | cat <<B\n\tx\n\tA\ny\nB\ndo echo y; done\n");
+        assert(pipeline.indexOf(`   18 Undefined_Tok        'A\n'`) >= 0, pipeline);
+        assert(pipeline.indexOf(`   22 Undefined_Tok        'B\n'
+   23 KW_Do                'do'`) >= 0, pipeline);
+        auto finalLine = tokens("cat <<E\nx\nE");
+        assert(finalLine.indexOf(`    8 Undefined_Tok        'E'
+    9 Eof_Real             ''`) >= 0, finalLine);
+    }
 }
 
 unittest {

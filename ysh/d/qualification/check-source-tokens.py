@@ -65,6 +65,10 @@ def validate(reference, native, directory, mode):
         ("nested case", ("-c", 'case "$x" in\n (*) case "$y" in _|z*) echo other ;; esac ;;\nesac'), b"", 0),
         ("case subject", ("-c", 'case $(touch unwanted) in ("a b"|$(touch unwanted)) echo word ;; esac'), b"", 0),
         ("bare case", ("-c", "case x in x) touch unwanted ;; esac"), b"", 2 if mode == "ysh" else 0),
+        ("compact braces", ("-c", "echo {} after {}"), b"", 0),
+        ("trailing terminator spaces", ("-c", "if ! cat <<'E'\nx\nE  \t\r\n\nthen echo y; fi\n"), b"", 0),
+        ("adjacent loop documents", ("-c", "while cat <<-A | cat <<B\n\tx\n\tA\ny\nB\ndo echo y; done\n"), b"", 0),
+        ("last terminator", ("-c", "cat <<E\nx\nE"), b"", 0),
         ("negated capture", ("-c", "echo first\ncat <<EOF\n${x:-$(! touch unwanted)}\nEOF\n"), b"", 0),
         ("continued time keyword", ("-c", "time\\\n touch unwanted"), b"", 0),
         ("joined default", ("-c", 'cat <<EOF\n${x:-"$(touch unwanted)" but more}\nEOF\n'), b"", 2 if mode == "ysh" else 0),
@@ -79,6 +83,21 @@ def validate(reference, native, directory, mode):
         ])
     if mode == "ysh":
         cases.extend([
+            ("case in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; case (x) { (1) { echo done } })}\nEOF\n"), b"", 0),
+            ("word and expression arms", ("-c", "case (x) { (1) | (2) { touch unwanted } (else) { echo y } }"), b"", 0),
+            ("word arms", ("-c", "case (x) { a | b { touch unwanted } }"), b"", 0),
+            ("Eggex arm", ("-c", "case (x) { / d+ / { touch unwanted } }"), b"", 0),
+            ("word array", ("-c", "var x = :| a b \"c\" $d $(touch unwanted) /foo |; var y = %(a \"b\" c); var z = :||"), b"", 0),
+            ("multiline array", ("-c", "const x = :|\n  a\n  # notes\n  b\n|"), b"", 0),
+            ("nested capture array", ("-c", "var x = :| \"a b\" $(echo hi | cat) $d |"), b"", 0),
+            ("array in list", ("-c", "var xs = [ :|one two|, %(three) ]"), b"", 0),
+            ("remainder", ("-c", "var x = 6 % (1+1)"), b"", 0),
+            ("multiline command", ("-c", "... echo\n  a b\n  ;"), b"", 0),
+            ("attribute", ("-c", "Package { version = \"3.3\" }"), b"", 0),
+            ("bare lowercase attribute", ("-c", "haynode parent alice { age = 50 }"), b"", 2),
+            ("constant attribute", ("-c", "haynode parent alice { const age = 50 }"), b"", 0),
+            ("quoted prefix", ("-c", "echo \"foo\"*"), b"", 2),
+            ("quoted middle", ("-c", "echo x\"fo\"q"), b"", 2),
             ("procedure", ("-c", "proc walk (x) { for i, v in @xs { break 1 } }"), b"", 0),
             ("declaration in capture", ("-c", "echo $(var x = 1;)"), b"", 0),
             ("missing separator", ("-c", "echo $(var x = 1)"), b"", 2),
@@ -101,7 +120,7 @@ def validate(reference, native, directory, mode):
     unsupported = (
         "echo first\ncat <<EOF\n${x:-$(touch unwanted; x=(a b))}\nEOF\n",
         "echo first\ncat <<EOF\n${x:-$(touch unwanted; [[ -n $x ]])}\nEOF\n" if mode == "osh"
-        else "echo first\ncat <<EOF\n${x:-$(touch unwanted; case (x) { (1) { echo done } })}\nEOF\n",
+        else "echo first\ncat <<EOF\n${x:-$(touch unwanted; declare -a x=(a b))}\nEOF\n",
     )
     for source in unsupported:
         expected = observe(reference, directory, "-c", source)
