@@ -841,6 +841,26 @@ version (Posix) unittest {
         return result;
     }
 
+    // Check the commands actually run and recorded, independent of terminal
+    // echo. The history pre-lexer expands !! in double quotes, skips single
+    // quotes and never expands an inserted command a second time.
+    foreach (ysh; [false, true]) {
+        auto input = File.tmpfile();
+        input.write("echo 33\necho \"!!\"\necho '!!'\necho \"!!\"\n!99\n!2\n");
+        input.rewind();
+        auto mem = new Memory(input, File.tmpfile(), File.tmpfile());
+        mem.options = new ShellOptions(ysh);
+        mem.options.enableInteractive();
+        mem.baseEnvironment.set("PS1", Value.str(""));
+        assert(runInteractiveStdin(mem, false) == 0);
+        assert(contents(mem.outputFile) ==
+            "33\n! echo \"echo 33\"\n\necho 33\n!!\n" ~
+            "! echo \"echo '!!'\"\n\necho '!!'\nhistory: !99: not found\n" ~
+            "! echo \"echo 33\"\n\necho 33\n^D\n");
+        assert(mem.history.editorEntries() == [
+            "echo 33", `echo "echo 33"`, "echo '!!'", `echo "echo '!!'"`, `echo "echo 33"`]);
+    }
+
     // Grease parses |& but rejects it before executing any pipeline stage.
     foreach (negated; ["", "! "]) {
         auto output = File.tmpfile(), errors = File.tmpfile();
