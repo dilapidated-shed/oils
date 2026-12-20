@@ -1813,7 +1813,9 @@ class ProgramParser {
                 if (sourceRewrite_ !is null) rewriteWords ~= RewriteWord(source_[start .. end]);
                 if (historyTrail_ !is null) historyWords ~= historyWordSpan(start, end);
                 firstWord = false;
-            } else if (atTypedArguments()) {
+            } else if (!(firstWord && current_.kind == TokenKind.leftBracket) && atTypedArguments()) {
+                // A leading [ names a command. Only a following argument
+                // can start a lazy expression list such as assert [x > 0].
                 if (sourceRewrite_ !is null && parserOptions_ !is null && current_.kind == TokenKind.leftParen &&
                         !parserOptions_.get("parse_paren"))
                     sourceRewrite_.unsupported(source_, current_.offset, "typed command arguments in OSH mode");
