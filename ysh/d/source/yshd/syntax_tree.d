@@ -253,7 +253,19 @@ package SyntaxNode syntaxAnsiQuoted(string value) {
     ]);
 }
 
-private string parameterLiteralId(char ch, bool quoted) {
+package string extendedGlobId(char operation) {
+    switch (operation) {
+    case ',': return "ExtGlob_Comma";
+    case '@': return "ExtGlob_At";
+    case '*': return "ExtGlob_Star";
+    case '+': return "ExtGlob_Plus";
+    case '?': return "ExtGlob_QMark";
+    case '!': return "ExtGlob_Bang";
+    default: assert(0, "Unknown extended glob opener");
+    }
+}
+
+package string parameterLiteralId(char ch, bool quoted) {
     switch (ch) {
     case '/': return "Lit_Slash";
     case '#': return "Lit_Pound";
