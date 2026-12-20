@@ -131,14 +131,26 @@ bool evaluateUnaryTest(string op, string operand, Memory mem) {
     }
 }
 
+private auto modificationNanos(ref const stat_t info) {
+    // druntime exposes the fractional part under different names across POSIX targets.
+    static if (__traits(hasMember, stat_t, "st_mtim")) return info.st_mtim.tv_nsec;
+    else static if (__traits(hasMember, stat_t, "st_mtimensec")) return info.st_mtimensec;
+    else static if (__traits(hasMember, stat_t, "__st_mtimensec")) return info.__st_mtimensec;
+    else return 0;
+}
+
 bool evaluateFileComparison(string op, string left, string right) {
     stat_t a, b;
     bool hasA = left.indexOf('\0') < 0 && stat(left.toStringz(), &a) == 0;
     bool hasB = right.indexOf('\0') < 0 && stat(right.toStringz(), &b) == 0;
     if (op == "-ef") return hasA && hasB && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    // osh/bool_stat.py treats a missing path as the Unix epoch.
     auto first = hasA ? a.st_mtime : 0;
     auto second = hasB ? b.st_mtime : 0;
-    return op == "-nt" ? first > second : first < second;
+    if (first != second) return op == "-nt" ? first > second : first < second;
+    auto firstNanos = hasA ? modificationNanos(a) : 0;
+    auto secondNanos = hasB ? modificationNanos(b) : 0;
+    return op == "-nt" ? firstNanos > secondNanos : firstNanos < secondNanos;
 }
 
 private bool binary(string op, string left, string right) {
@@ -331,4 +343,61 @@ unittest {
     assert(output.readln() == "grouped\n");
     assert(output.readln() == "rejected=2\n");
     assert(output.readln() == "truth=0\n");
+}
+
+version (linux) unittest {
+    import core.sys.posix.fcntl : AT_FDCWD;
+    import core.sys.posix.time : timespec;
+    import core.sys.posix.unistd : getpid, link, symlink;
+    import std.file : mkdir, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.stdio : File;
+    import yshd.program : executeProgram;
+
+    auto dir = buildPath(tempDir(), "ysh-d-file-order-" ~ to!string(getpid()));
+    mkdir(dir);
+    scope(exit) rmdirRecurse(dir);
+    auto a = buildPath(dir, "a"), b = buildPath(dir, "b");
+    auto hard = buildPath(dir, "hard"), sym = buildPath(dir, "sym");
+    auto missing = buildPath(dir, "missing");
+    write(a, "");
+    write(b, "");
+    assert(link(a.toStringz(), hard.toStringz()) == 0);
+    assert(symlink(b.toStringz(), sym.toStringz()) == 0);
+
+    void stamp(string path, int seconds, int nanos) {
+        timespec[2] times;
+        times[0] = times[1] = timespec(seconds, nanos);
+        assert(utimensat(AT_FDCWD, path.toStringz(), times, 0) == 0);
+    }
+
+    // Adjacent nanoseconds also catch rounding through a floating-point timestamp.
+    stamp(a, 1_700_000_000, 123_456_789);
+    stamp(b, 1_700_000_000, 123_456_790);
+    auto mem = new Memory(File.tmpfile(), File.tmpfile());
+    assert(runTest(["test", b, "-nt", a], mem) == 0);
+    assert(runTest(["[", a, "-ot", b, "]"], mem) == 0);
+    assert(!evaluateFileComparison("-nt", a, b));
+    assert(!evaluateFileComparison("-ot", b, a));
+    mem.declareLocal("a", Value.str(a));
+    mem.declareLocal("b", Value.str(b));
+    executeProgram(`[[ "$b" -nt "$a" && "$a" -ot "$b" ]]`, mem);
+    assert(mem.lastStatus == 0);
+
+    assert(evaluateFileComparison("-ef", a, hard));
+    assert(evaluateFileComparison("-ot", hard, sym));
+    assert(!evaluateFileComparison("-nt", sym, b));
+    stamp(b, 1_700_000_000, 123_456_789);
+    assert(!evaluateFileComparison("-nt", a, b));
+    assert(!evaluateFileComparison("-ot", a, b));
+    assert(!evaluateFileComparison("-ef", a, b));
+    stamp(b, 1_700_000_001, 0);
+    assert(evaluateFileComparison("-nt", b, a));
+
+    stamp(a, 0, 0);
+    assert(!evaluateFileComparison("-nt", a, missing));
+    assert(!evaluateFileComparison("-ot", missing, a));
+    stamp(a, 0, 1);
+    assert(evaluateFileComparison("-nt", a, missing));
+    assert(evaluateFileComparison("-ot", missing, a));
 }
