@@ -64,6 +64,35 @@ version (unittest) {
     }
 
     unittest {
+        auto mem = emptyEnvironment();
+        foreach (name; ["UID", "EUID", "PPID"])
+            mem.baseEnvironment.set(name, Value.str("spoofed"));
+        mem.baseEnvironment.set("HOSTNAME", Value.str("custom-host"));
+        mem.baseEnvironment.set("OSTYPE", Value.str("custom-os"));
+        mem.initializeShellEnvironment();
+        assert(mem.wordVariable("UID") == to!string(getuid()));
+        assert(mem.wordVariable("EUID") == to!string(geteuid()));
+        assert(mem.wordVariable("PPID") == to!string(getppid()));
+        assert(mem.wordVariable("HOSTNAME") == "custom-host");
+        assert(mem.wordVariable("OSTYPE") == "custom-os");
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        auto source = "echo one\n" ~
+            "for (( i = 0; i < $LINENO; step_line=LINENO, i++ )); do\n" ~
+            "  echo $LINENO $i\n" ~
+            "  continue\n" ~
+            "done\n" ~
+            "echo $LINENO $step_line\n";
+        mem.registerSource(source, 1, "loop.sh", true);
+        executeProgram(source, mem);
+        mem.outputFile.rewind();
+        foreach (line; ["one\n", "3 0\n", "3 1\n", "6 2\n", ""])
+            assert(mem.outputFile.readln() == line);
+    }
+
+    unittest {
         foreach (ysh; [false, true]) {
             auto mem = emptyEnvironment();
             auto host = mem.wordVariable("HOSTNAME");

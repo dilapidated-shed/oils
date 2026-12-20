@@ -8035,6 +8035,8 @@ class ProgramParser {
         }
         if (syntaxOnly_) return;
         if (command.arithmeticInit !is null) {
+            auto header = mem.currentCommandLocation;
+            const headerLine = mem.currentLine;
             command.arithmeticInit.evaluate(mem);
             int bodyStatus;
             mem.enterLoop();
@@ -8046,6 +8048,10 @@ class ProgramParser {
                     if (control.shouldBreak) { bodyStatus = 0; break; }
                 }
                 bodyStatus = mem.lastStatus;
+                // Executing the body moves LINENO. Both the step and the
+                // next condition belong to the for header, even on continue.
+                mem.currentCommandLocation = header;
+                mem.currentLine = headerLine;
                 command.arithmeticStep.evaluate(mem);
             }
             mem.lastStatus = bodyStatus;

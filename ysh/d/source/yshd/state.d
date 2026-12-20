@@ -904,10 +904,9 @@ class Memory {
         shellEnvironmentInitialized = true;
         if (options.get("no_init_globals")) return;
         foreach (name, value; baseEnvironment) {
-            // CopyVarsFromEnv can override the host defaults. The shell's
-            // internal state and argument registers keep their own bindings.
-            if (name != "PS4" && name != "UID" && name != "EUID" && name != "PPID" &&
-                    name != "HOSTNAME" && name != "OSTYPE" && name != "COMP_WORDBREAKS" &&
+            // Only configurable defaults accept overrides. In particular,
+            // keep the process UID, EUID and PPID sampled at shell startup.
+            if (name != "PS4" && name != "HOSTNAME" && name != "OSTYPE" && name != "COMP_WORDBREAKS" &&
                     globalFrame.cells.find(name) !is null) continue;
             auto cell = new Cell(value);
             cell.exported = true;
