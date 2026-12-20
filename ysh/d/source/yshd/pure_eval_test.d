@@ -38,6 +38,30 @@ version (unittest) {
     }
 
     unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        mem.options.set("ysh:all", true);
+        executeProgram(`
+            var saved = [io.stdin]
+            var entries = {s: io.stdin, ordinary: 'ok'}
+            var lookup = entries=>get
+            func ignore(; s, ordinary) { return (0) }
+            assert [evalExpr(^[lookup('ordinary')]) === 'ok']
+        `, mem);
+        foreach (expression; ["entries=>get('s')", "lookup('s')", "'s' ▷ lookup ▷ type",
+                "(lookup ≫ type)('s')", "identity(...saved)", "type(...saved)",
+                "ignore(; ...entries)", "saved->pop()"]) {
+            executeProgram("try { call evalExpr(^[" ~ expression ~ "]) }\n" ~
+                "assert [_error.code === 5]\n", mem);
+            assert(!mem.pureEvaluation);
+        }
+        executeProgram(`
+            assert [type(lookup('s')) === 'Stdin']
+            assert [type(saved->pop()) === 'Stdin']
+            assert [len(saved) === 0]
+        `, mem);
+    }
+
+    unittest {
         auto directory = buildPath(tempDir(), "ysh-d-pure-eval-" ~ to!string(getpid()));
         mkdir(directory);
         scope (exit) rmdirRecurse(directory);

@@ -851,10 +851,12 @@ class ParsedArguments {
             } else if (argument.named) {
                 if (value.kind != ValueKind.dict)
                     throw new YshTypeError("named " ~ argument.spread ~ " spread requires Dict");
-                foreach (key, item; value.dictValue) result.named.set(key, item);
+                foreach (key, item; value.dictValue) result.named.set(key, checkedLookup(item, mem));
             } else {
                 if (value.kind != ValueKind.list)
                     throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
+                if (mem.pureEvaluation)
+                    foreach (item; value.listValue.items) checkedLookup(item, mem);
                 result.positional ~= value.listValue.items;
             }
         }
@@ -1622,7 +1624,8 @@ private Value callValueMethod(Value receiver, string name,
                     list.items.length == 0) {
                 throw new YshTypeError("pop() expects a non-empty List");
             }
-            auto result = list.items[$ - 1];
+            // Reject a forbidden result before removing the caller's item.
+            auto result = checkedLookup(list.items[$ - 1], mem);
             list.items = list.items[0 .. $ - 1];
             return result;
         }
@@ -1997,6 +2000,13 @@ private bool isFunction(Value value) {
 
 private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
         SourcePosition position = SourcePosition.init) {
+    // Check each call result, including intermediate values in a composition.
+    // A bound Dict.get, for example, never goes through AttributeExpr again.
+    return checkedLookup(dispatchFunction(callee, arguments, named, mem, position), mem);
+}
+
+private Value dispatchFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
+        SourcePosition position) {
     if (!isFunction(callee)) throw new YshTypeError("YSH expression call requires Func");
     if (auto userFunction = cast(YshFunction)callee.callableValue) {
         auto debugSite = DebugScope(mem, position);
@@ -2129,7 +2139,7 @@ private class CallExpr : Expr {
         // Resolve the callee before evaluating arguments, which may rebind it.
         if (builtinName.length) {
             auto args = arguments_.eval(mem);
-            return callBuiltinFunction(builtinName, args.positional, args.named, mem);
+            return checkedLookup(callBuiltinFunction(builtinName, args.positional, args.named, mem), mem);
         }
         auto callee = callee_.eval(mem);
         auto args = arguments_.eval(mem);
