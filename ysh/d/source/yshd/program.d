@@ -1583,6 +1583,7 @@ class ProgramParser {
                 if (sourceRewrite_ !is null) parseCommandWords();
                 else parseShellDeclare(null);
             } else if (current_.text == "typed") {
+                recordKeyword();
                 advance();
                 if (current_.kind != TokenKind.procKeyword) throw new ParseError("Expected proc after typed");
                 parseProc(null);
@@ -1825,7 +1826,7 @@ class ProgramParser {
                 if (current_.kind == TokenKind.leftBracket && !spaceBeforeArguments()) simpleSyntax = false;
                 parseCommandArguments(simpleSyntax ? &typedSyntax : null);
                 if (typedSyntax is null) simpleSyntax = false;
-            } else if (current_.kind == TokenKind.leftBrace) {
+            } else if (current_.kind == TokenKind.leftBrace && (hasTyped || !compactBraceArgument())) {
                 const opening = current_.offset;
                 if (parserOptions_ !is null && !parserOptions_.get("parse_brace")) {
                     if (sourceRewrite_ !is null)
@@ -2017,7 +2018,8 @@ class ProgramParser {
     }
 
     private static bool attributeCommandName(string name) {
-        if (name == "haynode") return true;
+        // Only mixed-case names beginning with a capital introduce
+        // attribute syntax. The lowercase haynode builtin uses const.
         if (!name.length || name[0] < 'A' || name[0] > 'Z') return false;
         foreach (character; name) if (character >= 'a' && character <= 'z') return true;
         return false;
@@ -2419,6 +2421,7 @@ class ProgramParser {
 
     private void parseNegatedCommand(Memory mem) {
         auto keyword = current_;
+        if (sourceTokenTape_ !is null) sourceTokenTape_.token(source_[keyword.offset .. keyword.offset + 1], "KW_Bang");
         advance();
         auto start = current_.offset;
         Token unsupported;
@@ -2435,7 +2438,8 @@ class ProgramParser {
                     }
                 } else syntaxCommands_ ~= syntaxOperators("command.Pipeline", [child], null, negated);
             }
-        } else parseProgram(command);
+        } else if (sourceTokenTape_ !is null) parseNestedProgram(command, attributeScope_, returnMode_);
+        else parseProgram(command);
         if (syntaxOnly_) return;
         if (unsupported.kind == TokenKind.pipeAmp) rejectPipeAmp(unsupported, start);
         mem.lastArgument = "";
@@ -2677,6 +2681,7 @@ class ProgramParser {
     /// list. Keep the raw source and pass its lexical mode with deferred bodies.
     private bool tryMultiline(Memory mem) {
         if (current_.kind != TokenKind.ellipsis || !completeCommandWord(source_, current_)) return false;
+        recordKeyword();
         auto start = current_.offset + current_.text.length;
         auto scanner = new CommandScanner(source_[start .. $], returnMode_, parserOptions_, true, false, 0,
             &spliceSyntax_, trackSyntaxCursor_ ? &scannedSyntax_ : null, start, documentPreview_, hereDocumentPolicy_);
@@ -2698,10 +2703,13 @@ class ProgramParser {
         if (retainSyntaxTree_) syntaxCommands_ ~= syntaxCommandList(parseSyntaxFragment(fragment, true));
         else if (historyTrail_ !is null) parseHistoryFragment(fragment, start, returnMode_, attributeScope_, true);
         else .parseProgram(fragment, returnMode_, parserOptions_, variableChecker_, attributeScope_, true, false,
-                &spliceSyntax_, documentPreview_, hereDocumentPolicy_, null, null, null, sourceRewrite_);
+                &spliceSyntax_, documentPreview_, hereDocumentPolicy_, null, null, null, sourceRewrite_, sourceTokenTape_);
         if (!syntaxOnly_) .executeProgram(fragment, mem, attributeScope_, true, null, false, &spliceSyntax_,
             false, hereDocumentPolicy_);
         moveTo(start + end);
+        // The semicolon may sit on its own line in this mode.
+        if (sourceTokenTape_ !is null && current_.kind == TokenKind.semicolon)
+            sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Op_Semi");
         return true;
     }
 
@@ -2914,6 +2922,7 @@ class ProgramParser {
     private bool tryTime(Memory mem) {
         auto keywordEnd = suppressInitialTimeKeyword_ ? 0 : timeKeywordEnd(source_, current_);
         if (!keywordEnd) return false;
+        recordKeyword();
         auto keyword = current_;
         // The reference consumes neither flags nor a following newline.
         while (current_.kind != TokenKind.eof && current_.offset < keywordEnd) advance();
@@ -2942,7 +2951,8 @@ class ProgramParser {
                 SyntaxField("keyword", SyntaxNode.token("KW_Time", source_[keyword.offset .. keywordEnd])),
                 SyntaxField("pipeline", child),
             ]);
-        } else parseProgram(pipeline);
+        } else if (sourceTokenTape_ !is null) parseNestedProgram(pipeline, attributeScope_, returnMode_);
+        else parseProgram(pipeline);
         if (!syntaxOnly_) {
             import yshd.timing : snapshotTimes, reportTiming;
             auto before = snapshotTimes();
@@ -3243,7 +3253,7 @@ class ProgramParser {
         size_t firstRewriteRedirect = size_t.max;
         size_t copiedThrough;
         bool rewriteSuffix = true;
-        HereDocument rewriteDocument;
+        HereDocument[] rewriteDocuments;
         void removeRedirect(size_t start, size_t end) {
             if (sourceRewrite_ !is null) {
                 if (firstRewriteRedirect == size_t.max) firstRewriteRedirect = start;
@@ -3302,11 +3312,7 @@ class ProgramParser {
             if (kind == TokenKind.shiftLeft) {
                 auto document = token.offset in scanner.documents();
                 if (document is null) throw new ParseError("expected here document");
-                if (sourceRewrite_ !is null) {
-                    if (rewriteDocument.endOffset)
-                        sourceRewrite_.unsupported(source_, statementStart + begin, "multiple here-documents");
-                    rewriteDocument = *document;
-                }
+                if (sourceRewrite_ !is null) rewriteDocuments ~= *document;
                 commandSource ~= source_[statementStart + copiedThrough .. statementStart + begin];
                 removeRedirect(begin, document.wordEnd);
                 copiedThrough = document.wordEnd;
@@ -3335,6 +3341,8 @@ class ProgramParser {
                     false, descriptorVariable);
                 continue;
             }
+            if (rewriteDocuments.length)
+                sourceRewrite_.unsupported(source_, statementStart, "a redirect after a here-document");
             auto operandStart = token.offset + token.text.length;
             // Keep the following source available to the command lexer: its
             // lookahead may encounter a later here-document on this header.
@@ -3403,12 +3411,12 @@ class ProgramParser {
             // original prefix still has its exact byte offsets.
             auto command = source_[statementStart .. statementStart + firstRewriteRedirect];
             if (command.strip().length) parseProgram(command);
-            if (rewriteDocument.endOffset) {
-                // ysh-ify visits redirects in order. After a document's
-                // body, another redirect would rewind the source cursor.
-                if (!redirects[$ - 1].hereDocument)
-                    sourceRewrite_.unsupported(source_, statementStart, "a redirect after a here-document");
-                rewriteHereDocument(statementStart, rewriteDocument);
+            if (rewriteDocuments.length) {
+                foreach (i, document; rewriteDocuments) {
+                    if (i && document.bodyStart != rewriteDocuments[i - 1].endOffset)
+                        sourceRewrite_.unsupported(source_, statementStart, "nonconsecutive here-document bodies");
+                    rewriteHereDocument(statementStart, document, i > 0);
+                }
             } else sourceRewrite_.reach(source_, redirects[$ - 1].operatorOffset);
             consumeStatement();
             return true;
@@ -3704,7 +3712,7 @@ class ProgramParser {
             if (!parts.length) sourceTokenTape_.token(source[wordStart .. document.wordEnd], null);
             else sourceTokenTape_.word(source[wordStart + parts[0].token.offset .. document.wordEnd], parts);
             sourceTokenTape_.hereDocument(source[document.bodyStart .. document.endOffset],
-                document.quoted, document.stripTabs);
+                document.quoted, document.stripTabs, document.body);
             if (!retainSyntaxTree_) return null;
         }
         auto delimiter = syntaxWord(parts, null, SyntaxTilde.literal);
@@ -3773,25 +3781,32 @@ class ProgramParser {
         return !text.length || text[0] == '#' && text.indexOf('\n') < 0;
     }
 
-    private void rewriteHereDocument(size_t statementStart, HereDocument document) {
-        auto operator = statementStart + document.operatorOffset;
+    private void rewriteHereDocument(size_t statementStart, HereDocument document, bool subsequent) {
         auto documentEnd = statementStart + document.endOffset;
         auto bodyStart = statementStart + document.bodyStart;
+        auto start = subsequent ? bodyStart : statementStart + document.operatorOffset;
+        auto wordEnd = statementStart + document.wordEnd;
         auto delimiter = documentEnd;
         if (delimiter > bodyStart && source_[delimiter - 1] == '\n') --delimiter;
         while (delimiter > bodyStart && source_[delimiter - 1] != '\n') --delimiter;
         auto quotes = document.quoted ? "'''" : "\"\"\"";
-        if (delimiter == bodyStart) {
-            sourceRewrite_.replace(source_, operator, documentEnd, "<<< " ~ quotes ~ quotes ~ "\n");
+        auto body = source_[bodyStart .. delimiter];
+        QuotedRewritePart[] parts;
+        if (!document.quoted)
+            evaluateDoubleQuoted(body, null, QuoteContext.hereDocument, null, &parts);
+        if (!body.length || !document.quoted && !sourceRewrite_.trimHereDocument(body, parts, document.stripTabs)) {
+            sourceRewrite_.replace(source_, start, documentEnd, "<<< " ~ quotes ~ quotes ~ "\n");
             return;
         }
-        sourceRewrite_.replace(source_, operator, statementStart + document.wordEnd, "<<< " ~ quotes);
+        // On subsequent redirects DoRedirect rewinds the cursor to just
+        // after the delimiter word. It copies the remaining header and all
+        // earlier bodies verbatim before rewriting this document's parts.
+        if (subsequent)
+            sourceRewrite_.replace(source_, start, start, "<<< " ~ quotes ~ source_[wordEnd .. bodyStart]);
+        else sourceRewrite_.replace(source_, start, wordEnd, "<<< " ~ quotes);
         if (!document.quoted) {
-            auto body = source_[bodyStart .. delimiter];
-            QuotedRewritePart[] parts;
-            evaluateDoubleQuoted(body, null, QuoteContext.hereDocument, null, &parts);
             auto rewritten = sourceRewrite_.rewriteInterior(body, parts,
-                (string capture) { return rewriteShellSource(capture, parserOptions_, true); });
+                (string capture) { return rewriteShellSource(capture, parserOptions_, true); }, true);
             sourceRewrite_.replace(source_, bodyStart, delimiter, rewritten);
         }
         sourceRewrite_.replace(source_, delimiter, documentEnd, quotes ~ "\n");
@@ -3889,11 +3904,20 @@ class ProgramParser {
         if (current_.kind != TokenKind.name) return false;
         auto next = lexer_.peek(&spliceSyntax_);
         if (next.kind != TokenKind.equal || next.offset <= current_.offset + current_.text.length) return false;
-        if (!attributeScope_) throw new ParseError("Unexpected = (Hint: use var/setvar, or quote it)");
+        if (!attributeScope_) {
+            auto error = new ParseError("Unexpected = (Hint: use var/setvar, or quote it)");
+            error.locate(source_, next.offset);
+            throw error;
+        }
+        const start = current_.offset;
         auto name = current_.text;
         advance();
         require(TokenKind.equal, "=");
         auto rhs = collectRhs();
+        // In an attribute block the name is a command word. The equals
+        // sign and the right-hand side are read in expression mode.
+        if (sourceTokenTape_ !is null)
+            sourceTokenTape_.expressionCommand(source_[start .. current_.offset], name, "Lit_Chars");
         if (retainSyntaxTree_) {
             auto expression = syntaxExpression(rhs);
             if (expression !is null) {
@@ -3911,11 +3935,13 @@ class ProgramParser {
         return true;
     }
 
-    private SyntaxNode parseTypeExpression(bool retainSyntax = false) {
+    private SyntaxNode parseTypeExpression(bool retainSyntax = false, bool parameter = false) {
         if (current_.kind != TokenKind.name) throw new ParseError("Expected a declaration type");
         auto name = current_.text;
-        advance();
+        if (parameter) advanceParameter();
+        else advance();
         auto arguments = current_.kind == TokenKind.leftBracket ? parseParameterTypeArguments(retainSyntax) : null;
+        if (parameter) skipParameterNewlines();
         return retainSyntax ? syntaxType(name, arguments) : null;
     }
 
@@ -4022,7 +4048,23 @@ class ProgramParser {
         return SyntaxNode.token(id, operation ~ "=");
     }
 
-    private bool scanShellFunction(out ShellFunctionDefinition definition, bool* readAhead = null) {
+    private void checkTokenBraceBody(string body) {
+        import std.string : stripRight;
+        auto content = new Lexer(body, true, 0, true, parserOptions_);
+        Token first;
+        do { first = content.next(); } while (first.kind == TokenKind.newline);
+        if (first.kind == TokenKind.eof || first.kind == TokenKind.semicolon)
+            throw new ParseError("Expected a command inside braces");
+        // Without parse_brace the closing brace is a reserved word.
+        // A shell command needs a separator before that word.
+        auto line = body.stripRight(" \t\r");
+        if (parserOptions_ !is null && !parserOptions_.get("parse_brace") &&
+                ";\n&".indexOf(line[$ - 1]) < 0)
+            throw new ParseError("Expected a separator before the closing brace");
+    }
+
+    private bool scanShellFunction(out ShellFunctionDefinition definition, bool* readAhead = null,
+            SourceTokenTape tape = null) {
         if (current_.kind != TokenKind.name && current_.kind != TokenKind.trueKeyword &&
                 current_.kind != TokenKind.falseKeyword) return false;
         bool explicitKeyword = current_.text == "function" && completeCommandWord(source_, current_);
@@ -4054,9 +4096,12 @@ class ProgramParser {
         }
         if (readAhead !is null) *readAhead = true;
         moveTo(end);
+        size_t leftParen, rightParen;
         if (current_.kind == TokenKind.leftParen) {
+            leftParen = current_.offset;
             advance();
             if (current_.kind != TokenKind.rightParen) return false;
+            rightParen = current_.offset;
             advance();
         } else if (!explicitKeyword) return false;
         while (current_.kind == TokenKind.newline) advance();
@@ -4065,9 +4110,26 @@ class ProgramParser {
             error.locate(source_, current_.offset);
             throw error;
         }
+        if (tape !is null && !completeCommandWord(source_, current_))
+            throw new ParseError("Expected a separate opening brace in a shell function");
         auto bodyStart = current_.offset;
         auto body = collectBlock();
         auto bodyEnd = lastBlockEnd_;
+        // Lookahead also visits ordinary calls. Publish spans only after
+        // the parser has confirmed a definition and its complete body.
+        if (tape !is null) {
+            checkTokenBraceBody(body);
+            if (explicitKeyword) tape.token(source_[0 .. "function".length], "KW_Function");
+            tape.token(name, literalId(name));
+            if (rightParen) {
+                tape.token(source_[leftParen .. leftParen + 1], "Op_LParen");
+                tape.token(source_[rightParen .. rightParen + 1], "Right_ShFunction");
+            }
+            if (!isRedirectOperator(current_.kind)) {
+                tape.token(source_[bodyStart .. bodyStart + 1], "Lit_LBrace");
+                tape.token(source_[bodyEnd - 1 .. bodyEnd], "Lit_RBrace");
+            }
+        }
         definition.documentation = blockDocumentation(source_[bodyStart + 1 .. bodyEnd - 1]);
         definition.nameOffset = start;
         definition.bodyOffset = bodyStart;
@@ -4089,7 +4151,13 @@ class ProgramParser {
             }
             auto suffix = commandFragment(suffixStart, 0, suffixEnd, scanner);
             auto group = source_[bodyStart .. bodyEnd];
-            body = group ~ " " ~ suffix;
+            if (tape !is null) {
+                // The nested redirect parser owns the braces and operands.
+                // Preserve original offsets instead of joining copied strings.
+                if (!source_[suffixStart .. $].startsWith(suffix))
+                    throw new ParseError("Token output is not yet translated for a deferred function redirect");
+                body = source_[bodyStart .. suffixStart + suffix.length];
+            } else body = group ~ " " ~ suffix;
             if (retainSyntaxTree_ && captureBoundaries_ !is null) {
                 captureBoundaries_.registerSyntaxCopy(body[0 .. group.length], group, 0);
                 captureBoundaries_.registerSyntaxCopy(body[group.length + 1 .. $], suffix, 0);
@@ -4116,7 +4184,7 @@ class ProgramParser {
             hereDocumentPolicy_, retainSyntaxTree_ ? captureBoundaries_ : null);
         parser.retainSyntaxTree_ = retainSyntaxTree_;
         ShellFunctionDefinition definition;
-        if (!parser.scanShellFunction(definition)) return false;
+        if (!parser.scanShellFunction(definition, null, sourceTokenTape_)) return false;
         if (sourceRewrite_ !is null) {
             if (definition.reflectionSource is null)
                 sourceRewrite_.unsupported(source_, start, "a redirected shell function");
@@ -4159,6 +4227,17 @@ class ProgramParser {
         return true;
     }
 
+    // A signature is an expression context until the matching ')'. Keep
+    // command newlines significant immediately after the closing delimiter.
+    private void skipParameterNewlines() {
+        while (current_.kind == TokenKind.newline) advance();
+    }
+
+    private void advanceParameter() {
+        advance();
+        skipParameterNewlines();
+    }
+
     private void parseFunction(Memory mem) {
         if (parserOptions_ !is null && !parserOptions_.get("parse_func")) {
             if (sourceRewrite_ !is null)
@@ -4175,6 +4254,7 @@ class ProgramParser {
         auto name = current_.text;
         advance();
         require(TokenKind.leftParen, "(");
+        skipParameterNewlines();
         FunctionParameter[] parameters;
         FunctionParameter[] namedParameters;
         string restPositionalName;
@@ -4189,19 +4269,19 @@ class ProgramParser {
                     throw new YshError("function signature has more than one named-parameter separator");
                 }
                 namedGroup = true;
-                advance();
+                advanceParameter();
                 continue;
             }
 
             if (current_.kind == TokenKind.ellipsis) {
-                advance();
+                advanceParameter();
                 if (current_.kind != TokenKind.name) {
                     throw new YshError(format(
                         "expected rest parameter name at byte %s", current_.offset));
                 }
                 auto restName = current_.text;
                 if (retainSyntaxTree_) syntaxRest[namedGroup] = syntaxParameter("RestParam", restName);
-                advance();
+                advanceParameter();
 
                 if (namedGroup) {
                     if (restNamedName.length != 0) {
@@ -4216,7 +4296,7 @@ class ProgramParser {
                 }
 
                 if (current_.kind == TokenKind.comma) {
-                    advance();
+                    advanceParameter();
                     if (current_.kind != TokenKind.semicolon &&
                             current_.kind != TokenKind.rightParen) {
                         throw new YshError(
@@ -4235,13 +4315,13 @@ class ProgramParser {
                     "expected parameter name at byte %s", current_.offset));
             }
             auto parameterName = current_.text;
-            advance();
-            auto type = current_.kind == TokenKind.name ? parseTypeExpression(retainSyntaxTree_) : null;
+            advanceParameter();
+            auto type = current_.kind == TokenKind.name ? parseTypeExpression(retainSyntaxTree_, true) : null;
             SyntaxNode defaultValue;
             string defaultSource;
 
             if (current_.kind == TokenKind.equal) {
-                advance();
+                advanceParameter();
                 defaultSource = collectParameterDefault();
                 if (defaultSource.length == 0) {
                     throw new YshError("expected parameter default expression");
@@ -4261,7 +4341,7 @@ class ProgramParser {
                     syntaxParameter("Param", parameterName, type, defaultValue);
 
             if (current_.kind == TokenKind.comma) {
-                advance();
+                advanceParameter();
                 continue;
             }
             if (current_.kind != TokenKind.semicolon &&
@@ -4274,6 +4354,8 @@ class ProgramParser {
         require(TokenKind.rightParen, ")");
         if (current_.kind == TokenKind.fatArrow) { advance(); parseTypeExpression(); }
         const opening = current_.offset;
+        if (sourceTokenTape_ !is null)
+            sourceTokenTape_.expressionCommand(source_[keyword.offset .. opening], keyword.text, "KW_Func");
         auto body = collectBlock(true);
         const bodyEnd = lastBlockEnd_ - 1;
 
@@ -4314,6 +4396,7 @@ class ProgramParser {
         variableChecker_.enter(DefinitionKind.procedure);
         scope (exit) variableChecker_.leave();
         const keyword = current_;
+        recordKeyword();
         advance(); // proc
 
         if (current_.kind == TokenKind.eof ||
@@ -4345,7 +4428,7 @@ class ProgramParser {
 
         if (current_.kind == TokenKind.leftParen) {
             openSignature = false;
-            advance();
+            advanceParameter();
             size_t group;
             FunctionParameter[][4] parameters;
             string[4] rest;
@@ -4353,40 +4436,41 @@ class ProgramParser {
             while (current_.kind != TokenKind.rightParen) {
                 if (current_.kind == TokenKind.semicolon) {
                     if (++group > 3) throw new ParseError("Too many proc parameter groups");
-                    advance();
+                    advanceParameter();
                     continue;
                 }
                 string parameterName;
                 if (current_.kind == TokenKind.ellipsis) {
                     if (group == 3) throw new ParseError("Rest param isn't allowed for blocks");
-                    advance();
+                    advanceParameter();
                     if (current_.kind != TokenKind.name) throw new ParseError("Expected proc rest parameter name");
                     parameterName = current_.text;
                     rest[group] = parameterName;
                     if (retainSyntaxTree_) syntaxRest[group] = syntaxParameter("RestParam", parameterName);
-                    advance();
-                    if (current_.kind == TokenKind.comma) advance();
+                    advanceParameter();
+                    if (current_.kind == TokenKind.comma) advanceParameter();
                     if (current_.kind != TokenKind.semicolon && current_.kind != TokenKind.rightParen)
                         throw new ParseError("Proc rest parameter must be last in its group");
                 } else {
                     if (current_.kind != TokenKind.name) throw new ParseError("Expected proc parameter name");
                     parameterName = current_.text;
-                    advance();
+                    advanceParameter();
                     SyntaxNode type, defaultValue;
                     if (current_.kind == TokenKind.name) {
                         auto typeName = current_.text;
-                        advance();
+                        advanceParameter();
                         bool parameterized = current_.kind == TokenKind.leftBracket;
                         if (group == 0 && (parameterized || (typeName != "Str" && typeName != "Ref")))
                             throw new ParseError("Word params may only have type Str or Ref");
                         if (group == 3 && (parameterized || typeName != "Command"))
                             throw new ParseError("Block param must have type Command");
                         auto arguments = parameterized ? parseParameterTypeArguments(retainSyntaxTree_) : null;
+                        skipParameterNewlines();
                         if (retainSyntaxTree_) type = syntaxType(typeName, arguments);
                     }
                     string defaultSource;
                     if (current_.kind == TokenKind.equal) {
-                        advance();
+                        advanceParameter();
                         defaultSource = collectParameterDefault();
                         if (!defaultSource.length) throw new ParseError("Expected proc parameter default expression");
                         if (retainSyntaxTree_)
@@ -4399,7 +4483,7 @@ class ProgramParser {
                             syntaxParameter("Param", parameterName, type, defaultValue);
                     if (group == 3 && parameters[group].length > 1)
                         throw new ParseError("Only one block param is allowed");
-                    if (current_.kind == TokenKind.comma) advance();
+                    if (current_.kind == TokenKind.comma) advanceParameter();
                     else if (current_.kind != TokenKind.semicolon && current_.kind != TokenKind.rightParen)
                         throw new ParseError("Expected comma or parameter-group separator");
                 }
@@ -4418,6 +4502,12 @@ class ProgramParser {
         }
 
         auto bodyStart = current_.offset;
+        if (sourceTokenTape_ !is null) {
+            // Only proc names use the shell lexer. Expression mode begins
+            // immediately after the name, even for an open signature.
+            sourceTokenTape_.token(name, syntaxProcName(name) ? "Lit_Chars" : null);
+            if (nameEnd < bodyStart) sourceTokenTape_.expressionSpan(source_[nameEnd .. bodyStart]);
+        }
         auto body = collectBlock();
         const bodyEnd = lastBlockEnd_;
         foreach (parameter; wordParameters) variableChecker_.declare(parameter.name);
@@ -4539,14 +4629,16 @@ class ProgramParser {
     private SyntaxNode[] parseParameterTypeArguments(bool retainSyntax = false) {
         SyntaxNode[] arguments;
         require(TokenKind.leftBracket, "[");
+        skipParameterNewlines();
         while (true) {
             if (current_.kind != TokenKind.name) throw new ParseError("Expected parameter type");
             auto name = current_.text;
-            advance();
+            advanceParameter();
             auto nested = current_.kind == TokenKind.leftBracket ? parseParameterTypeArguments(retainSyntax) : null;
+            skipParameterNewlines();
             if (retainSyntax) arguments ~= syntaxType(name, nested);
             if (current_.kind != TokenKind.comma) break;
-            advance();
+            advanceParameter();
         }
         require(TokenKind.rightBracket, "]");
         return arguments;
@@ -5306,7 +5398,7 @@ class ProgramParser {
                 argv ~= name ~ "=";
                 continue;
             }
-            if (current_.kind == TokenKind.leftBrace) {
+            if (current_.kind == TokenKind.leftBrace && (typedArguments !is null || !compactBraceArgument())) {
                 hasBlock = true;
                 blockOpen = current_.offset;
                 blockSource = collectBlock();
@@ -6886,11 +6978,17 @@ class ProgramParser {
 
     private void parseReturn(Memory mem) {
         auto keyword = current_;
+        recordKeyword();
         advance(); // return
         if (returnMode_ == ReturnMode.functionValue) {
             if (current_.kind != TokenKind.leftParen)
                 throw new ParseError("func return requires one typed argument in parentheses");
             auto start = current_.offset;
+            if (sourceTokenTape_ !is null) {
+                if (!spaceBeforeArguments()) throw new ParseError("Space required before (");
+                if (source_[start .. $].startsWith("(("))
+                    throw new ParseError("Shell-style returns not allowed here");
+            }
             size_t close;
             collectParenthesizedExpression(false, &close);
             SyntaxNode syntaxValue;
@@ -6919,9 +7017,14 @@ class ProgramParser {
     private void scanCase() {
         const previousMode = syntaxOnly_;
         auto rewrite = sourceRewrite_;
+        // This pass only locates a delimiter. Observe the actual arm
+        // parse once, when the surrounding scope has been installed.
+        auto tape = sourceTokenTape_;
+        sourceTokenTape_ = null;
         syntaxOnly_ = true;
         sourceRewrite_ = null;
         scope (exit) {
+            sourceTokenTape_ = tape;
             sourceRewrite_ = rewrite;
             syntaxOnly_ = previousMode;
         }
@@ -6935,6 +7038,11 @@ class ProgramParser {
         if (current_.kind != TokenKind.leftParen) {
             parseOldCase(mem, keyword, retain, checkBodies);
             return;
+        }
+        if (sourceTokenTape_ !is null) {
+            if (source_[current_.offset .. $].startsWith("(("))
+                throw new ParseError("Expected a word after case");
+            sourceTokenTape_.token(source_[keyword.offset .. keyword.offset + keyword.text.length], "KW_Case");
         }
         // The reference leaves the complete expression case, including its
         // arm bodies, verbatim in the output.
@@ -6951,14 +7059,24 @@ class ProgramParser {
             subjectSource = collectParenthesizedExpression();
             if (retain) subjectSyntax = syntaxExpression(subjectSource);
             else validateTestList(subjectSource);
+            const opening = current_.offset;
+            if (sourceTokenTape_ !is null && current_.kind == TokenKind.leftBrace && !completeCommandWord(source_, current_))
+                throw new ParseError("Expected a separate opening brace after case");
             require(TokenKind.leftBrace, "{");
-            skipCaseNewlines();
+            if (sourceTokenTape_ !is null) sourceTokenTape_.token(source_[opening .. opening + 1], "Lit_LBrace");
+            nextCaseArm(opening + 1);
             while (current_.kind != TokenKind.rightBrace) {
                 if (current_.kind == TokenKind.eof) throw new ParseError("Unterminated case statement");
                 CaseArm arm;
                 SyntaxNode left;
                 SyntaxNode[] syntaxPatterns;
+                const patternStart = current_.offset;
                 if (current_.kind == TokenKind.leftParen) {
+                    // The expression grammar consumes the entire alternative
+                    // list, including each pipe. Retain it as one span.
+                    auto tape = sourceTokenTape_;
+                    sourceTokenTape_ = null;
+                    scope (exit) sourceTokenTape_ = tape;
                     arm.kind = CasePatternKind.expressions;
                     if (retain) left = SyntaxNode.token("Op_LParen", "(");
                     while (true) {
@@ -6999,7 +7117,7 @@ class ProgramParser {
                     arm.kind = CasePatternKind.words;
                     while (true) {
                         SyntaxNode word;
-                        arm.patterns ~= collectPatternWord(true, retain ? &word : null);
+                        arm.patterns ~= collectPatternWord(true, retain ? &word : null, true);
                         if (retain) syntaxPatterns ~= word;
                         skipCaseNewlines();
                         if (current_.kind != TokenKind.pipe) break;
@@ -7009,7 +7127,20 @@ class ProgramParser {
                             throw new ParseError("Word case patterns cannot mix with expressions or Eggex");
                     }
                 }
+                if (sourceTokenTape_ !is null && current_.kind == TokenKind.leftBrace && !completeCommandWord(source_, current_))
+                    throw new ParseError("Expected a separate opening brace after case pattern");
+                if (sourceTokenTape_ !is null && arm.kind != CasePatternKind.words &&
+                        current_.kind == TokenKind.leftBrace) {
+                    sourceTokenTape_.expressionSpan(source_[patternStart .. current_.offset]);
+                    // The expression parser reads the opening brace and
+                    // following blanks before returning to command mode.
+                    auto start = current_.offset + 1;
+                    auto end = start;
+                    while (end < source_.length && " \t".indexOf(source_[end]) >= 0) ++end;
+                    if (end != start) sourceTokenTape_.expressionSpan(source_[start .. end]);
+                }
                 arm.body = collectBlock(false, previewArm);
+                if (sourceTokenTape_ !is null) checkTokenBraceBody(arm.body);
                 // Even unreachable bodies and patterns must have valid syntax.
                 if (retain) {
                     SyntaxNode[] action;
@@ -7019,9 +7150,11 @@ class ProgramParser {
                         SyntaxNode.token("Lit_LBrace", "{"), action, SyntaxNode.token("Lit_RBrace", "}")) : null;
                 } else if (checkBodies) parseProgram(arm.body);
                 arms ~= arm;
-                skipCaseNewlines();
+                nextCaseArm(lastBlockEnd_);
                 if (previewArm && current_.kind == TokenKind.eof) parseProgram(arm.body);
             }
+            if (sourceTokenTape_ !is null)
+                sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Lit_RBrace");
             advance(); // }
         } catch (YshError error) {
             if (error.status == 2) throw error;
@@ -7029,6 +7162,15 @@ class ProgramParser {
         }
         if (retain) captureCaseSyntax(keyword, subjectSyntax, syntaxArms, false);
         if (!syntaxOnly_) executeCase(evaluateTestList(subjectSource, mem), arms, mem);
+    }
+
+    private void nextCaseArm(size_t afterBrace) {
+        skipCaseNewlines();
+        if (sourceTokenTape_ is null) return;
+        // The standalone brace has already consumed horizontal shell
+        // whitespace. NewlineOkForYshCase reads the rest in expression mode.
+        while (afterBrace < current_.offset && " \t".indexOf(source_[afterBrace]) >= 0) ++afterBrace;
+        if (afterBrace < current_.offset) sourceTokenTape_.expressionSpan(source_[afterBrace .. current_.offset]);
     }
 
     private static SyntaxNode caseWordStart(SyntaxNode[] words) {
@@ -7112,13 +7254,36 @@ class ProgramParser {
         mem.lastStatus = status;
     }
 
-    private string collectPatternWord(bool pattern = true, SyntaxNode* syntax = null) {
+    private string collectPatternWord(bool pattern = true, SyntaxNode* syntax = null, bool shellCase = false) {
         auto start = current_.offset;
         auto previousMode = syntaxOnly_;
         syntaxOnly_ = true;
         scope (exit) syntaxOnly_ = previousMode;
         BraceWordPart[] parts;
-        readScalarWord(null, pattern, false, false, syntax !is null ? &parts : null);
+        const inspect = shellCase && sourceTokenTape_ !is null;
+        size_t end;
+        readScalarWord(null, pattern, false, false, syntax !is null || inspect ? &parts : null,
+            false, inspect ? &end : null);
+        if (inspect) {
+            if (!pattern && parserOptions_ !is null && parserOptions_.get("no_parse_bare_word")) {
+                bool bare = true;
+                foreach (part; parts) {
+                    const k = part.token.kind;
+                    if (k == TokenKind.charValue || k == TokenKind.stringValue || k == TokenKind.doubleQuoted ||
+                            k == TokenKind.dollar || k == TokenKind.backtickSubstitution ||
+                            k == TokenKind.extendedGlobOpen || isProcessSubstitution(k)) {
+                        bare = false;
+                        break;
+                    }
+                }
+                if (bare) {
+                    auto error = new ParseError("This is a constant string.  You may want a variable like $x (no_parse_bare_word)");
+                    error.locate(source_, start, end - start);
+                    throw error;
+                }
+            }
+            sourceTokenTape_.word(source_[start .. end], parts);
+        }
         if (syntax !is null) {
             import yshd.syntax_tree : SyntaxWordMode;
             *syntax = syntaxWord(parts, &syntaxCapture, SyntaxTilde.literal, SyntaxWordMode.literalBraces);
@@ -7133,13 +7298,16 @@ class ProgramParser {
         SyntaxNode[] syntaxArms;
         bool missingTerminator;
         try {
-            subjectSource = collectPatternWord(false, retain ? &subjectSyntax : null);
+            if (sourceTokenTape_ !is null)
+                sourceTokenTape_.token(source_[keyword.offset .. keyword.offset + keyword.text.length], "KW_Case");
+            subjectSource = collectPatternWord(false, retain ? &subjectSyntax : null, true);
             skipCaseNewlines();
             lexer_.retainedCasePattern = true;
             scope (exit) lexer_.retainedCasePattern = false;
             if (sourceRewrite_ !is null && current_.kind == TokenKind.inKeyword)
                 sourceRewrite_.replace(source_, keyword.offset + keyword.text.length, current_.offset + current_.text.length,
                     rewriteCaseSubject(subjectSource));
+            if (current_.kind == TokenKind.inKeyword) recordKeyword();
             require(TokenKind.inKeyword, "in");
             skipCaseNewlines();
             while (current_.kind != TokenKind.esacKeyword) {
@@ -7147,11 +7315,15 @@ class ProgramParser {
                 CaseArm arm;
                 arm.kind = CasePatternKind.words;
                 const hasParen = current_.kind == TokenKind.leftParen;
-                if (hasParen) advance();
+                if (hasParen) {
+                    if (sourceTokenTape_ !is null)
+                        sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Op_LParen");
+                    advance();
+                }
                 SyntaxNode[] syntaxPatterns;
                 while (true) {
                     SyntaxNode word;
-                    auto pattern = collectPatternWord(true, retain ? &word : null);
+                    auto pattern = collectPatternWord(true, retain ? &word : null, true);
                     if (retain) syntaxPatterns ~= word;
                     // An isolated brace is a word in this grammar. Keep it
                     // literal when we reparse this retained pattern later.
@@ -7164,6 +7336,8 @@ class ProgramParser {
                 lexer_.retainedCasePattern = false;
                 if (sourceRewrite_ !is null && current_.kind == TokenKind.rightParen)
                     sourceRewrite_.replace(source_, current_.offset, current_.offset + 1, " {");
+                if (sourceTokenTape_ !is null && current_.kind == TokenKind.rightParen)
+                    sourceTokenTape_.token(source_[current_.offset .. current_.offset + 1], "Right_CasePat");
                 require(TokenKind.rightParen, ")");
                 skipCaseNewlines();
                 arm.body = collectOldCaseBody();
@@ -7190,12 +7364,16 @@ class ProgramParser {
                         }
                     }
                     if (sourceRewrite_ !is null) sourceRewrite_.replace(source_, offset, offset + length, "}");
-                    if (retain) {
+                    if (retain || sourceTokenTape_ !is null) {
+                        string id;
                         final switch (arm.terminator) {
-                        case CaseTerminator.stop: right = SyntaxNode.token("Op_DSemi", ";;"); break;
-                        case CaseTerminator.fallThrough: right = SyntaxNode.token("Op_SemiAmp", ";&"); break;
-                        case CaseTerminator.retest: right = SyntaxNode.token("Op_DSemiAmp", ";;&"); break;
+                        case CaseTerminator.stop: id = "Op_DSemi"; break;
+                        case CaseTerminator.fallThrough: id = "Op_SemiAmp"; break;
+                        case CaseTerminator.retest: id = "Op_DSemiAmp"; break;
                         }
+                        auto spelling = source_[offset .. offset + length];
+                        if (retain) right = SyntaxNode.token(id, spelling);
+                        if (sourceTokenTape_ !is null) sourceTokenTape_.token(spelling, id);
                     }
                 } else if (current_.kind != TokenKind.esacKeyword) {
                     throw new ParseError("Expected ;; or esac after old case arm");
@@ -7214,6 +7392,7 @@ class ProgramParser {
             if (sourceRewrite_ !is null)
                 sourceRewrite_.replace(source_, current_.offset, current_.offset + current_.text.length,
                     missingTerminator ? "}\n}" : "}");
+            recordKeyword();
             advance();
         } catch (YshError error) {
             if (error.status == 2) throw error;
@@ -7915,6 +8094,7 @@ class ProgramParser {
 
     private ForCommand parseForCommand() {
         ForCommand command;
+        recordKeyword();
         advance(); // for
         if (current_.kind == TokenKind.leftParen && current_.offset + 1 < source_.length &&
                 source_[current_.offset + 1] == '(') {
@@ -7947,17 +8127,27 @@ class ProgramParser {
                 throw new ParseError(format("expected loop variable at byte %s", current_.offset));
             }
             command.names ~= current_.text;
+            recordKeyword();
+            const nameEnd = lexer_.offset;
             advance();
             if (current_.kind != TokenKind.comma) {
                 break;
+            }
+            if (sourceTokenTape_ !is null) {
+                // In shell mode the comma terminates the preceding word.
+                auto at = current_.offset;
+                const joined = at == nameEnd && at + 1 < source_.length && isCommandWhitespace(source_[at + 1]);
+                sourceTokenTape_.token(source_[at .. at + 1], joined ? "Lit_Comma" : null);
             }
             advance();
         }
         if (command.names.length > 3) {
             throw new ParseError("for loops support at most three loop variables");
         }
-        if (current_.kind == TokenKind.inKeyword) advance();
-        else {
+        if (current_.kind == TokenKind.inKeyword) {
+            recordKeyword();
+            advance();
+        } else {
             command.implicitArguments = true;
             if (!isEndStatement(current_.kind) && !atRawWord("do")) throw new ParseError("Expected in or do after loop variable");
         }
@@ -7971,7 +8161,10 @@ class ProgramParser {
             while (!command.implicitArguments && current_.kind != TokenKind.leftBrace && !isEndStatement(current_.kind)) {
                 auto begin = current_.offset;
                 BraceWordPart[] parts;
-                readCommandWord(null, false, WordUse.argument, true, null, retainSyntaxTree_ ? &parts : null);
+                size_t end;
+                readCommandWord(null, false, WordUse.argument, true, sourceTokenTape_ !is null ? &end : null,
+                    retainSyntaxTree_ || sourceTokenTape_ !is null ? &parts : null);
+                if (sourceTokenTape_ !is null) sourceTokenTape_.word(source_[begin .. end], parts);
                 if (retainSyntaxTree_) command.syntaxWords ~= syntaxWord(parts, &syntaxCapture);
                 command.wordSources ~= strip(source_[begin .. current_.offset]);
             }
@@ -7981,12 +8174,16 @@ class ProgramParser {
             if (command.wordSources.length == 1 && bareIdentifier && parserOptions_ !is null && parserOptions_.get("no_parse_bare_word"))
                 throw new ParseError("Surround this loop word with parens or quotes (no_parse_bare_word)");
         } else {
+            if (sourceTokenTape_ !is null && source_[current_.offset .. $].startsWith("(("))
+                throw new ParseError("Invalid word in for loop");
             command.expressionIterable = true;
             command.iterableSource = collectParenthesizedExpression(true, null, true);
             if (!command.iterableSource[1 .. $ - 1].strip().length)
                 throw new ParseError("for iterable requires an expression");
         }
         if (current_.kind == TokenKind.leftBrace) {
+            if (sourceTokenTape_ !is null && parserOptions_ !is null && !parserOptions_.get("parse_brace"))
+                throw new ParseError("Expected do after for header");
             command.braceStart = current_.offset;
             command.bodySource = collectBlock();
             lastCompoundEnd_ = lastBlockEnd_;
@@ -7998,6 +8195,7 @@ class ProgramParser {
             skipEndStatements();
             if (!atRawWord("do")) throw new ParseError("Expected do after for header");
             command.braceStart = current_.offset;
+            recordKeyword();
             consumeRawWord("do");
             command.legacySyntax = true;
             command.bodySource = collectDoBody();
@@ -8700,10 +8898,25 @@ class ProgramParser {
         mem.lastStatus = 0;
     }
 
+    // The lexer reserves adjacent braces for compact definitions. As an
+    // ordinary argument (e.g. xargs -I {}) they are a single literal word.
+    private bool compactBraceArgument() {
+        return current_.kind == TokenKind.leftBrace && source_[current_.offset .. $].startsWith("{}");
+    }
+
     private string[] readCommandWord(Memory mem, bool assignmentPosition = false, WordUse use = WordUse.argument,
             bool braceExpansion = true, size_t* sourceEnd = null, BraceWordPart[]* sourceParts = null) {
         lastWordTriple_ = false;
         lastWordStatic_ = true;
+        if (compactBraceArgument()) {
+            const start = current_.offset;
+            auto spelling = source_[start .. start + 2];
+            advance();
+            require(TokenKind.rightBrace, "}");
+            if (sourceParts !is null) *sourceParts ~= BraceWordPart(Token(TokenKind.name, spelling, start), spelling);
+            if (sourceEnd !is null) *sourceEnd = start + 2;
+            return [spelling];
+        }
         if (current_.kind == TokenKind.at) {
             auto after = current_.offset + 1;
             char next = after < source_.length ? source_[after] : '\0';
@@ -9079,7 +9292,7 @@ class ProgramParser {
             } else if (current_.kind == TokenKind.backtickSubstitution) {
                 // The lossless parser reads the original capture body.
                 // Execution instead decodes backtick escapes before parsing.
-                auto command = sourceRewrite_ is null ? current_.text :
+                auto command = sourceRewrite_ is null && sourceTokenTape_ is null ? current_.text :
                     source_[current_.offset + 1 .. lexer_.offset - 1];
                 result.append(backtickOutput(command, mem), false, true);
                 end = lexer_.offset;
@@ -9128,7 +9341,7 @@ class ProgramParser {
             if (!loneQuotedTail || !plainQuote || pattern || lexer_.atParameterWordTopLevel ||
                     !acceptsQuotedAssignmentPrefix(source_[wordStart .. quoteOffset])) {
                 auto error = new ParseError("Invalid quoted word part in YSH (OILS-ERR-17)");
-                error.locate(source_, lastPart.offset, debugWordLength(source_, lastPart));
+                error.locate(source_, quoteOffset);
                 throw error;
             }
         }
@@ -9278,14 +9491,19 @@ class ProgramParser {
             auto ch = content[position];
             if (ch == '\\' && position + 1 < content.length) {
                 auto next = content[position + 1];
-                if (next == '\n') { position += 2; continue; }
+                if (next == '\n') {
+                    if (rewriteParts !is null)
+                        *rewriteParts ~= QuotedRewritePart(QuotedRewriteKind.continuation, position, position + 2);
+                    position += 2;
+                    continue;
+                }
                 scalarPart = true;
                 if (next == '$' || next == '`' || next == '\\' ||
                         (escapedQuote && next == '"') ||
                         (parameterOperand && next == '}')) {
-                    // DoRedirect visits these parts unquoted in ysh-ify.
-                    // Keep escapes in nested substitutions inside their own part.
-                    if (rewriteParts !is null && context == QuoteContext.hereDocument)
+                    // The rewriter visits escapes even inside double quotes,
+                    // where the cursor stops just before the escape.
+                    if (rewriteParts !is null)
                         *rewriteParts ~= QuotedRewritePart(QuotedRewriteKind.escape, position, position + 2);
                     result ~= next;
                     position += 2;
@@ -9324,7 +9542,8 @@ class ProgramParser {
                     throw new ParseError("Backtick should be $(cmd) or \\` (no_parse_backticks, OILS-ERR-18)");
                 auto start = position;
                 auto command = readBacktickCommand(content, position, true);
-                if (sourceRewrite_ !is null) command = content[start + 1 .. position - 1];
+                if (sourceRewrite_ !is null || sourceTokenTape_ !is null)
+                    command = content[start + 1 .. position - 1];
                 if (rewriteParts !is null) *rewriteParts ~= QuotedRewritePart(QuotedRewriteKind.backtick, start, position);
                 result ~= backtickOutput(command, mem);
                 scalarPart = true;
@@ -10753,13 +10972,18 @@ class ProgramParser {
 
     private void parseShellControl(Memory mem) {
         auto keyword = current_;
+        recordKeyword();
         advance();
         parseShellControlArguments(keyword, mem);
     }
 
     private void parseShellControlArguments(Token keyword, Memory mem) {
         BraceWordPart[] parts;
-        auto words = readStaticControlWords(keyword, mem, retainSyntaxTree_ ? &parts : null);
+        const start = current_.offset;
+        size_t end;
+        auto words = readStaticControlWords(keyword, mem, retainSyntaxTree_ || sourceTokenTape_ !is null ? &parts : null,
+            sourceTokenTape_ !is null ? &end : null);
+        if (sourceTokenTape_ !is null && words.length) sourceTokenTape_.word(source_[start .. end], parts);
         if (retainSyntaxTree_) {
             auto fields = [SyntaxField("keyword", SyntaxNode.token(literalId(keyword.text), keyword.text))];
             if (words.length) {
@@ -10773,9 +10997,10 @@ class ProgramParser {
             mem.sourcePosition(source_, keyword.offset, keyword.text.length));
     }
 
-    private string[] readStaticControlWords(Token keyword, Memory mem, BraceWordPart[]* sourceParts = null) {
+    private string[] readStaticControlWords(Token keyword, Memory mem, BraceWordPart[]* sourceParts = null,
+            size_t* sourceEnd = null) {
         if (isEndStatement(current_.kind)) return [];
-        auto word = readScalarWord(mem, false, false, false, sourceParts).text(syntaxOnly_);
+        auto word = readScalarWord(mem, false, false, false, sourceParts, false, sourceEnd).text(syntaxOnly_);
         if (!isEndStatement(current_.kind)) {
             auto error = new ParseError("Unexpected argument to '" ~ keyword.text ~ "'");
             error.locate(source_, current_.offset, debugWordLength(source_, current_));
@@ -11419,6 +11644,11 @@ SourceTokenReport sourceTokenReport(string source, ShellOptions options, string 
             label.startsWith("-- ") ? "source.Synthetic" : "source.Stdin";
         return emptySourceTokenReport(kind, kind == "source.Synthetic" ? label[3 .. $] : label);
     }
+    // The reference's lossless parser reads backtick command tokens
+    // before consulting the execution-only restriction on shell words.
+    auto backtickOption = [ShellOptions.number("no_parse_backticks")];
+    if (options !is null) options.push(backtickOption, false);
+    scope (exit) if (options !is null) options.pop(backtickOption);
     auto tape = new SourceTokenTape(source, options);
     parseProgram(source, ReturnMode.shell, options, null, false, false, false, null, null,
         HereDocumentPolicy.allow, null, null, null, null, tape);
@@ -11439,6 +11669,55 @@ string syntaxTreeText(string source, ShellOptions options, size_t width = 80) {
         throw error;
     }
     return formatSyntaxTree(root, width);
+}
+
+unittest {
+    import std.algorithm.searching : count;
+    import std.exception : assertThrown;
+    auto ysh = new ShellOptions(true);
+    auto osh = new ShellOptions();
+    string tokens(string source, ShellOptions options = null) {
+        return sourceTokenReport(source, options is null ? ysh : options, "[ -c flag ]", false).output;
+    }
+    assert(tokens("case (x) { (1) { : } }") == `
+    0 KW_Case              'case'
+    1 WS_Space             ' '
+    2 Op_LParen            '('
+    3 Expr_Name            'x'
+    4 Op_RParen            ')'
+    5 WS_Space             ' '
+    6 Lit_LBrace           '{'
+    7 WS_Space             ' '
+    8 Op_LParen            '('
+    9 Expr_DecInt          '1'
+   10 Op_RParen            ')'
+   11 Ignored_Space        ' '
+   12 Lit_LBrace           '{'
+   13 Ignored_Space        ' '
+   14 Lit_Colon            ':'
+   15 WS_Space             ' '
+   16 Lit_RBrace           '}'
+   17 WS_Space             ' '
+   18 Lit_RBrace           '}'
+   19 Eof_Real             ''
+`[1 .. $]);
+    auto mixed = tokens(`case (x) {
+  # An expression pattern, then shell words and Eggex
+  (\r) |
+  (\n) { echo newline }
+  *.c | *.h { echo source }
+  / d+ / { echo number }
+  (else) { case (y) { foo { echo other } } }
+}`);
+    assert(mixed.count("KW_Case") == 2 && mixed.count("Expr_Else") == 1);
+    assert(mixed.count("Char_OneChar") == 2 && mixed.count("Arith_Slash") == 2);
+    assert(mixed.count("Arith_Pipe") == 1 && mixed.count("Op_Pipe") == 1);
+    assert(mixed.count("Lit_Pound") == 0 && mixed.count("Ignored_Comment") == 1);
+    assert(tokens("case (x) { (1) { echo ok; } }", osh).count("KW_Case") == 1);
+    assertThrown!ParseError(tokens("case (x) { (1) { echo bad } }", osh));
+    assertThrown!ParseError(tokens("echo prior\ncase (x) { (1) | bad { echo mixed } }"));
+    assertThrown!ParseError(tokens("case (x) { (else) { } }"));
+    assertThrown!ParseError(tokens("case (x) { word { echo incomplete }"));
 }
 
 unittest {
@@ -11775,6 +12054,90 @@ unittest {
 }
 
 unittest {
+    import core.sys.posix.unistd : getpid;
+    import std.algorithm.searching : count;
+    import std.exception : assertThrown;
+    import std.file : exists, mkdir, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+
+    auto directory = buildPath(tempDir(), format("grease-function-tokens-%s", getpid()));
+    mkdir(directory);
+    scope (exit) rmdirRecurse(directory);
+    auto sentinel = buildPath(directory, "unwanted");
+    foreach (ysh; [true, false]) {
+        auto options = new ShellOptions(ysh);
+        string tokens(string source) {
+            return sourceTokenReport(source, options, "[ -c flag ]", false).output;
+        }
+        assert(tokens("f () { :; }") == `
+    0 Lit_Chars            'f'
+    1 WS_Space             ' '
+    2 Op_LParen            '('
+    3 Right_ShFunction     ')'
+    4 WS_Space             ' '
+    5 Lit_LBrace           '{'
+    6 WS_Space             ' '
+    7 Lit_Colon            ':'
+    8 Op_Semi              ';'
+    9 WS_Space             ' '
+   10 Lit_RBrace           '}'
+   11 Eof_Real             ''
+`[1 .. $]);
+        auto multiple = tokens("commit_index() { echo a; }\nfunction say-hi ( )\n{ commit_index; }\n");
+        assert(multiple.count("Right_ShFunction") == 2 && multiple.count("KW_Function") == 1);
+        auto redirected = tokens(format(`function run { echo $(touch "%s"); } >"%s"`, sentinel, sentinel));
+        assert(redirected.count("KW_Function") == 1 && redirected.count("Right_ShFunction") == 0);
+        assert(redirected.count("Lit_LBrace") == 1 && redirected.count("Lit_RBrace") == 1);
+        assert(redirected.count("Eof_RParen") == 1 && redirected.count("Redir_Great") == 1);
+        assert(!exists(sentinel));
+        assertThrown!ParseError(tokens("echo before\nf() { echo incomplete"));
+        assert(tokens("f() { cat; } <<EOF\nok\nEOF\n").count("Undefined_Tok") == 1);
+        assertThrown!ParseError(tokens("f() { cat; } <<EOF; echo later\nok\nEOF\n"));
+        assertThrown!ParseError(tokens("f() { }"));
+        if (ysh) {
+            assertThrown!ParseError(tokens("f() { echo $((1 + 2)); }"));
+            assert(tokens("f() { echo ok }").count("Right_ShFunction") == 1);
+            assert(tokens("ordinary (1)").count("Right_ShFunction") == 0);
+        } else {
+            assert(tokens("f() { echo $((1 + 2)); }").count("Left_DollarDParen") == 1);
+            assertThrown!ParseError(tokens("f() { echo ok }"));
+        }
+    }
+}
+
+unittest {
+    import std.algorithm.searching : count;
+    import std.exception : assertThrown;
+    auto options = new ShellOptions(true);
+    string tokens(string source) {
+        return sourceTokenReport(source, options, "[ -c flag ]", false).output;
+    }
+    assert(tokens(`Package { version = "3.3" }`) == `
+    0 Lit_Chars            'Package'
+    1 WS_Space             ' '
+    2 Lit_LBrace           '{'
+    3 WS_Space             ' '
+    4 Lit_Chars            'version'
+    5 WS_Space             ' '
+    6 Arith_Equal          '='
+    7 Ignored_Space        ' '
+    8 Left_DoubleQuote     '"'
+    9 Lit_Chars            '3.3'
+   10 Right_DoubleQuote    '"'
+   11 Ignored_Space        ' '
+   12 Lit_RBrace           '}'
+   13 Eof_Real             ''
+`[1 .. $]);
+    auto dict = tokens("Dict (&d) { a = 42; b = i + 1 }");
+    assert(dict.count("Arith_Equal") == 2 && dict.count("Arith_Plus") == 1);
+    assert(dict.count("Expr_Name") == 2 && dict.count("Lit_Chars") == 3);
+    assert(tokens("haynode parent alice { const age = 50 }").count("KW_Const") == 1);
+    foreach (invalid; ["x = 1", "haynode parent alice { age = 50 }",
+            "Package { INSTALL { x = 1 } }", "Dict { a = 1; b = }"])
+        assertThrown!ParseError(tokens(invalid));
+}
+
+unittest {
     auto ysh = new ShellOptions(true);
     auto osh = new ShellOptions();
     auto definition = syntaxTreeText("  function run {\n### Help\n return 3;\n}", ysh);
@@ -11869,13 +12232,19 @@ string[] evaluateShellWords(string source, Memory mem, const SpliceSyntax* splic
     return words;
 }
 
-void validateShellWords(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null) {
+void validateShellWords(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
+        SourceTokenTape tape = null) {
     auto parser = new ProgramParser(source, true, ReturnMode.shell, true, options, null, false, false,
         spliceSyntax, true, ParameterWordMode.none, false, null, HereDocumentPolicy.disallow);
+    parser.sourceTokenTape_ = tape;
     while (parser.current_.kind != TokenKind.eof) {
         if (parser.current_.kind == TokenKind.newline) { parser.advance(); continue; }
-        if (parser.current_.kind == TokenKind.newline) parser.advance();
-        else parser.readCommandWord(null);
+        const start = parser.current_.offset;
+        BraceWordPart[] parts;
+        size_t end;
+        parser.readCommandWord(null, false, WordUse.argument, true, tape is null ? null : &end,
+            tape is null ? null : &parts);
+        if (tape !is null) tape.word(source[start .. end], parts);
     }
 }
 
@@ -11953,6 +12322,43 @@ unittest {
             assert(error is null);
             assert(output.readln() == "ready$HOME\n");
         }
+    }
+}
+
+unittest {
+    import std.exception : assertThrown;
+
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    mem.options.set("ysh:all", true);
+    executeProgram(`func add(
+      x Int, # positional
+      y Int = 3
+    ) => Int { return (x + y) }
+    proc show(
+      label Str;
+      items List[
+        Int
+      ]
+    ) { for i, item in (items) { echo $label $i $[add(item)] } }
+    show value ([4, 5])`, mem);
+    output.rewind();
+    assert(output.readln() == "value 0 7\n");
+    assert(output.readln() == "value 1 8\n");
+    assert(!output.readln().length);
+    assertThrown!ParseError(parseProgram("func f()\n{ return (1) }", ReturnMode.shell, mem.options));
+    assertThrown!ParseError(parseProgram("proc p(x,\n ...rest,\n y) { echo hi }", ReturnMode.shell, mem.options));
+}
+
+unittest {
+    // Commands such as xargs -I {} need an ordinary argument at this position.
+    foreach (strict; [false, true]) {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", strict);
+        executeProgram("echo {} after {}", mem);
+        output.rewind();
+        assert(output.readln() == "{} after {}\n");
     }
 }
 
