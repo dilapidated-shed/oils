@@ -166,6 +166,15 @@ class YshFunction {
         auto previousGlobal = memory.setActiveGlobalFrame(moduleFrame);
         auto previousBuiltins = memory.builtins;
         auto previousMode = memory.returnMode;
+        // Eager arguments execute before the caller dispatches its command.
+        // A successful function must not leave the caller pointing at its
+        // final statement. An escaping error still belongs to the callee.
+        auto callerLocation = memory.currentCommandLocation;
+        auto callerLine = memory.currentLine;
+        scope (success) {
+            memory.currentCommandLocation = callerLocation;
+            memory.currentLine = callerLine;
+        }
         memory.builtins = builtins;
         memory.returnMode = ReturnMode.functionValue;
         memory.pushEnclosed(closure);

@@ -99,10 +99,30 @@ class FrameCells {
     }
 }
 
+/// __sh_function__ is a live view. Protect the dictionary itself, since
+/// aliases and Dict methods can bypass the name lookup in setvar. Dispatch
+/// and reflection both rely on every entry being a shell function.
+final class ShellFunctionTable : YshDict {
+    import yshd.func_proc : YshProc;
+    import yshd.value : YshTypeError;
+
+    void define(YshProc proc) {
+        assert(proc.shellCompatible);
+        super.set(proc.name, Value.proc(proc));
+    }
+
+    void undefine(string name) { super.erase(name); }
+
+    private enum readOnly = "__sh_function__ is read-only";
+    override void set(string key, Value value) { throw new YshTypeError(readOnly); }
+    override void erase(string key) { throw new YshTypeError(readOnly); }
+    override void clear() { throw new YshTypeError(readOnly); }
+}
+
 class BuiltinRegistry {
     Cell[string] cells;
-    YshDict shellFunctions;
-    this() { shellFunctions = new YshDict(); }
+    ShellFunctionTable shellFunctions;
+    this() { shellFunctions = new ShellFunctionTable(); }
 }
 
 /// The enclosed field is core/state.py's lexical __E__ link. Dynamic callers
@@ -788,6 +808,10 @@ class Memory {
         this.outputFile = outputFile;
         this.errorFile = errorFile;
         options = new ShellOptions();
+        // The embedded evaluator accepts typed definitions by default. The
+        // CLI supplies its own OSH or YSH options before parsing user input.
+        options.set("parse_proc", true);
+        options.set("parse_func", true);
         searchPath = new SearchPath(this);
         environmentDefaults = new YshDict();
         trace = new TraceState();

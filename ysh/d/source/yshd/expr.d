@@ -515,6 +515,13 @@ private class ShellArrayExpr : Expr {
     }
 }
 
+// Check the stream value, not the spelling of the expression. An ordinary
+// object may have a property called stdin, and a saved alias may have any name.
+private Value checkedLookup(Value result, Memory mem) {
+    if (result.kind == ValueKind.stdinValue) mem.requireImpure("Standard input references");
+    return result;
+}
+
 private class VariableExpr : Expr {
     private string name_;
 
@@ -525,7 +532,7 @@ private class VariableExpr : Expr {
     override Value eval(Memory mem) {
         if (mem.getCell(name_) is null && builtinFunctionName(name_))
             return Value.builtin(new YshNativeFunction(name_));
-        return mem.get(name_);
+        return checkedLookup(mem.get(name_), mem);
     }
 
     Value evalLeft(Memory mem, AssignmentScope assignmentScope) {
@@ -771,7 +778,7 @@ private class SubscriptExpr : Expr {
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
         auto index = index_.eval(mem);
-        return subscriptGet(object, index, mem);
+        return checkedLookup(subscriptGet(object, index, mem), mem);
     }
 }
 
@@ -786,10 +793,11 @@ private class AttributeExpr : Expr {
 
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
-        if (object.kind == ValueKind.objectValue) return objectAttribute(object, name_, false);
+        if (object.kind == ValueKind.objectValue)
+            return checkedLookup(objectAttribute(object, name_, false), mem);
         if (object.kind == ValueKind.dict) {
             auto found = object.dictValue.find(name_);
-            if (found !is null) return *found;
+            if (found !is null) return checkedLookup(*found, mem);
             throw new YshError(format("Dict key not found: '%s'", name_));
         }
         if (valueMethodExists(object.kind, name_, false))
@@ -1076,7 +1084,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
             ? arguments[0].dictValue.find(arguments[1].stringValue)
             : arguments[0].objectValue.properties.find(arguments[1].stringValue);
         if (found !is null) {
-            return *found;
+            return checkedLookup(*found, mem);
         }
         return arguments.length == 3 ? arguments[2] : Value.nullValue();
 
@@ -1085,7 +1093,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
                 arguments[0].kind != ValueKind.stringValue) {
             throw new YshTypeError(name ~ "() expects one Str argument");
         }
-        return mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet");
+        return checkedLookup(mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet"), mem);
 
     case "setVar":
         if (arguments.length != 2 || arguments[0].kind != ValueKind.stringValue)
@@ -1828,6 +1836,9 @@ private class YshNativeFunction {
     string name;
     this(string name) { this.name = name; }
     Value invoke(Value[] arguments, YshDict named, Memory mem, SourcePosition position) {
+        // Check the actual builtin at invocation so binding or passing
+        // a method before evalExpr cannot bypass the pure evaluator.
+        if (name.startsWith("vm.")) mem.requireImpure("VM inspection operations");
         if (name == "vm.getFrame") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
                     arguments[1].kind != ValueKind.integer || (named !is null && named.length))

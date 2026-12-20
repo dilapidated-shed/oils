@@ -4126,15 +4126,18 @@ class ProgramParser {
             functionProc.documentation = definition.documentation;
             functionProc.shellFunctionSource = definition.reflectionSource;
             functionProc.shellFunctionSite = mem.sourcePosition(source_, start + definition.nameOffset);
-            mem.builtins.shellFunctions.set(definition.name, Value.proc(functionProc));
+            mem.builtins.shellFunctions.define(functionProc);
             mem.lastStatus = 0;
         }
         return true;
     }
 
     private void parseFunction(Memory mem) {
-        if (sourceRewrite_ !is null && parserOptions_ !is null && !parserOptions_.get("parse_func"))
-            sourceRewrite_.unsupported(source_, current_.offset, "a typed function in OSH mode");
+        if (parserOptions_ !is null && !parserOptions_.get("parse_func")) {
+            if (sourceRewrite_ !is null)
+                sourceRewrite_.unsupported(source_, current_.offset, "a typed function in OSH mode");
+            throw new ParseError("func is a YSH keyword, but this is OSH.");
+        }
         variableChecker_.enter(DefinitionKind.functionValue);
         scope (exit) variableChecker_.leave();
         const keyword = current_;
@@ -4276,8 +4279,11 @@ class ProgramParser {
     }
 
     private void parseProc(Memory mem) {
-        if (sourceRewrite_ !is null && parserOptions_ !is null && !parserOptions_.get("parse_proc"))
-            sourceRewrite_.unsupported(source_, current_.offset, "a typed procedure in OSH mode");
+        if (parserOptions_ !is null && !parserOptions_.get("parse_proc")) {
+            if (sourceRewrite_ !is null)
+                sourceRewrite_.unsupported(source_, current_.offset, "a typed procedure in OSH mode");
+            throw new ParseError("proc is a YSH keyword, but this is OSH.");
+        }
         variableChecker_.enter(DefinitionKind.procedure);
         scope (exit) variableChecker_.leave();
         const keyword = current_;
@@ -5797,7 +5803,14 @@ class ProgramParser {
                     return;
                 case "true": case "false": case ":": case "echo": case "write":
                 case "set": case "alias": case "unalias": case "source": case ".": case "eval": case "type":
-                    if (typedArguments !is null || hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
+                    if (typedArguments !is null) {
+                        reportFlushError = false;
+                        mem.diagnostic(formatSourceDiagnostic(mem.sourcePosition(source_, typedOffset),
+                            "'" ~ commandName ~ "' got unexpected typed args"));
+                        mem.lastStatus = 2;
+                        return;
+                    }
+                    if (hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
                     switch (commandName) {
                     case "true": case ":": mem.lastStatus = 0; break;
                     case "false": mem.lastStatus = 1; break;
