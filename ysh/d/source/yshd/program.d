@@ -197,13 +197,26 @@ class YshCommand {
     private string literalSource;
     this(string source, Memory mem, bool attributeScope = false, bool multiline = false,
             const SpliceSyntax* spliceSyntax = null, HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow) {
+        this(source, mem.currentFrame, mem.globalFrame, attributeScope, multiline,
+            spliceSyntax is null ? mem.options.spliceSyntax() : *spliceSyntax, hereDocumentPolicy);
+    }
+    private this(string source, Frame captured, Frame moduleFrame, bool attributeScope, bool multiline,
+            SpliceSyntax spliceSyntax, HereDocumentPolicy hereDocumentPolicy) {
         this.source = source;
+        this.captured = captured;
+        this.moduleFrame = moduleFrame;
         this.attributeScope = attributeScope;
         this.multiline = multiline;
-        this.spliceSyntax = spliceSyntax is null ? mem.options.spliceSyntax() : *spliceSyntax;
+        this.spliceSyntax = spliceSyntax;
         this.hereDocumentPolicy = hereDocumentPolicy;
-        captured = mem.currentFrame;
-        moduleFrame = mem.globalFrame;
+    }
+    // A Command already carries its module and parser context. Rebind only
+    // its lexical environment, retaining live cells and leaving aliases alone.
+    YshCommand bindFrame(Frame frame) {
+        auto bound = new YshCommand(source, frame, moduleFrame, attributeScope, multiline,
+            spliceSyntax, hereDocumentPolicy);
+        if (hasLiteralSource) bound.retainLiteralSource(literalStart, literalSource);
+        return bound;
     }
     private void retainLiteralSource(SourcePosition start, string code) {
         hasLiteralSource = true;
@@ -5762,9 +5775,7 @@ class ProgramParser {
                     if (arguments.hasBlock && arguments.block.kind != ValueKind.commandValue)
                         throw new YshTypeError("cd block should be Command");
                     auto block = arguments.hasBlock ? cast(YshCommand)arguments.block.callableValue : null;
-                    runCd(words, block !is null, block is null ? "" : block.source,
-                        block !is null && block.attributeScope, mem, block !is null && block.multiline,
-                        block is null ? null : &block.spliceSyntax);
+                    runCd(words, block, mem);
                     return;
                 case "shopt":
                     auto arguments = evalArguments();
@@ -5829,8 +5840,8 @@ class ProgramParser {
                                 (arguments.named !is null && arguments.named.length))
                             throw new YshTypeError(commandName ~ " expects only a Command block");
                         auto command = cast(YshCommand)arguments.block.callableValue;
-                        // RequiredBlockAsFrag discards captured frames, as cd
-                        // and trap do. The OS child inherits the current frame.
+                        // RequiredBlockAsFrag discards captured frames, as trap
+                        // does. The OS child inherits the current frame.
                         mem.lastStatus = runSourceJob([command.source], mem,
                             (string stage, Memory child) { return command.evalInCurrentFrame(child); }, commandName == "fork");
                     } else {
@@ -6749,40 +6760,7 @@ class ProgramParser {
         }
     }
 
-    private void parseCd(Memory mem) {
-        advance(); // cd
-        string[] words;
-        while (!isEndStatement(current_.kind) && current_.kind != TokenKind.leftBrace && current_.kind != TokenKind.leftParen)
-            words ~= readCommandWord(mem);
-        import yshd.expr : ParsedArguments, EvaluatedArguments;
-        ParsedArguments parsed;
-        if (current_.kind == TokenKind.leftParen)
-            parsed = parseTypedArguments("(" ~ collectParenthesizedExpression(true) ~ ")", true);
-        bool literalBlock = current_.kind == TokenKind.leftBrace;
-        auto body = literalBlock ? collectBlock() : "";
-        bool bodyAttributeScope;
-        bool bodyMultiline;
-        auto bodySpliceSyntax = spliceSyntax_;
-        if (literalBlock) parseBlockArgument(body, false);
-        if (!isEndStatement(current_.kind)) throw new ParseError("Unexpected words after cd block");
-        auto arguments = parsed is null ? EvaluatedArguments.init : parsed.eval(mem);
-        if (arguments.positional.length || (arguments.named !is null && arguments.named.length))
-            throw new YshTypeError("cd accepts only a block typed argument");
-        if (literalBlock && arguments.hasBlock) throw new FatalRuntimeError("Can't accept both block expression and literal");
-        bool hasBlock = literalBlock || arguments.hasBlock;
-        if (arguments.hasBlock) {
-            if (arguments.block.kind != ValueKind.commandValue) throw new YshTypeError("cd block should be Command");
-            body = (cast(YshCommand)arguments.block.callableValue).source;
-            bodyAttributeScope = (cast(YshCommand)arguments.block.callableValue).attributeScope;
-            auto command = cast(YshCommand)arguments.block.callableValue;
-            bodyMultiline = command.multiline;
-            bodySpliceSyntax = command.spliceSyntax;
-        }
-        runCd(words, hasBlock, body, bodyAttributeScope, mem, bodyMultiline, &bodySpliceSyntax);
-    }
-
-    private void runCd(string[] words, bool hasBlock, string body, bool bodyAttributeScope, Memory mem,
-            bool bodyMultiline = false, const SpliceSyntax* spliceSyntax = null) {
+    private void runCd(string[] words, YshCommand block, Memory mem) {
         bool physical;
         size_t index;
         for (; index < words.length; ++index) {
@@ -6793,7 +6771,7 @@ class ProgramParser {
         }
         auto operands = words[index .. $];
         if (mem.options.get("strict_arg_parse") && operands.length > 1) throw new UsageError("cd accepts at most one path");
-        if (hasBlock && !operands.length) throw new UsageError("cd requires a path when passed a block");
+        if (block !is null && !operands.length) throw new UsageError("cd requires a path when passed a block");
         auto target = operands.length ? operands[0] : mem.getEnv("HOME");
         if (!target.length && !operands.length) { mem.errorFile.writeln("cd: HOME is not set"); mem.lastStatus = 1; return; }
         if (target == "-") {
@@ -6816,7 +6794,15 @@ class ProgramParser {
             mem.lastStatus = 1;
             return;
         }
-        if (hasBlock) {
+        if (block !is null) {
+            // A forwarded block belongs to its defining scope. As with a
+            // literal cd block, declarations live there after cd returns.
+            // Select its module before updating PWD and through restoration.
+            auto previousGlobal = mem.setActiveGlobalFrame(block.moduleFrame);
+            scope (exit) mem.setActiveGlobalFrame(previousGlobal);
+            bool forwarded = mem.currentFrame !is block.captured;
+            if (forwarded) mem.pushFrame(block.captured);
+            scope (exit) if (forwarded) mem.popFrame();
             mem.directoryStack.push(destination);
             bool restoreFailed, restored;
             void restoreDirectory() {
@@ -6826,7 +6812,7 @@ class ProgramParser {
             }
             scope (exit) restoreDirectory();
             setDirectory(mem, destination);
-            .executeProgram(body, mem, bodyAttributeScope, bodyMultiline, null, false, spliceSyntax);
+            block.evalInCurrentFrame(mem);
             // Restore before deciding the builtin's status. Nonlocal control
             // still runs the same cleanup through the scope guard.
             restoreDirectory();

@@ -939,8 +939,9 @@ private Value callBuiltinFunction(string name, Value[] arguments,
         if (arguments.length != 2 || arguments[0].kind != ValueKind.commandValue ||
                 arguments[1].kind != ValueKind.frameValue)
             throw new YshTypeError("bindFrame() expects Command and Frame");
-        // The reference validates the operands but does not yet bind a fragment.
-        return Value.nullValue();
+        import yshd.program : YshCommand;
+        auto command = cast(YshCommand)arguments[0].callableValue;
+        return Value.closure(ValueKind.commandValue, command.bindFrame(arguments[1].frameValue));
     }
 
     switch (name) {
