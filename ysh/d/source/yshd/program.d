@@ -6658,7 +6658,7 @@ class ProgramParser {
                     scope (exit) mem.options.pop(numbers);
                     .executeProgram(body, mem, false, bodyMultiline, null, false, spliceSyntax);
                 } else {
-                    foreach (name; names) mem.options.set(name, enabled);
+                    foreach (name; names) mem.setShopt(name, enabled);
                 }
                 mem.lastStatus = 0;
                 return;

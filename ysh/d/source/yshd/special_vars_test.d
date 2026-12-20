@@ -60,7 +60,26 @@ version (unittest) {
         assert(mem.getCell("SHELLOPTS").readOnly && !mem.getCell("SHELLOPTS").exported);
         executeProgram("set -u; set -o pipefail; set +u", mem);
         assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
+        executeProgram("shopt --set xtrace; set -x", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail:xtrace");
+        executeProgram("shopt --unset xtrace; shopt --set nullglob", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
+        executeProgram("shopt --set xtrace { shopt --set xtrace }", mem);
+        assert(!mem.options.get("xtrace"));
+        assert(mem.wordVariable("SHELLOPTS") == "hashall:pipefail");
         assertThrown!FatalRuntimeError(executeProgram("SHELLOPTS=x", mem));
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
+        mem.baseEnvironment.set("SHELLOPTS", Value.str("custom_xtrace"));
+        mem.initializeShellEnvironment();
+        mem.initializeDirectory();
+        executeProgram("shopt -s xtrace", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "custom_xtrace:xtrace");
+        executeProgram("set +x", mem);
+        assert(mem.wordVariable("SHELLOPTS") == "custom_xtrace");
+        assert(mem.getCell("SHELLOPTS").exported);
     }
 
     unittest {

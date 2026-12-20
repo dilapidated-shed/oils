@@ -937,17 +937,31 @@ class Memory {
     // core/state.py:MutableOpts.SetOldOption updates the existing cell,
     // preserving its export flag, inherited entries and option order.
     void setOldOption(string name, bool enabled) {
+        options.setOld(name, enabled);
+        updateShellOpts(name, enabled);
+    }
+
+    // shopt also accepts individual set -o flags. Keep temporary option
+    // overlays local and leave group changes to their own defaults.
+    void setShopt(string name, bool enabled) {
+        options.set(name, enabled);
+        if (ShellOptions.isGroup(name)) return;
+        auto spec = ShellOptions.spec(ShellOptions.number(name, true));
+        if (spec.builtin == "set") updateShellOpts(name, enabled);
+    }
+
+    private void updateShellOpts(string name, bool enabled) {
         import std.algorithm : canFind, filter;
         import std.array : split, join, array;
-        options.setOld(name, enabled);
-        if (options.get("no_init_globals")) return;
+        if (options.get("no_init_globals") || options.getBase(name) != enabled) return;
         auto cell = globalFrame.cells.get("SHELLOPTS");
         if (cell is null || cell.value.kind != ValueKind.stringValue) return;
         auto text = cell.value.stringValue;
+        auto names = text.split(":");
         if (enabled) {
-            if (!text.canFind(name)) cell.store(Value.str(text.length ? text ~ ":" ~ name : name));
-        } else if (text.canFind(name)) {
-            cell.store(Value.str(text.split(":").filter!(n => n != name).array.join(":")));
+            if (!names.canFind(name)) cell.store(Value.str(text.length ? text ~ ":" ~ name : name));
+        } else if (names.canFind(name)) {
+            cell.store(Value.str(names.filter!(n => n != name).array.join(":")));
         }
     }
 
