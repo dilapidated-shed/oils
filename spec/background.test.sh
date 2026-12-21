@@ -86,9 +86,10 @@ status=0
 
 set -o errexit
 
+# The children can finish in any order. Check statuses in the parent's wait order.
 pids=''
 for i in 3 2 1; do
-  { sleep 0.0$i; echo $i; exit $i; } &
+  { sleep 0.0$i; exit $i; } &
   pids="$pids $!"
 done
 
@@ -102,9 +103,6 @@ for pid in $pids; do
 done
 
 ## STDOUT:
-1
-2
-3
 status=3
 status=2
 status=1
