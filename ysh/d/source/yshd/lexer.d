@@ -81,6 +81,7 @@ enum TokenKind {
     compose,
     multiply,
     spread,
+    namedBind,
     eggexOperator,
     fatArrow,
     thinArrow,
@@ -287,6 +288,8 @@ class Lexer {
     package bool readHereDocumentsAtNewline;
     package CaptureBoundaries captureBoundaries;
     package size_t captureReadEnd;
+    // Start of a still-open substitution while scanning a quoted word.
+    package size_t unfinishedSubstitution = size_t.max;
     package bool retainedCasePattern;
 
     package void enterShellArrayLiteral() {
@@ -316,6 +319,21 @@ class Lexer {
     }
 
     @property size_t offset() const { return position_; }
+
+    /// A completion proposal, never part of the parsed input. Only the
+    /// editor uses it, and verifies the entire proposal with parseProgram.
+    package string pendingClosers() const {
+        string result;
+        foreach_reverse (boundary; boundaries_) {
+            switch (boundary.close) {
+            case TokenKind.rightParen: result ~= ")"; break;
+            case TokenKind.rightBracket: result ~= "]"; break;
+            case TokenKind.rightBrace: result ~= "}"; break;
+            default: return null;
+            }
+        }
+        return result;
+    }
     @property size_t newlineErrorOffset() const { return newlineErrorOffset_; }
 
     // Conditional delimiters use a fresh lexical context on either side.
@@ -1085,6 +1103,7 @@ class Lexer {
             case "∘": kind = TokenKind.compose; break;
             case "×": kind = TokenKind.multiply; break;
             case "…": kind = TokenKind.spread; break;
+            case "↦": kind = TokenKind.namedBind; break;
             case "⊢": case "⊣": case "⟪": case "⟫": case "⋆":
                 kind = TokenKind.eggexOperator;
                 break;
@@ -1936,6 +1955,7 @@ class Lexer {
             }
             ++position_;
         }
+        unfinishedSubstitution = start;
         throw new LexError(format(
             "unterminated substitution at byte %s", start));
     }

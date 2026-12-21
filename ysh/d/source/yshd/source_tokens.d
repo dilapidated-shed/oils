@@ -266,6 +266,15 @@ package final class SourceTokenTape {
             spans_ ~= SourceSpan(offset(original) + start, offset(original) + original.length, null, null, true);
     }
 
+    // A typed command packet has shell words outside its delimiters and
+    // expression tokens inside. Keep the delimiters with the packet.
+    void typedArguments(string bytes) {
+        auto original = originalBytes(bytes);
+        if (!original.length || original != bytes) unsupported(original.length ? offset(original) : 0);
+        const start = offset(original);
+        spans_ ~= SourceSpan(start, start + original.length, null, null, true);
+    }
+
     private void expressionTrivia(ref SourceToken[] output, string bytes) {
         while (bytes.length) {
             size_t end = 1;
@@ -315,6 +324,7 @@ package final class SourceTokenTape {
         case "->": return "Expr_RArrow";
         case "=>": return "Expr_RDArrow";
         case "=": return "Arith_Equal";
+        case "↦": return "Expr_NamedBind";
         case "<": return "Arith_Less";
         case ">": return "Arith_Great";
         case "<=": return "Arith_LessEqual";

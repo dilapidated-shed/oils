@@ -11,6 +11,7 @@ import std.stdio : File;
 import std.string : indexOf, join, lastIndexOf, strip, startsWith;
 
 import yshd.command : Mutation, VarDecl, executeMutation, executeVarDecl;
+import yshd.command_spans : CommandSpans, FieldSpan;
 import yshd.command_lookup : BuiltinKind, builtinKind, hasProcedure,
     resolveCommand, executablePaths, printResolution;
 import yshd.arith : ShellArithmetic, shellArithmeticEnd, parseShellArithmetic,
@@ -418,6 +419,7 @@ private struct SyntaxSourceCopy {
 // One syntax pass owns these reads. Offsets belong to the original source,
 // including when the validator enters a shorter slice of a capture.
 package final class CaptureBoundaries {
+    package CommandSpans edits;
     private string source;
     private ShellOptions options;
     private CaptureBoundary[CaptureKey] reads;
@@ -1108,6 +1110,7 @@ class ProgramParser {
     private HereDocumentPreview documentPreview_;
     private HereDocumentPolicy hereDocumentPolicy_;
     private CaptureBoundaries captureBoundaries_;
+    private CommandSpans edits_;
     private bool readingToken_;
     private SyntaxCursor scannedSyntax_;
     private size_t nestedSyntaxRestart_ = size_t.max;
@@ -1166,6 +1169,7 @@ class ProgramParser {
             const start = current_.offset;
             const commandCount = syntaxCommands_.length;
             parseStatement();
+            if (edits_ !is null) edits_.statement(source_, start, current_.offset);
             if (retainSyntaxTree_) {
                 assert(syntaxCommands_.length <= commandCount + 1);
                 if (syntaxCommands_.length == commandCount) syntaxCommands_ ~= cast(SyntaxNode)null;
@@ -1744,6 +1748,8 @@ class ProgramParser {
     }
 
     private void parseCommandWords(bool firstWord = true, bool attributeBlock = false, bool captureSyntax = false) {
+        const base = edits_ is null ? size_t.max : edits_.offset(source_);
+        auto site = base == size_t.max ? null : edits_.command(base + current_.offset);
         parsedSimple_ = current_.kind != TokenKind.breakKeyword && current_.kind != TokenKind.continueKeyword &&
             !(current_.kind == TokenKind.name && current_.text == "exit" && completeCommandWord(source_, current_));
         bool hasTyped;
@@ -1778,6 +1784,7 @@ class ProgramParser {
                 hasTyped = true;
                 // Attached brackets can also be part of an ordinary shell word.
                 if (current_.kind == TokenKind.leftBracket && !spaceBeforeArguments()) simpleSyntax = false;
+                if (site !is null) site.opening = base + current_.offset;
                 parseCommandArguments(simpleSyntax ? &typedSyntax : null);
                 if (typedSyntax is null) simpleSyntax = false;
             } else if (current_.kind == TokenKind.leftBrace) {
@@ -1787,6 +1794,7 @@ class ProgramParser {
                 // Grease traverses command words, leaving the block operand alone.
                 auto body = collectBlock();
                 const closing = lastBlockEnd_ - 1;
+                if (site !is null) site.add("block", base + opening, base + opening, base + closing + 1);
                 simpleSyntax = simpleSyntax && syntaxWords.length != 0 &&
                     (parserOptions_ is null || parserOptions_.get("parse_brace"));
                 SyntaxNode[] children;
@@ -1806,8 +1814,17 @@ class ProgramParser {
                 bool inspectDependency = activeDependencies !is null && (dependencyArgv0 || sudoArgument);
                 bool observeSource = inspectDependency || sourceRewrite_ !is null || sourceTokenTape_ !is null;
                 auto parts = readCommandWord(null, firstWord, firstWord ? WordUse.command : WordUse.argument,
-                    true, historyTrail_ !is null || observeSource || simpleSyntax ? &end : null,
+                    true, historyTrail_ !is null || observeSource || simpleSyntax || site !is null ? &end : null,
                     simpleSyntax || observeSource ? &sourceParts : null);
+                if (site !is null && end > start) {
+                    if (firstWord && lastWordStatic_ && parts.length == 1) site.name = parts[0];
+                    site.add(firstWord ? "command" : "word", base + start, base + start, base + end);
+                    if (lastWordStatic_ && parts.length == 1) {
+                        site.fields[$ - 1].literal = true;
+                        site.fields[$ - 1].word = parts[0];
+                    }
+                    site.wordsEnd = site.insertion = base + end;
+                }
                 if (sourceRewrite_ !is null) rewriteWords ~= RewriteWord(source_[start .. end], sourceParts);
                 if (sourceTokenTape_ !is null && end > start)
                     sourceTokenTape_.word(source_[start .. end], sourceParts);
@@ -1976,11 +1993,11 @@ class ProgramParser {
     }
 
     private void validateTestList(string source) {
-        .validateTestList(source, parserOptions_, &spliceSyntax_);
+        .validateTestList(source, parserOptions_, &spliceSyntax_, edits_ is null ? null : captureBoundaries_);
     }
 
     private void validateExpression(string source) {
-        .validateExpression(source, parserOptions_, &spliceSyntax_);
+        .validateExpression(source, parserOptions_, &spliceSyntax_, false, edits_ is null ? null : captureBoundaries_);
     }
 
     private auto parseTypedArguments(string source, bool validateNested = false, SyntaxNode* singleSyntax = null) {
@@ -2024,6 +2041,7 @@ class ProgramParser {
             collectBracketedExpression("lazy argument list", end, true);
             arguments = source_[opening .. end];
         }
+        if (sourceTokenTape_ !is null) sourceTokenTape_.typedArguments(arguments);
         return .parseTypedArguments(arguments, true, parserOptions_, &spliceSyntax_, null, syntax,
             syntax !is null ? &syntaxCapture : null, captureBoundaries_);
     }
@@ -3048,7 +3066,7 @@ class ProgramParser {
     }
 
     private string removedRedirect(size_t length) const {
-        if (historyTrail_ is null && sourceTokenTape_ is null) return " ";
+        if (historyTrail_ is null && sourceTokenTape_ is null && edits_ is null) return " ";
         // Keep subsequent word offsets when mapping back to the input.
         auto spaces = new char[length];
         spaces[] = ' ';
@@ -3172,6 +3190,7 @@ class ProgramParser {
             bool moveDescriptor;
         }
         Redirection[] redirects;
+        FieldSpan[] redirectFields;
         SyntaxNode[] redirectSyntax;
         bool leadingRedirect;
         string commandSource;
@@ -3292,9 +3311,15 @@ class ProgramParser {
             auto trackCompletion = historyTrail_ !is null && historyTrail_.completing;
             BraceWordPart[] operandParts;
             auto parts = operandParser.readCommandWord(null, false, WordUse.argument, true,
-                trackCompletion || sourceTokenTape_ !is null ? &wordEnd : null,
+                trackCompletion || sourceTokenTape_ !is null || edits_ !is null ? &wordEnd : null,
                 retainSyntaxTree_ || sourceTokenTape_ !is null ? &operandParts : null);
             if (parts.length != 1) throw new YshError("redirect requires exactly one operand");
+            if (edits_ !is null && !duplicate) {
+                const base = edits_.offset(statementSource);
+                if (base != size_t.max)
+                    redirectFields ~= FieldSpan("redirect", base + begin, base + rawStart,
+                        base + operandStart + wordEnd);
+            }
             if (sourceTokenTape_ !is null) {
                 if (prefixLength)
                     sourceTokenTape_.token(statementSource[begin .. begin + prefixLength],
@@ -3384,9 +3409,17 @@ class ProgramParser {
                     if (sourceTokenTape_ !is null)
                         sourceTokenTape_.pushMaskedSource(commandSource, statementSource[0 .. statementEnd]);
                     scope (exit) if (sourceTokenTape_ !is null) sourceTokenTape_.popMaskedSource();
+                    const prior = edits_ is null ? 0 : edits_.sites.length;
+                    if (edits_ !is null) edits_.mask(commandSource, statementSource[0 .. statementEnd]);
                     .parseProgram(commandSource, returnMode_, parserOptions_, variableChecker_, attributeScope_, multiline_,
-                        leadingRedirect, &spliceSyntax_, documentPreview_, hereDocumentPolicy_, null, null, null,
+                        leadingRedirect, &spliceSyntax_, documentPreview_, hereDocumentPolicy_,
+                        edits_ is null ? null : captureBoundaries_, null, null,
                         null, sourceTokenTape_);
+                    if (edits_ !is null && prior < edits_.sites.length && !compound) {
+                        auto owner = edits_.sites[prior];
+                        if (owner.command) foreach (field; redirectFields)
+                            owner.add(field.kind, field.label, field.start, field.end);
+                    }
                 }
             }
             consumeStatement();
@@ -3755,6 +3788,8 @@ class ProgramParser {
 
         string[] names;
         bool untyped = true;
+        scope (success) if (edits_ !is null)
+            foreach (name; names) edits_.shadow(source_, current_.offset, name);
         while (true) {
             if (current_.kind != TokenKind.name) {
                 throw new ParseError(format(
@@ -3909,6 +3944,7 @@ class ProgramParser {
                     retainSyntaxTree_ ? &binding : null, retainSyntaxTree_ ? &syntaxCapture : null, captureBoundaries_);
                 if (retainSyntaxTree_) lhs ~= binding;
                 if (assignmentScope == AssignmentScope.local) variableChecker_.mutate(name);
+                if (edits_ !is null) edits_.shadow(source_, current_.offset, name);
             }
             if (retainSyntaxTree_ && contiguousOperator) {
                 auto expression = syntaxExpression(rhs);
@@ -4203,6 +4239,7 @@ class ProgramParser {
         const opening = current_.offset;
         auto body = collectBlock(true);
         const bodyEnd = lastBlockEnd_ - 1;
+        if (edits_ !is null) edits_.declare(source_, lastBlockEnd_, false, name, namedParameters, restNamedName);
 
         foreach (parameter; parameters) variableChecker_.declare(parameter.name);
         foreach (parameter; namedParameters) variableChecker_.declare(parameter.name);
@@ -4344,6 +4381,7 @@ class ProgramParser {
         auto bodyStart = current_.offset;
         auto body = collectBlock();
         const bodyEnd = lastBlockEnd_;
+        if (edits_ !is null) edits_.declare(source_, bodyEnd, true, name, signature.named, signature.restNamed);
         foreach (parameter; wordParameters) variableChecker_.declare(parameter.name);
         foreach (parameter; signature.positional) variableChecker_.declare(parameter.name);
         foreach (parameter; signature.named) variableChecker_.declare(parameter.name);
@@ -5646,14 +5684,19 @@ class ProgramParser {
                     auto operand = words.length ? words[0 .. 1] : words;
                     runShellControl(commandName, operand, mem, mem.currentCommandLocation);
                     return;
-                case "true": case "false": case ":": case "echo": case "write":
+                case "write":
+                    if (arguments.hasBlock || arguments.positional.length ||
+                            (typedArguments !is null && (source_[typedOffset] == '[' || !arguments.named.length)))
+                        throw new UsageError("write expects only eager named options after its words");
+                    runWrite(words, arguments.named, mem);
+                    return;
+                case "true": case "false": case ":": case "echo":
                 case "set": case "alias": case "unalias": case "source": case ".": case "eval": case "type":
                     if (typedArguments !is null || hasBlock) throw new UsageError(commandName ~ " does not accept typed arguments");
                     switch (commandName) {
                     case "true": case ":": mem.lastStatus = 0; break;
                     case "false": mem.lastStatus = 1; break;
                     case "echo": runEcho(words, mem); break;
-                    case "write": runWrite(words, mem); break;
                     case "set": runSet(words, mem); break;
                     case "alias": runAlias(words, mem); break;
                     case "unalias": runUnalias(words, mem); break;
@@ -8400,27 +8443,9 @@ class ProgramParser {
         return true;
     }
 
-    private void runWrite(string[] words, Memory mem) {
-        string separator = "\n", ending = "\n";
-        bool noNewline, jsonEncoding, j8Encoding;
-        string[] arguments;
-        bool flags = true;
-        for (size_t index; index < words.length; ++index) {
-            auto word = words[index];
-            if (flags && word == "--") { flags = false; continue; }
-            if (flags && (word == "--sep" || word == "--end")) {
-                if (++index == words.length) throw new UsageError(word ~ " requires an argument");
-                if (word == "--sep") separator = words[index];
-                else ending = words[index];
-            } else if (flags && word == "--json") jsonEncoding = true;
-            else if (flags && word == "--j8") j8Encoding = true;
-            else if (flags && word == "-n") noNewline = true;
-            else if (flags && word.length > 1 && word[0] == '-') throw new UsageError("write: invalid flag " ~ word);
-            else { flags = false; arguments ~= word; }
-        }
-        if (noNewline) ending = "";
-        auto encoding = jsonEncoding ? WriteEncoding.json : (j8Encoding ? WriteEncoding.j8 : WriteEncoding.plain);
-        mem.outputFile.write(renderWrite(arguments, separator, ending, encoding));
+    private void runWrite(string[] words, YshDict named, Memory mem) {
+        import yshd.write_options : writeOutput;
+        mem.outputFile.write(writeOutput(words, named));
         mem.lastStatus = 0;
     }
 
@@ -8556,7 +8581,11 @@ class ProgramParser {
         auto word = readScalarWord(mem, false, false, assignmentPosition || assignmentBuiltin,
             sourceParts, !assignment || assignmentBuiltin, sourceEnd,
             assignment ? TildeMode.assignment : TildeMode.leading, assignmentEquals);
-        if (checkBraces) detectBraceWord(*sourceParts, source_);
+        if (checkBraces) {
+            auto braces = detectBraceWord(*sourceParts, source_);
+            if (edits_ !is null && braces.present) lastWordStatic_ = false;
+        }
+        if (edits_ !is null && (word.hasGlob(true) || word.hasExtendedGlob)) lastWordStatic_ = false;
         if (syntaxOnly_) return [word.text(true)];
         return commandWordArguments(word, mem, use, assignment);
     }
@@ -11159,6 +11188,7 @@ void parseProgram(string source, ReturnMode returnMode = ReturnMode.shell, Shell
         parser.groupSyntaxLines_ = unsupportedTreeAt !is null;
         parser.sourceRewrite_ = sourceRewrite;
         parser.sourceTokenTape_ = tape;
+        if (captureBoundaries !is null) parser.edits_ = captureBoundaries.edits;
         parser.parse();
         if (tree !is null) *tree = parser.syntaxCommands_;
         if (unsupportedTreeAt !is null) *unsupportedTreeAt = parser.firstUnsupportedSyntax_;

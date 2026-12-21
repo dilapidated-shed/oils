@@ -2,6 +2,9 @@
 
 See [Trying Grease with a programmer’s keyboard](semantic-keys.md) for
 the experimental operators, intentional pattern fixes and independent tests.
+Try [editing a command](command-fields.md) with `grease --edit`. The
+prototype reads Grease D source, selects whole fields and explains declared
+options without running the buffer.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 

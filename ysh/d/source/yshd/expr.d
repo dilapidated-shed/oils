@@ -858,6 +858,7 @@ private class AttributeExpr : Expr {
 private struct CallArgument {
     Expr expression;
     bool named;
+    bool dedicatedBind;
     string name;
     string spread;
 }
@@ -2844,6 +2845,7 @@ private class Parser {
 
     // Mirrors grammar.pgen2: power -> atom trailer* ['**' factor].
     private Expr parsePower() {
+        const head = current_.offset;
         Expr left = parseAtom();
 
         while (current_.kind == TokenKind.leftBracket ||
@@ -2872,7 +2874,9 @@ private class Parser {
                 left = new SubscriptExpr(left, index);
             } else if (current_.kind == TokenKind.leftParen) {
                 const offset = current_.offset;
-                left = new CallExpr(left, parseArguments(false), source_, offset);
+                auto simple = cast(VariableExpr)left;
+                left = new CallExpr(left, parseArguments(false, false, head,
+                    simple is null ? null : simple.name_), source_, offset);
             } else {
                 auto accessKind = current_.kind;
                 advance();
@@ -2911,7 +2915,16 @@ private class Parser {
         return new SliceExpr(lower, upper);
     }
 
-    ParsedArguments parseArguments(bool allowBlock, bool deferEvaluation = false) {
+    private static bool isNamedBinder(TokenKind kind) {
+        return kind == TokenKind.namedBind || kind == TokenKind.equal;
+    }
+
+    ParsedArguments parseArguments(bool allowBlock, bool deferEvaluation = false,
+            size_t head = size_t.max, string owner = null) {
+        auto edits = syntaxCaptures_ is null ? null : syntaxCaptures_.edits;
+        const base = edits is null ? size_t.max : edits.offset(source_);
+        auto site = edits is null ? null : edits.arguments(base, current_.offset, head, lastConsumedEnd_, owner);
+        if (site !is null) site.deferred = deferEvaluation;
         require(deferEvaluation ? TokenKind.leftBracket : TokenKind.leftParen, deferEvaluation ? "[" : "(");
         auto arguments = new ParsedArguments();
         arguments.lazy_ = deferEvaluation;
@@ -2923,9 +2936,18 @@ private class Parser {
                 if (group > (allowBlock ? 2 : 1))
                     throw new ParseError("too many typed-argument groups");
                 if (retainSyntaxAtoms_) arguments.syntaxSemicolons_ = group;
+                if (site !is null) {
+                    if (group == 1) site.needComma = false;
+                    else site.insertion = base + current_.offset;
+                }
                 advance();
                 continue;
             }
+            const label = current_.offset;
+            size_t valueStart = label;
+            string key;
+            string role = group == 2 ? "block" : "positional";
+            if (site !is null && group != 2) site.needComma = true;
             if (group == 2) {
                 if (arguments.block_ !is null) throw new ParseError("expected one block argument");
                 arguments.block_ = parseTest();
@@ -2934,19 +2956,35 @@ private class Parser {
                 if (deferEvaluation) throw new ParseError("Spread arguments in lazy calls are not translated");
                 auto spread = current_.text;
                 advance();
+                role = "spread";
+                valueStart = current_.offset;
+                if (site !is null && group == 1) site.hasNamedSpread = true;
                 auto expression = parseTest();
-                arguments.items_ ~= CallArgument(expression, group == 1, "", spread);
-            } else if (current_.kind == TokenKind.name && lexer_.peek().kind == TokenKind.equal) {
+                arguments.items_ ~= CallArgument(expression, group == 1, false, "", spread);
+            } else if (current_.kind == TokenKind.name && isNamedBinder(lexer_.peek().kind)) {
                 auto name = current_.text;
                 advance();
-                require(TokenKind.equal, "=");
-                arguments.items_ ~= CallArgument(parseTest(), true, name);
+                const dedicated = current_.kind == TokenKind.namedBind;
+                advance();
+                role = "named";
+                key = name;
+                valueStart = current_.offset;
+                arguments.items_ ~= CallArgument(parseTest(), true, dedicated, name);
             } else {
                 if (group == 1) throw new ParseError("expected named argument");
                 arguments.items_ ~= CallArgument(parseTest());
             }
+            if (site !is null) {
+                site.add(role, base + label, base + valueStart, base + lastConsumedEnd_, key);
+                if (group < 2 && current_.kind == TokenKind.comma) site.needComma = false;
+            }
             if (current_.kind == TokenKind.comma) { advance(); continue; }
             if (current_.kind != TokenKind.semicolon) break;
+        }
+        if (site !is null) {
+            site.end = base + current_.offset + 1;
+            site.namedOnly = group == 1;
+            if (group < 2) site.insertion = site.end - 1;
         }
         require(closing, deferEvaluation ? "]" : ")");
         return arguments;
@@ -3482,14 +3520,19 @@ void augmentPlace(string target, string op, string rhs, Memory mem,
 
 /// A testlist preserves the written tuple in the tree, and still yields a
 /// List when evaluated. Calls and defaults keep their own comma grammar.
-package void validateTestList(string source, ShellOptions options, const SpliceSyntax* spliceSyntax) {
-    (new Parser(source, true, options, spliceSyntax)).parseTestList();
+package void validateTestList(string source, ShellOptions options, const SpliceSyntax* spliceSyntax,
+        CaptureBoundaries captures = null) {
+    auto parser = new Parser(source, true, options, spliceSyntax);
+    parser.syntaxCaptures_ = captures;
+    parser.parseTestList();
 }
 
 /// Build the expression tree without looking up names or evaluating it.
 void validateExpression(string source, ShellOptions options = null, const SpliceSyntax* spliceSyntax = null,
-        bool casePattern = false) {
-    (new Parser(source, true, options, spliceSyntax)).parse(casePattern);
+        bool casePattern = false, CaptureBoundaries captures = null) {
+    auto parser = new Parser(source, true, options, spliceSyntax);
+    parser.syntaxCaptures_ = captures;
+    parser.parse(casePattern);
 }
 
 package string expressionOperatorId(string spelling) {
@@ -3567,6 +3610,7 @@ private SyntaxNode syntaxArguments(ParsedArguments arguments, ExpressionSyntaxAt
         }
         SyntaxField[] field;
         if (!argument.spread) field ~= SyntaxField("name", SyntaxNode.token("Expr_Name", argument.name));
+        if (argument.dedicatedBind) field ~= SyntaxField("bind", SyntaxNode.token("Expr_NamedBind", "↦"));
         field ~= SyntaxField("value", value);
         named ~= SyntaxNode.record("NamedArg", field);
     }
@@ -3893,7 +3937,8 @@ ParsedArguments parseTypedArguments(string source, bool validateNested = false, 
     auto parser = new Parser(source, validateNested, options, spliceSyntax);
     parser.retainSyntaxAtoms_ = singleSyntax !is null || argumentSyntax !is null;
     parser.syntaxAtoms_.capture = capture;
-    if (parser.retainSyntaxAtoms_) parser.syntaxCaptures_ = captures;
+    if (parser.retainSyntaxAtoms_ || (captures !is null && captures.edits !is null))
+        parser.syntaxCaptures_ = captures;
     bool deferEvaluation = parser.current_.kind == TokenKind.leftBracket;
     auto arguments = parser.parseArguments(!deferEvaluation, deferEvaluation);
     if (parser.current_.kind != TokenKind.eof) throw new ParseError("unexpected token after typed arguments");
