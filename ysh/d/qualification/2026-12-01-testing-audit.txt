@@ -1,0 +1,528 @@
+D TRANSLATION OF GREASE — TESTING METHODOLOGY AUDIT
+Audit date: December 1, 2026
+Repository: dilapidated-shed/oils
+Inspected branch: d/ysh-first-slice
+Source: 49ab2115764cac32023c2f4e060fb25bf1894078
+Tree: b62ccef2dadf2037b6efe72eda9f415dc7428629
+
+SCOPE AND RESULT
+
+The tests contain real checks of byte output, statuses, ordering, state, native
+process behavior and error handling. The principal defects are uneven assertion
+coverage and incomplete regression gating. A green result must be interpreted
+as the specific assertions and protected cases that ran.
+
+No repository file, branch, pull request, issue, allowance or inherited fixture
+was changed. The accompanying patch is a review proposal prepared outside the
+checkout. Mutation examples below are source-based predictions, not executed
+mutant results. The unmodified exact-source CI binary was used for 18 bounded
+local probes.
+
+The audit identifies:
+* A stale-result path in both collection wrappers.
+* An October 27 pass floor that leaves 91 current inherited passes outside its
+  generic protection.
+* A shared-read collection gate that does not reject new ordinary failures.
+* Filesystem ordering erased by sort in the focused completion cases.
+* Unasserted stderr, masked producer statuses and stripped terminal newlines.
+* Untested completion filename bytes and valid-substitution side effects.
+* Specific changes that strengthen evidence without altering inherited tests
+  or widening their allowances.
+
+1. HISTORICAL AND CURRENT EVIDENCE
+
+The source is the merge of dilapidated-shed/oils PR #11,
+“Complete filenames, directories, and shell names in native D”:
+https://github.com/dilapidated-shed/oils/pull/11
+
+The November 19 ledger row records native 903/1,119 and reference 1,045/1,119.
+That historical row is not a current qualification. The ledger's separate
+inventory-completeness row calls its 216 failures “Current”; that wording is
+stale. README also calls the November 19 receipt current. PORTING's opening
+section is explicitly dated November 19 and should remain historical.
+
+dilapidated-shed/oils PR #9, “Recall interactive shell history with arrow keys,”
+reports the later 949/1,119 result:
+https://github.com/dilapidated-shed/oils/pull/9
+
+This audit recovered independent current-source evidence for that same count:
+https://github.com/dilapidated-shed/oils/actions/runs/46513220421
+https://github.com/dilapidated-shed/oils/actions/runs/46513220421/job/142181807785
+
+That push run checks out 49ab2115764cac32023c2f4e060fb25bf1894078, completes
+successfully, and preserves the following results:
+* Inherited selection: 81 fixtures, 1,119 cases.
+* Native D: 949 plain pass, 170 FAIL.
+* Actual minimal reference: 1,046 plain pass, 73 FAIL.
+* Shared builtin-read: native 62/64, reference 63/64.
+* Unit executions: 63 CLI-inclusive modules and 62 library modules.
+
+“Modules passed unittests” is a module count, not the number of assertions or
+semantic cases. Zero inherited regressions means zero losses against the
+October 27 protected pass set.
+
+The workflow explicitly selects the PR head SHA or push SHA. The successful
+PR-head ysh-d run is 46511806267; the separate oils workflow 46511806314 failed.
+The audit does not claim that every workflow was green.
+
+The downloaded artifact is ysh-d-partial-49ab2115764cac32023c2f4e060fb25bf1894078,
+artifact ID 15424156497. Its ZIP SHA-256 is:
+d51461c30bc84a6a298d960b5a95f0293573dd1d3c6296117b786d1647535f63
+
+The runtime SHA-256 is:
+63b99a6a5e25127bd0df326100cd286b4b41c55d7b69ad73ed6546fadd74714c
+
+The included cli-version receipt binds that runtime to the inspected source.
+Its scope is SOURCE_HOST_ONLY; managed admission is NOT_VERIFIED. The current
+paired-case table SHA-256 is:
+8d12ae4ffdac3fd0ff817a04b89ef6ad05e8b05ecfa616a97affc3e5aa7f75ee
+
+These are source/host results. They establish neither complete language
+compatibility nor independent package, Android, NetBSD or physical-device
+acceptance. The full suite and actual reference were not rerun locally.
+
+2. THE HARNESS IS CAPABLE OF EXACT COMPARISON; MANY CASES OMIT ASSERTIONS
+
+test/sh_spec.py captures stdout and stderr separately with communicate(), and
+EqualAssertion compares the captured value directly. It does not generally
+strip output or sort it. The harness can detect spaces, tabs, missing linefeeds,
+extra linefeeds and stream swaps when the fixture actually specifies them.
+
+CreateAssertions defaults the whole case's exit status to zero. It does not
+default unspecified stdout or stderr to empty. Its automatic stderr assertion
+only forbids the Python traceback substring. Thus an ordinary extra diagnostic
+can escape a fixture that specifies only stdout and status.
+
+The completion qualifier runs 48 selected cases in both shells, requiring 96
+plain pass cells. Those cases have handwritten expected results. Calling this
+pure differential testing would misdescribe it. Its omissions remain
+significant: the selected completion cases have no explicit stderr contracts.
+
+Existing useful controls must be retained:
+* Word-list order and duplicate candidates.
+* Variable frame order and repeated shadowed names.
+* Export-name deduplication and dynamic visibility.
+* Action order and word-list placement.
+* Prefix/suffix decoration and fallback behavior.
+* Several explicit no-match, usage and substitution-failure statuses.
+* Invalid syntax prevents substitution and premature output.
+* Directory symlinks, dangling symlinks and selected raw path spelling.
+* Broader native tests for I/O failure, process identity, descriptor restoration,
+  actual umask effects and resource-limit enforcement.
+
+The audit concerns what those checks leave unobserved.
+
+3. CONCRETE IMPLEMENTATION MUTATIONS AND THEIR DETECTION BOUNDARIES
+
+M1 — Reverse each filesystem candidate array.
+Location: completion_files.d, collection/return path at lines 29–45.
+Change the normal return to reverse candidates before returning, or sort it.
+
+Predicted result: survives the focused completion qualifier. All selected
+filesystem actions with multiple results are followed by sort. Direct actions
+in the remaining cases have at most one candidate per filesystem action.
+The word-list and variable-order fixtures would catch sorting in their own
+paths; this is specifically a filesystem-order defect.
+
+M2 — Emit ordinary stderr on every completion.
+Location: start of runCompgen, program.d around line 3565.
+Example added statement:
+    mem.writeDiagnostic("compgen: audit-noise");
+
+Predicted result: survives the focused completion assertions, which do not
+specify stderr. Do not use the forbidden traceback text as the noise control,
+because that special case is already detected.
+
+M3 — Remove completion runtime diagnostics.
+Location: program.d, diagnostics in the FatalRuntimeError and Errexit handlers
+around lines 3646 and 3649.
+
+Predicted result: the existing runtime-failure completion cases still see their
+expected status/output. They do not establish diagnostic presence or bytes.
+
+M4 — Evaluate a successful word list twice and emit only the second result.
+Location: program.d around line 3644.
+Proposed mutant:
+    try {
+        compgenWords(wordSource, mem);
+        emit(compgenWords(wordSource, mem), true);
+    }
+
+Predicted result: current successful substitution fixtures still print the
+same candidates. Their substitutions echo/printf candidate text; they do not
+count durable side effects. The malformed-syntax sentinel still passes because
+the preliminary parse prevents this code from running for rejected syntax.
+
+M5 — Drop or rewrite unusual filename bytes.
+Location: completion_files.d around lines 35–44.
+Examples: reject names containing LF or a high byte; replace invalid UTF-8 with
+a replacement character; trim trailing spaces.
+
+Predicted result: the focused path fixtures lack those inputs. They include
+ordinary ASCII names and an internal space, but no tab, LF, CR, ESC or invalid
+UTF-8 filename. The existing internal-space case would catch stripping all
+spaces; it does not catch trimming only terminal spaces.
+
+M6 — Leak the directory stream.
+Location: remove scope (exit) closedir(stream) at completion_files.d line 27.
+
+Predicted result: short-lived focused completion cases do not perform enough
+repeated enumerations to expose the leak or inspect open-descriptor effects.
+A sustained low-FD-limit control or explicit open/close accounting is needed.
+
+M7 — Omit process-exit trace records.
+Location: TraceState.processEnd, trace.d around line 127.
+Make the method a no-op.
+
+Predicted result: current inherited xtrace cases such as case 6, “external and
+builtin,” fail because the required “; process PID: status 1” line is absent.
+All 20 xtrace cases were FAIL in the October 27 candidate baseline, so the
+generic inherited regression gate does not reject those losses. The inspected
+focused qualifiers do not select ysh-xtrace, and trace_test.d does not assert
+processEnd lines. This is a prediction about the inspected gates, not a
+completed mutant build or proof about every possible workflow.
+
+Individual-assertion blind spots:
+* A successful multi-candidate compgen invocation may have its erroneous status
+  replaced by sort's status and then by a following echo. Other explicit status
+  fixtures can catch broader status mutations. Capture the producer status
+  immediately, before sorting or running another command.
+* compgen-files case 3 captures an absolute pathname in command substitution.
+  Trailing linefeeds are stripped. A localized extra-final-LF bug can survive
+  this assertion. A global extra-LF mutation would be caught by other cases.
+* Workflow smoke comparisons repeatedly capture both actual and expected with
+  command substitution. They preserve internal whitespace but erase trailing
+  linefeeds. Replace those comparisons with byte files, not trimmed strings.
+
+No survival percentage is reported. A mutation run must separately record:
+exact source and mutant diff, successful build and baseline, selected test set,
+mutant execution result, responsible killer test, and whether the mutation is
+equivalent. A failed build is not a killed semantic mutant.
+
+4. REGRESSION COLLECTION AND EVIDENCE INTEGRITY
+
+4.1 Historical floor
+
+run-inherited-spec.py fixes BASELINE to inherited-cases-native-2026-10-27.tsv.
+Its failure condition protects cases marked pass there. The exact current
+artifact contains 858 baseline candidate passes and 949 current passes; 91
+current passes therefore lie outside that generic floor. Some have separate
+focused protection, so “91 entirely untested gains” would be inaccurate.
+
+A new success elsewhere must never compensate for a lost protected case.
+Preserve the October 27 baseline and add a reviewed current per-case pass
+manifest. The proposed manifest records observed FAIL rows for inventory only;
+they are not newly approved waivers. A later pass can improve an observed
+failure, and a previously protected pass must remain pass.
+
+4.2 Shared-read acquisition is not a regression floor
+
+run-shared-read.py requires nonempty, equal candidate/reference case-ID sets,
+prints result counts and then returns zero. It does not reject a new ordinary
+FAIL. Both sides could lose the same rows while satisfying its existing shape
+check. Require the exact source-bound inventory and preserve each accepted
+native/reference pass.
+
+4.3 Stale result replay
+
+Both wrappers reuse a fixed TSV pathname and do not remove the preceding
+table before invoking the harness. If the subprocess starts but exits before
+replacing that table, the wrapper can read old results. Its nonzero status is
+not generally an error because expected fixture failures also return nonzero.
+
+This path was reproduced outside the checkout using the exact current run()
+function, a temporary result directory, synthetic prior pass rows, and
+/usr/bin/false in place of the harness executable. The subprocess exited 1
+without producing results; the current function returned the prior pass rows.
+The proposed function removed the old table and rejected the missing fresh
+result. This proves the acquisition defect, not stale reuse in the hosted run
+and not survival of a compiled D implementation mutation. A missing Python
+executable instead raises an exception; the demonstrated path is a launched
+process failing before writing its new table.
+
+The proposed repair removes the prior per-fixture table before launch, rejects
+infrastructure exits outside the documented ordinary outcome set, validates
+the full row-key set and rejects malformed/unknown result labels. Fresh
+run-specific evidence directories with completion receipts are the stronger
+long-term arrangement. Never clear results while another run is using the
+same directory; separate output roots are necessary for concurrent runs.
+
+4.4 Verdict labels and timeout controls
+
+The wrappers currently classify every label other than FAIL or TIMEOUT as a
+match. The unchanged harness writes TIME. Unknown labels can therefore be
+misclassified as matches.
+
+Credit the current separate qualify-spec-outcomes.grease gate: it rejects both
+TIME and TIMEOUT. Do not claim timeouts pass the complete current workflow.
+The proposed wrappers also reject timeouts when invoked independently and
+validate a closed label set. Preserve raw pass/ok/BUG/N-I/FAIL/TIME labels and
+count them separately; accepted known behavior is not the same claim as
+ordinary success or feature availability.
+
+4.5 Inventory and source identity
+
+Current inherited accounting iterates old baseline case IDs; new cases can be
+outside its accounting. Bind the selected fixture inventory to source bytes,
+case identity and shell mode. A fixture SHA plus ordinal is usable if a changed
+fixture fails closed until reviewed; an unbound ordinal is not stable identity.
+
+The native wrapper and reference must be identified independently. Record the
+actual executable digest, mode, reference source/configuration, harness and
+fixture hashes, relevant environment, locale, timeout policy and run identity.
+A source commit alone does not identify a dirty workspace or a downloaded
+executable.
+
+5. INDEPENDENT EXPECTED RESULTS
+
+5.1 Deterministic traversal order
+
+Removing sort and assuming file-creation order is not a valid repair. Ordinary
+filesystem traversal is not specified by the fixture's creation sequence.
+
+Propose a narrow directory-entry provider that can supply a controlled
+sequence to the real completion-to-emission path:
+    zeta, alpha, middle
+Directory: p
+Directory classifications: zeta and middle are directories; alpha is a file.
+
+Literal expected outputs:
+    compgen -f p/
+    stdout bytes: p/zeta\np/alpha\np/middle\n
+    status: 0
+    stderr: empty
+
+    compgen -d p/
+    stdout bytes: p/zeta\np/middle\n
+    status: 0
+    stderr: empty
+
+The test must execute final runCompgen emission as well as candidate filtering.
+A helper-only test would miss sorting subsequently introduced in emit. The
+production path should continue using its actual opendir/readdir/stat adapter;
+real-filesystem fixtures retain integration coverage for it.
+
+The provider can also exercise read errors after a partial enumeration, type
+checks, open/close accounting and raw byte entries. Those are separate contracts.
+A test-only C ABI interposer is an alternative if a production injection hook
+would be intrusive, but it adds platform coupling. The audit specifies the
+contract; the supplied patch does not implement this provider seam.
+
+5.2 Filename bytes and candidate boundaries
+
+For one candidate in directory p with basename x followed by byte b, expected
+stdout is the literal byte sequence:
+    70 2f 78 b 0a
+
+A systematic matrix can cover b from 01 through ff, excluding 2f (slash).
+NUL cannot occur in a filesystem name; a NUL-containing prefix is a distinct
+argument-validation case. Include multibyte and malformed sequences as well
+as the single-byte matrix.
+
+Examples:
+    filename p/x<TAB>q -> 70 2f 78 09 71 0a
+    filename p/x<LF>q  -> 70 2f 78 0a 71 0a
+    filename p/x<FF>   -> 70 2f 78 ff 0a
+    filename p/x<SP>   -> 70 2f 78 20 0a
+
+Prepare filename and oracle bytes independently of the shell's encoder:
+binary fixtures or a literal byte manifest decoded by a host utility. Compare
+complete files with cmp, including their lengths and EOF. A JSON Unicode
+escape for U+00FF is not an oracle for a single invalid UTF-8 byte ff.
+
+LF-separated CLI output loses candidate-boundary information: one filename
+containing LF can resemble multiple output records. Add typed candidate-array
+checks. Also use decorations: one candidate p/a<LF>b must emit
+    [p/a\nb]\n
+with -P '[' -S ']'. Splitting it into two candidates gives different decoration
+bytes. Never split candidate output on LF and then sort it to test arbitrary
+filename bytes.
+
+5.3 Status and diagnostics
+
+For an ordinary successful literal word-list completion:
+    stdout = second\nfirst\nfirst\n
+    stderr = empty
+    exit = 0
+
+For a nonmatching word list or nonexistent directory:
+    stdout = empty
+    stderr = empty
+    exit = 1
+
+For an invalid flag:
+    stdout = empty
+    exit = 2
+    stderr must identify compgen and the invalid flag.
+
+Success silence is an immediate exact contract. Error wording must be an
+explicit native contract or separate native/reference golden bytes when
+formatting differs. Do not erase source positions, prefixes, whitespace or
+entire diagnostics under an undocumented normalization. The current native
+-q wording was recorded as “ysh-d: compgen: invalid flag -q” plus one LF; that
+observation is not itself a proof that the wording is the desired standard.
+
+Record normal exits, signals and timeouts distinctly. Capture the producer
+status at its own process boundary; a later successful comparison must not
+overwrite it.
+
+5.4 Side effects
+
+Preseed witness with bytes seed. Execute:
+    compgen -W '$(printf x >> witness; printf "a b")'
+
+Require:
+    stdout = a\nb\n
+    stderr = empty
+    exit = 0
+    witness = seedx exactly
+
+Double evaluation yields seedxx. Also test the valid no-match case: the
+substitution still runs once, stdout is empty, status is 1, witness is seedx.
+Retain the invalid-syntax case proving zero evaluations.
+
+For filesystem effects, compare names, content, modes, symlink targets and
+relevant process state against an independently prepared before/after
+manifest. Do not make atime equality an accidental requirement: directory
+reads may legitimately change access metadata. Only promise effects the
+contract actually requires.
+
+5.5 Accidental agreement
+
+A reference comparison is useful evidence for compatibility, but it cannot
+resolve a shared omission or a transformation that erases differences. Both
+implementations can:
+* Produce extra stderr ignored by the assertions.
+* Lose ordering through the same downstream sort.
+* Agree on a known unimplemented or buggy reference behavior.
+* Depend on the same locale, filesystem or encoding mistake.
+* Construct expected bytes through the same faulty helper.
+* Be accidentally routed through the same executable.
+* Produce no new evidence while a stale result table is reused.
+
+Keep literal reviewed oracles, independently captured effects and acquisition
+negative controls alongside paired execution. Existing handwritten expected
+results already provide part of that independence. Do not automatically bless
+an output merely because both shells produced it.
+
+The native runtime also executes several qualification controller scripts.
+Use the existing external inherited harness or another independently checked
+observer for the final evidence decision, rather than relying solely on the
+shell under test to judge its own assertions.
+
+6. LOCAL EXACT-BINARY PROBES
+
+The downloaded unmodified D binary was invoked on this Linux x86_64 container.
+Ten singleton filename cases covered:
+trailing space; tab; interior LF; terminal LF; CR; invalid UTF-8 ff; backslash;
+wildcard punctuation; leading dash; and a multibyte micro sign.
+
+For each, output equaled the literal expected file bytes, stderr was empty and
+the process exited zero. File creation and expected output used explicit
+numeric bytes decoded by the host printf utility, not the shell's own byte
+escape formatter. cmp ran as a separate host observation.
+
+Eight further invocations covered:
+* Successful substitution: witness changed from seed to seedx exactly.
+* Invalid substitution syntax: witness stayed seed; status 2 and no stdout.
+* Literal word-list order and duplicates.
+* No-match silence and status 1.
+* Invalid flag: status 2, empty stdout, recorded native diagnostic.
+* Invalid-UTF-8 query prefix selecting the original ff filename.
+* NUL-containing prefix: status 1, no stdout or stderr.
+* Decorated filename containing LF.
+
+The two error diagnostics are recorded observations against current native
+wording. They are not a newly established cross-implementation byte contract.
+
+The proposed new fixture was parse-checked with this native binary. It was not
+run through the inherited Python-2 harness or the actual reference in this
+container. No compiler was installed and no mutant binary was built. These
+bounded probes show current behavior worth protecting; they do not establish
+that the old tests would detect its loss.
+
+7. PROPOSED REPOSITORY CHANGES
+
+The supplied patch is unapplied. It contains a concrete first proposal:
+* Harden both existing collection wrappers against stale TSV reuse, unexpected
+  verdict labels, unexpected inventories and standalone timeouts.
+* Add a source-bound observed-case manifest and protect current plain passes,
+  while retaining the historical baseline and original harness allowances.
+* Add compgen-observable.test.sh and register its nine cases in the focused
+  qualifier. These assert success/no-match stderr, producer status before
+  membership sorting, once-only valid-substitution effects, decorated LF
+  filenames, invalid UTF-8 bytes and prefixes, and missing-directory silence.
+* Correct “current” versus historical documentation and add a source-bound
+  evidence receipt for the inspected checkpoint.
+
+The new .test.sh file uses the project's existing shared-fixture interface;
+Grease remains the qualification controller. The Python changes are edits to
+the existing inherited-harness adapters, not a replacement Grease runtime.
+
+Additional changes are specified here for review but are not implemented in
+the supplied patch:
+* The controlled directory-entry provider and end-to-end order/resource tests.
+* Raw-file replacements for command-substitution smoke comparisons.
+* Reviewed per-implementation error-diagnostic golden files.
+* A wider filename-byte matrix and typed candidate-boundary tests.
+* Run-specific evidence directories and complete raw stdout/stderr/effect
+  archives, with independent acquisition negative controls.
+
+Those additional changes are necessary before claiming every listed blind
+spot is closed. The patch must not be described as complete mutation coverage.
+
+The proposed Python adapters passed syntax compilation; the full combined
+patch passed git apply --check without being applied. Both checkpoint
+validators accepted the 82 verified artifact inventories. Negative controls
+rejected a lost later pass despite a compensating gain, missing/extra cases,
+unknown verdicts, duplicate checkpoint rows, changed fixture hashes, and
+shared-read pass/allowance losses. The original-versus-proposed stale-TSV
+control was also executed as described above. These are evidence-gate
+controls, not more shell examples or a fresh full candidate/reference run.
+TIME is a rejected timeout; TIMEOUT is rejected as an unknown original label.
+The complete patched pipeline still needs a fresh candidate/reference run
+after approval.
+
+The controlled-order fixture must kill reverse/sort mutations. The side-effect
+fixture must kill duplicate evaluation. A successful completion stderr check
+must kill added noise. A byte fixture must kill a named byte-rewriting mutant.
+Retain each mutation's scope and result; do not substitute total test counts.
+
+8. SOURCE REFERENCES
+
+All file references below use the inspected immutable source.
+
+Workflow:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/.github/workflows/ysh-d.yml
+
+Inherited harness (assertions, raw capture, result labels):
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/test/sh_spec.py
+
+Inherited collector:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/run-inherited-spec.py
+
+Shared-read collector:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/run-shared-read.py
+
+Timeout gate:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/qualify-spec-outcomes.grease
+
+Completion qualifier and focused fixtures:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/qualify-compgen.grease
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/compgen-files.test.sh
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/compgen.test.sh
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/compgen-names.test.sh
+
+Candidate enumeration and shell emission:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/source/yshd/completion_files.d
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/source/yshd/program.d
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/core/completion.py
+
+Trace regression example:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/source/yshd/trace.d
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/spec/ysh-xtrace.test.sh
+
+Historical/current documentation:
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/qualification/translation-ledger.tsv
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/README.md
+https://github.com/dilapidated-shed/oils/blob/49ab2115764cac32023c2f4e060fb25bf1894078/ysh/d/PORTING.md
