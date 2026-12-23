@@ -77,7 +77,13 @@ The expanded checks exercise 135 paired token cases and 92 paired rewrites. They
 
 Compare complete scripts by running each interpreter with `--tool tokens` on standard input and saving exit status, stdout and stderr separately. Compare accepted and rejected inputs separately. A file can have an exact token report and still fail during execution. For instance, the execution tests also check that a command like `xargs -I {}` gets its literal replacement argument.
 
-Unsupported controls still require status 2, empty stdout and no file effects. Token reports still reject shell array initializers (including `declare -a`) and OSH double brackets inside parameter defaults. Rewriting still rejects an ordinary redirect following a here-document. Arithmetic `for ((…))` headers and some malformed-input diagnostics remain outside token parity. The 21 syntax-tree comparisons have their own coverage.
+Unsupported controls still require status 2, empty stdout and no file effects. Token reports still reject shell array initializers (including `declare -a`) and OSH double brackets inside parameter defaults. Rewriting still rejects an ordinary redirect following a here-document. Arithmetic `for ((…))` headers and some malformed-input diagnostics remain outside token parity.
+
+### Places and command operators, 23 December 2026
+
+The next replay expands the checks to 156 paired token cases and 28 abbreviated trees. It checks the location of a stray closing parenthesis inside a command list and both bytes of the retired `..` range operator. A closing `]` outside an expression or bracket argument can be an ordinary word. The expression parser still owns the closing bracket in `$[len([1])]`.
+
+An ordinary Place retains its name and blame token in the tree. The reference rejects field and index destinations such as `&d.key` and `&xs[0]` at the trailer. Those cases still expect a parse error. The [execution regression](../source/yshd/invocation_order_test.d) checks that `call &out->setValue(42)` sets the variable, bitwise operations stay inside the expression and `call 3 > limit` cannot create a file named `limit`.
 
 ## Additional OSH results
 

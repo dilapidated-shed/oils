@@ -54,6 +54,13 @@ proc compare (name, mode, source, status, witness; normalizeIdentity = false) {
 }
 
 compare parameter-and-closure ysh 'cmd ("${word:-$(touch sentinel)}"; form=^(echo hi))' 0 'typed_args:(ArgList'
+compare place-output ysh 'read --all (&answer) >sentinel' 0 'blame_tok:<Expr_Name answer>'
+compare place-pair ysh 'var pair = &first, &second' 0 'left:<Arith_Amp "&">'
+compare place-method ysh 'call (&out)->setValue($(touch sentinel))' 0 'var_name:out'
+compare direct-place-method ysh 'call &out->setValue(42)' 0 'var_name:out'
+compare call-comparison ysh 'call 1 > sentinel' 0 'expr.Compare'
+compare place-field ysh 'read --all (&d.key)' 2 'Places in containers not implemented yet'
+compare place-index ysh 'var p = &xs[0]' 2 'Places in containers not implemented yet'
 compare function-case ysh 'run() { case ("${kind:-a}") { ("a") { echo yes } (else) { return 1 } }; }' 0 'case_arg.YshExpr'
 compare retained-case osh 'case "$item" in (*.o|*.a) echo build ;;& *) echo other ;; esac' 0 'Op_DSemiAmp'
 compare malformed-closure ysh 'cmd (^ (touch sentinel))' 2 'Syntax error in expression (near Id.Arith_Caret)'

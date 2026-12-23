@@ -1138,6 +1138,7 @@ class ProgramParser {
     private bool lastWordStatic_;
     private bool retainSyntaxTree_;
     private bool groupSyntaxLines_;
+    private bool inCommandList_;
     private size_t firstUnsupportedSyntax_ = size_t.max;
     private SyntaxNode[] syntaxCommands_;
     private SourceTokenTape sourceTokenTape_;
@@ -1990,7 +1991,7 @@ class ProgramParser {
         }
         .parseProgram(source, mode, parserOptions_, variableChecker_, attributeScope, multiline_, false, &spliceSyntax_,
             documentPreview_, hereDocumentPolicy_, captureBoundaries_, tree, null, rewriteChild ? sourceRewrite_ : null,
-            sourceTokenTape_ !is null && sourceTokenTape_.containsStart(source) ? sourceTokenTape_ : null);
+            sourceTokenTape_ !is null && sourceTokenTape_.containsStart(source) ? sourceTokenTape_ : null, true);
     }
 
     private SyntaxCursor syntaxFailure() const {
@@ -2771,7 +2772,18 @@ class ProgramParser {
         return true;
     }
 
+    private void unexpectedRightParen(size_t offset, bool expectingCommand) {
+        auto message = expectingCommand ? "Invalid word while parsing command" :
+            inCommandList_ ? "Invalid word while parsing command list" :
+            "Invalid word while parsing command line (Id.Op_RParen)";
+        auto error = new ParseError(message);
+        error.locate(source_, offset);
+        throw error;
+    }
+
     private bool tryExecuteAsync(Memory mem, ref CommandScanner statement) {
+        if (current_.kind == TokenKind.rightParen)
+            unexpectedRightParen(current_.offset, true);
         if (!pipelineStatementStart(current_.kind) && current_.kind != TokenKind.bang) return false;
         auto start = current_.offset;
         auto scanner = statementScannerAt(start, &statement);
@@ -2822,6 +2834,9 @@ class ProgramParser {
                 return true;
             }
             if (depth == 0 && token.timingPrefix) timedStage = true;
+            if (depth == 0 && token.kind == TokenKind.rightParen)
+                unexpectedRightParen(start + token.offset, isPipelineOperator(previous) ||
+                    previous == TokenKind.andIf || previous == TokenKind.orIf || previous == TokenKind.bang);
             // Grease's background launcher uses stdout pipes and does not
             // consult the operator spellings rejected by the foreground path.
             if (depth == 0 && isPipelineOperator(token.kind) && !timedStage) separators ~= token;
@@ -2876,7 +2891,15 @@ class ProgramParser {
             (string stage, Memory child) { executeProgram(stage, child); return child.lastStatus; }, false);
     }
 
+    // Like '=', 'call' introduces an expression. Unlike '=', it enters
+    // the command parser as a name. Its &, |, < and > are expression tokens.
+    private bool startsCallExpression() const {
+        return current_.kind == TokenKind.name && current_.text == "call" &&
+            completeCommandWord(source_, current_);
+    }
+
     private bool pipelineStatementStart(TokenKind kind) const {
+        if (startsCallExpression()) return false;
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace || kind == TokenKind.ifKeyword ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
             isRedirectOperator(kind) || isProcessSubstitution(kind) ||
@@ -3094,6 +3117,7 @@ class ProgramParser {
     }
 
     private bool redirectableStatementStart(TokenKind kind) const {
+        if (startsCallExpression()) return false;
         return kind == TokenKind.name || kind == TokenKind.leftParen || kind == TokenKind.leftBracket || kind == TokenKind.leftBrace ||
             kind == TokenKind.integer || kind == TokenKind.floating || kind == TokenKind.percent || kind == TokenKind.ellipsis ||
             isRedirectOperator(kind) || isProcessSubstitution(kind) || kind == TokenKind.extendedGlobOpen ||
@@ -11600,7 +11624,7 @@ void parseProgram(string source, ReturnMode returnMode = ReturnMode.shell, Shell
         HereDocumentPreview documentPreview = null,
         HereDocumentPolicy hereDocumentPolicy = HereDocumentPolicy.allow,
         CaptureBoundaries captureBoundaries = null, SyntaxNode[]* tree = null, size_t* unsupportedTreeAt = null,
-        SourceRewrite sourceRewrite = null, SourceTokenTape tape = null) {
+        SourceRewrite sourceRewrite = null, SourceTokenTape tape = null, bool inCommandList = false) {
     ProgramParser parser;
     try {
         if (captureBoundaries is null && documentPreview is null)
@@ -11611,6 +11635,7 @@ void parseProgram(string source, ReturnMode returnMode = ReturnMode.shell, Shell
         parser.suppressInitialTimeKeyword_ = suppressInitialTimeKeyword;
         parser.retainSyntaxTree_ = tree !is null;
         parser.groupSyntaxLines_ = unsupportedTreeAt !is null;
+        parser.inCommandList_ = inCommandList;
         parser.sourceRewrite_ = sourceRewrite;
         parser.sourceTokenTape_ = tape;
         parser.parse();

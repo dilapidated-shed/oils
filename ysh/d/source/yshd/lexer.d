@@ -547,9 +547,13 @@ class Lexer {
                 (retainedCasePattern || (emitNewlines_ && !expressionCommand_ &&
                     (!expressionDepth_ || boundary.shellArray) &&
                     !declarationBody && braceInWord(token.offset)))) token.kind = TokenKind.name;
-        token.wordBracket = emitNewlines_ && options_ !is null && !options_.get("parse_bracket") &&
-            !expressionCommand_ && !bracketArguments_ && !boundary.expression && !substitution && !conditional &&
-            (token.kind == TokenKind.leftBracket || token.kind == TokenKind.rightBracket);
+        // A closing ] has no special meaning in a command word unless
+        // an argument list or expression actually opened a bracket.
+        const ordinaryBrackets = options_ !is null && !options_.get("parse_bracket");
+        token.wordBracket = emitNewlines_ && !expressionCommand_ && !bracketArguments_ &&
+            !boundary.expression && !substitution && !conditional &&
+            ((token.kind == TokenKind.leftBracket && ordinaryBrackets) ||
+             (token.kind == TokenKind.rightBracket && (ordinaryBrackets || boundary.close != TokenKind.rightBracket)));
         if (!token.wordBracket && (token.kind == TokenKind.leftBrace || token.kind == TokenKind.leftBracket || token.kind == TokenKind.leftParen)) {
             auto close = token.kind == TokenKind.leftBrace ? TokenKind.rightBrace
                 : token.kind == TokenKind.leftBracket ? TokenKind.rightBracket : TokenKind.rightParen;

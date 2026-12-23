@@ -56,6 +56,37 @@ version (unittest) {
         return path;
     }
 
+    unittest {
+        foreach (strict; [false, true]) {
+            auto mem = memory();
+            mem.options.set("ysh:all", strict);
+            executeProgram("echo ] first] ]last\necho $(echo ])", mem);
+            assert(contents(mem.outputFile) == "] first] ]last\n]\n");
+            assert(mem.lastStatus == 0 && contents(mem.errorFile) == "");
+        }
+    }
+
+    unittest {
+        auto path = directory();
+        scope (exit) rmdirRecurse(path);
+        auto mem = memory();
+        mem.options.set("ysh:all", true);
+        mem.setGlobal("directory", Value.str(path));
+        executeProgram(`
+            call &out->setValue(42)
+            assert [out === 42]
+            call 1 & 3
+            call 1 | 2
+            cd "$directory" {
+                var limit = 2
+                call 3 > limit
+                call 1 < limit
+            }
+        `, mem);
+        assert(!exists(buildPath(path, "limit")), "call interpreted comparison as redirection");
+        assert(mem.lastStatus == 0 && contents(mem.errorFile) == "");
+    }
+
     // These command sources and outcomes are checked against the actual
     // retained interpreter in the original sh_spec harness. They exercise
     // the common invocation boundary rather than GetOpts' parsing algorithm.
