@@ -66,6 +66,12 @@ def validate(reference, native, directory, mode):
         ("case subject", ("-c", 'case $(touch unwanted) in ("a b"|$(touch unwanted)) echo word ;; esac'), b"", 0),
         ("bare case", ("-c", "case x in x) touch unwanted ;; esac"), b"", 2 if mode == "ysh" else 0),
         ("compact braces", ("-c", "echo {} after {}"), b"", 0),
+        ("closing bracket words", ("-c", "echo ] first] ]last | cat"), b"", 0),
+        ("closing bracket in substitution", ("-c", "echo $(echo ]) >unwanted"), b"", 0),
+        ("stray parenthesis", ("-c", "touch unwanted; echo )"), b"", 2),
+        ("missing pipeline command", ("-c", "echo hi | )"), b"", 2),
+        ("unexpected command", ("-c", "echo hi; )"), b"", 2),
+        ("function body delimiter", ("-c", "f() { echo ); }"), b"", 2),
         ("trailing terminator spaces", ("-c", "if ! cat <<'E'\nx\nE  \t\r\n\nthen echo y; fi\n"), b"", 0),
         ("adjacent loop documents", ("-c", "while cat <<-A | cat <<B\n\tx\n\tA\ny\nB\ndo echo y; done\n"), b"", 0),
         ("last terminator", ("-c", "cat <<E\nx\nE"), b"", 0),
@@ -83,6 +89,15 @@ def validate(reference, native, directory, mode):
         ])
     if mode == "ysh":
         cases.extend([
+            ("retired range", (), b"proc foo {\n  for i in (0 .. stop) { touch unwanted }\n}\n", 2),
+            ("inclusive range", ("-c", "for i in (0 ..= stop) { touch unwanted }"), b"", 0),
+            ("half-open range", ("-c", "for i in (0 ..< stop) { touch unwanted }"), b"", 0),
+            ("nested command list", (), b"proc foo {\n  echo )\n}\n", 2),
+            ("expression then bracket", ("-c", "echo $[len([1])] ] | cat"), b"", 0),
+            ("place call", ("-c", "call &out->setValue(42)"), b"", 0),
+            ("output place", ("-c", "read --all (&out)"), b"", 0),
+            ("call comparison", ("-c", "call 1 > unwanted"), b"", 0),
+            ("call bitwise", ("-c", "call 1 & 3 | 2"), b"", 0),
             ("case in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; case (x) { (1) { echo done } })}\nEOF\n"), b"", 0),
             ("word and expression arms", ("-c", "case (x) { (1) | (2) { touch unwanted } (else) { echo y } }"), b"", 0),
             ("word arms", ("-c", "case (x) { a | b { touch unwanted } }"), b"", 0),

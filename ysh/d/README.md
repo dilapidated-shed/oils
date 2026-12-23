@@ -202,8 +202,8 @@ abbreviated trees for supported commands and expressions, including redirects,
 nested substitutions, arithmetic, `if` branches, plain shell assignments,
 command environment bindings, tilde prefixes, procedures, and functions. It
 also prints retained shell function bodies, control-flow commands, legacy and
-expression `case` arms, common Eggex patterns, typed command arguments and
-closures, and shell parameter expansions in words and expressions. Additional
+expression `case` arms, common Eggex patterns, typed command arguments,
+ordinary Places, closures, and shell parameter expansions in words and expressions. Additional
 covered forms include literal command blocks, retained conditionals, extended
 globs, and single retained assignments with indexing, append, or an unkeyed
 array initializer. The source tree qualification compares exact CLI output

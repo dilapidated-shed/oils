@@ -2775,6 +2775,16 @@ private class Parser {
         return parsePower();
     }
 
+    // ysh/expr_parse.py classifies '..' as Unknown_DDot. The shared lexer
+    // has already matched the longer '..<', '..=' and '...' tokens. Check
+    // here so shell words such as ../lib inside a command or array stay raw.
+    private void rejectRetiredRange() {
+        if (current_.kind != TokenKind.dot || !source_[current_.offset .. $].startsWith("..")) return;
+        auto error = new ParseError("Use ..< for half-open range, or ..= for closed range (OILS-ERR-16)");
+        error.locate(source_, current_.offset, 2);
+        throw error;
+    }
+
     // Mirrors grammar.pgen2: power -> atom trailer* ['**' factor].
     private Expr parsePower() {
         Expr left = parseAtom();
@@ -2808,6 +2818,7 @@ private class Parser {
                 left = new CallExpr(left, parseArguments(false), source_, offset);
             } else {
                 auto accessKind = current_.kind;
+                rejectRetiredRange();
                 advance();
                 if (current_.kind != TokenKind.name) {
                     throw new ParseError(format(
@@ -2916,6 +2927,7 @@ private class Parser {
     }
 
     private Expr parseAtom() {
+        rejectRetiredRange();
         auto token = current_;
         switch (token.kind) {
         case TokenKind.caret:
@@ -2948,8 +2960,11 @@ private class Parser {
             advance();
             // expr_to_ast.py rejects place_trailer here. Parenthesized
             // Places and ->setValue() still take ordinary trailers.
-            if (current_.kind == TokenKind.dot || current_.kind == TokenKind.leftBracket)
-                throw new ParseError("Places in containers not implemented yet");
+            if (current_.kind == TokenKind.dot || current_.kind == TokenKind.leftBracket) {
+                auto error = new ParseError("Places in containers not implemented yet");
+                error.locate(source_, current_.offset);
+                throw error;
+            }
             return new PlaceExpr(name);
         case TokenKind.nullKeyword:
             advance();
@@ -3555,6 +3570,7 @@ private SyntaxNode syntaxTupleStart(BraceWordPart atom, SyntaxNode first) {
         return SyntaxNode.token(id, atom.token.kind == TokenKind.charValue ? atom.source : atom.token.text);
     switch (atom.token.kind) {
     case TokenKind.comma: return SyntaxNode.token("Arith_Comma", ",");
+    case TokenKind.amp: return SyntaxNode.token("Arith_Amp", "&");
     case TokenKind.leftParen:
         if (first is null || !atom.source[1 .. $].stripLeft().startsWith(")"))
             return SyntaxNode.token("Op_LParen", "(");
@@ -3635,6 +3651,15 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
     }
     if (auto variable = cast(VariableExpr)expr)
         return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
+    if (auto place = cast(PlaceExpr)expr) {
+        // expr.Place keeps the name token, not the leading ampersand.
+        // expr_to_ast.py rejects container trailers before building this node.
+        return SyntaxNode.record("expr.Place", [
+            SyntaxField("blame_tok", SyntaxNode.token("Expr_Name", place.name)),
+            SyntaxField("var_name", SyntaxNode.leaf(place.name)),
+            SyntaxField("ops", SyntaxNode.array([])),
+        ]);
+    }
     if (auto regex = cast(EggexExpr)expr) return regex.syntax_;
     auto scalar = cast(ScalarStringExpr)expr;
     auto array = cast(ArrayStringExpr)expr;
@@ -3786,6 +3811,19 @@ package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, co
 
 unittest {
     import yshd.program : syntaxTreeText;
+    import std.exception : assertThrown;
+    auto options = new ShellOptions(true);
+    auto input = syntaxTreeText("read --all (&answer)", options);
+    assert(input.indexOf("(expr.Place blame_tok:<Expr_Name answer> var_name:answer ops:[])") >= 0, input);
+    auto tuple = syntaxTreeText("var pair = &first, &second", options);
+    assert(tuple.indexOf(`left:<Arith_Amp "&">`) >= 0, tuple);
+    assert(tuple.indexOf("var_name:first") >= 0 && tuple.indexOf("var_name:second") >= 0, tuple);
+    assertThrown!ParseError(syntaxTreeText("read --all (&d.key)", options));
+    assertThrown!ParseError(syntaxTreeText("var p = &xs[0]", options));
+}
+
+unittest {
+    import yshd.program : syntaxTreeText;
     auto options = new ShellOptions(true);
     auto input = syntaxTreeText("var valid = s ~ / ⟪ 'ab' ⋆ ⟫ /", options);
     foreach (name; ["Eggex_InputStart", "Eggex_ZeroOrMore", "Eggex_InputEnd"])
@@ -3881,6 +3919,25 @@ package void assertValue(Value value, Memory mem) {
         mem.outputFile.writeln(prettyValue(value, terminalWidth(mem.outputFile.fileno()), "Value isn't true: "));
         throw new YshError("assertion");
     }
+}
+
+unittest {
+    import std.exception : collectException;
+    import yshd.program : sourceTokenReport;
+    auto options = new ShellOptions(true);
+    foreach (source; ["var x = 1..4", "var x = ..4", "echo $[1..4]",
+            "if (\n  x .. y\n) { echo yes }",
+            "case (x) {\n  ((1 .. 3)) { echo yes }\n}",
+            "proc p {\n  fork {\n    for i in (0 .. n) { echo $i }\n  }\n}"]) {
+        auto error = collectException!ParseError(sourceTokenReport(source, options, "[ stdin ]", false));
+        assert(error !is null && error.status == 2);
+        assert(error.msg == "Use ..< for half-open range, or ..= for closed range (OILS-ERR-16)");
+        assert(error.sourceSpan.length == 2);
+        assert(error.sourceSpan.source.ptr + error.sourceSpan.offset == source.ptr + source.indexOf(".."));
+    }
+    foreach (source; ["1..<4", "1..=4", "d.key", "f(...xs)", "'..'", ":| .. ../lib |",
+            "$(echo ..)", "${a:-..}"])
+        validateExpression(source, options);
 }
 
 unittest {
