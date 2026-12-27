@@ -10,6 +10,9 @@ cd "$root"
 var native = "$root/ysh/d/.build/ysh-d"
 test -x "$native"
 test -x "$root/bin/osh"
+# bin/osh can already exist while the native Python modules are building.
+# Do not let a startup failure lower the reference pass count.
+"$root/bin/osh" -c true
 mkdir -p "$root/ysh/d/.build/qualification"
 var output = $(mktemp -d "$root/ysh/d/.build/qualification/seven-osh.XXXXXX")
 echo "Evidence in $output"
@@ -40,6 +43,10 @@ proc observe (fixture, count) {
     # Retain failed cases, but refuse crashes, incomplete tables, unexpected
     # labels, timeout verdicts and missing or reordered case numbers.
     test "$status" -le 1
+    if env LC_ALL=C grep -aq '^ImportError:' "$stem.log" {
+      echo "Incomplete shell build in $stem.log" >&2
+      exit 1
+    }
     tail -n +2 "$stem.tsv" | cut -f 1 | diff -u "$expected" -
     if (all) {
       test "$(grep -Ec '^[0-9]+	osh	(pass|ok(-[0-9]+)?|FAIL|N-I|BUG)$' "$stem.tsv")" -eq "$count"
@@ -58,6 +65,7 @@ if (all) {
   var fixtures = @(env PYTHONPATH=.:vendor python2.7 test/sh_spec.py --print-table @specs |
                     awk '$1 == "osh" { print $2 }')
   test $[len(fixtures)] -gt 0
+  printf '%s\n' @fixtures > "$output/fixtures.txt"
   for fixture in (fixtures) {
     var n = $(env PYTHONPATH=.:vendor python2.7 test/sh_spec.py --list "spec/$fixture.test.sh" | wc -l)
     test "$n" -gt 0

@@ -4,10 +4,10 @@ The previous D tree was [82379c8](https://github.com/dilapidated-shed/oils/commi
 
 | Suite | Cases | Previous D | Current D | Python | Only Python passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 135 OSH fixtures | 2,796 | 2,471 | 2,626 | 2,602 | 0 |
+| 135 OSH fixtures | 2,760 | 2,438 | 2,593 | 2,569 | 0 |
 | 84 active YSH fixtures | 1,163 | 1,100 | 1,100 | 1,087 | 0 |
 
-OSH counts include shell-specific alternatives. D has 2,534 strict passes, 92 accepted alternatives, 145 failures and 25 cases marked N-I. The previous D tree missed 152 cases accepted by Python. Matching case numbers across all files shows 155 newly accepted D cases and no previously accepted case lost. YSH still has [63 shared failures](active-shared-failures.tsv). Neither suite establishes equivalence on arbitrary programs.
+OSH counts include shell-specific alternatives. D has 2,501 strict passes, 92 accepted alternatives, 142 failures and 25 cases marked N-I. The previous D tree missed 152 cases accepted by Python. Matching case numbers across all files shows 155 newly accepted D cases and no previously accepted case lost. YSH still has [63 shared failures](active-shared-failures.tsv). Neither suite establishes equivalence on arbitrary programs.
 
 ## Repeat the comparison
 
