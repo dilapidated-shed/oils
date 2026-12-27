@@ -3037,11 +3037,13 @@ class ProgramParser {
         return true;
     }
 
-    private string commandFragment(size_t sourceStart, size_t begin, size_t end, CommandScanner scanner) {
+    private string commandFragment(size_t sourceStart, size_t begin, size_t end, CommandScanner scanner,
+            size_t headerStart = size_t.max, SourceTokenTape tape = null) {
         import std.string : stripLeft;
         // The separator may follow an escaped space or a backslash-newline.
         // Trailing whitespace can belong to the command's last word.
-        auto header = stripLeft(source_[sourceStart + begin .. sourceStart + end]);
+        if (headerStart == size_t.max) headerStart = sourceStart + begin;
+        auto header = stripLeft(source_[headerStart .. sourceStart + end]);
         auto fragment = header;
         auto offsets = scanner.documents().keys;
         sort(offsets);
@@ -3054,10 +3056,12 @@ class ProgramParser {
             if (!appended) { fragment ~= '\n'; appended = true; }
             fragment ~= source_[sourceStart + document.bodyStart .. sourceStart + document.endOffset];
         }
-        if ((retainSyntaxTree_ || sourceTokenTape_ !is null) && captureBoundaries_ !is null && appended) {
+        if (tape is null) tape = sourceTokenTape_;
+        if (((retainSyntaxTree_ && captureBoundaries_ !is null) || tape !is null) && appended) {
             void recordSlice(string copy, string original, size_t offset) {
-                if (sourceTokenTape_ !is null) sourceTokenTape_.recordFragment(copy, original[offset .. offset + copy.length]);
-                if (retainSyntaxTree_) captureBoundaries_.registerSyntaxCopy(copy, original, offset);
+                if (tape !is null) tape.recordFragment(copy, original[offset .. offset + copy.length]);
+                if (retainSyntaxTree_ && captureBoundaries_ !is null)
+                    captureBoundaries_.registerSyntaxCopy(copy, original, offset);
             }
             recordSlice(fragment[0 .. header.length], header, 0);
             auto next = header.length + 1;
@@ -4277,18 +4281,19 @@ class ProgramParser {
                 }
                 adjustDepth(depth, token);
             }
-            auto suffix = commandFragment(suffixStart, 0, suffixEnd, scanner);
-            auto group = source_[bodyStart .. bodyEnd];
             if (tape !is null) {
-                // The nested redirect parser owns the braces and operands.
-                // Preserve original offsets instead of joining copied strings.
-                if (!source_[suffixStart .. $].startsWith(suffix))
-                    throw new ParseError("Token output is not yet translated for a deferred function redirect");
-                body = source_[bodyStart .. suffixStart + suffix.length];
-            } else body = group ~ " " ~ suffix;
-            if (retainSyntaxTree_ && captureBoundaries_ !is null) {
-                captureBoundaries_.registerSyntaxCopy(body[0 .. group.length], group, 0);
-                captureBoundaries_.registerSyntaxCopy(body[group.length + 1 .. $], suffix, 0);
+                // The scanner starts at the redirect. Keep the preceding
+                // group in the same header slice, then map each deferred
+                // body independently of commands following the definition.
+                body = commandFragment(suffixStart, 0, suffixEnd, scanner, bodyStart, tape);
+            } else {
+                auto suffix = commandFragment(suffixStart, 0, suffixEnd, scanner);
+                auto group = source_[bodyStart .. bodyEnd];
+                body = group ~ " " ~ suffix;
+                if (retainSyntaxTree_ && captureBoundaries_ !is null) {
+                    captureBoundaries_.registerSyntaxCopy(body[0 .. group.length], group, 0);
+                    captureBoundaries_.registerSyntaxCopy(body[group.length + 1 .. $], suffix, 0);
+                }
             }
             bodyEnd = suffixStart + suffixEnd;
             auto offsets = scanner.documents().keys;
@@ -12598,7 +12603,8 @@ unittest {
         assert(!exists(sentinel));
         assertThrown!ParseError(tokens("echo before\nf() { echo incomplete"));
         assert(tokens("f() { cat; } <<EOF\nok\nEOF\n").count("Undefined_Tok") == 1);
-        assertThrown!ParseError(tokens("f() { cat; } <<EOF; echo later\nok\nEOF\n"));
+        assert(tokens("f() { cat; } <<EOF; echo later\nok\nEOF\n").count("Undefined_Tok") == 1);
+        assertThrown!ParseError(tokens("f() { cat; } <<EOF; echo later\nok\n"));
         assertThrown!ParseError(tokens("f() { }"));
         if (ysh) {
             assertThrown!ParseError(tokens("f() { echo $((1 + 2)); }"));

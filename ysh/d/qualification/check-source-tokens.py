@@ -148,6 +148,10 @@ def validate(reference, native, directory, mode):
             ("prefixed strings", ("-c", "echo r'''raw''' u'''\\u{3bc}''' b'''\\y61'''"), b"", 0),
             ("multiline expressions", ("-c", '''var x = $"""\n  foo "$a"\n  $[1 + 2]\n  """'''), b"", 0),
         ])
+    for spelling in ("f()", "function f"):
+        for redirects, bodies in (("<<E", "ok\nE\n"), ("<<E <<F", "one\nE\n$second\nF\n")):
+            text = f"echo first\n{spelling} {{ cat; }} {redirects}; touch unwanted\n{bodies}"
+            cases.append((f"deferred {spelling} {redirects}", ("-c", text), b"", 0))
     for name, args, stdin, status in cases:
         expected = observe(reference, directory, *args, stdin=stdin)
         assert expected[0] == status, (mode, name, expected)
@@ -155,19 +159,7 @@ def validate(reference, native, directory, mode):
         assert actual == expected, (mode, name, actual, expected)
         assert not (directory / "unwanted").exists(), (mode, name)
 
-    unsupported = (
-        "echo first\nf() { cat; } <<E; touch unwanted\nok\nE\n",
-        "echo first\nfunction f { cat; } <<E; touch unwanted\nok\nE\n",
-    )
-    for source in unsupported:
-        expected = observe(reference, directory, "-c", source)
-        assert expected[0] == 0 and expected[1], (mode, source, expected)
-        status, stdout, stderr = observe(native, directory, "-c", source)
-        assert status == 2 and not stdout and b"Token output is not yet translated" in stderr, (
-            mode, source, status, stdout, stderr,
-        )
-        assert not (directory / "unwanted").exists(), (mode, source)
-    return len(cases) + len(unsupported)
+    return len(cases)
 
 
 def main():
