@@ -61,6 +61,8 @@ proc observe (fixture, count) {
 }
 
 if (all) {
+  # The timing fixture needs GNU awk after sh_spec clears the environment.
+  env -i "PATH=$[ENV.PATH]" gawk --version > "$output/gawk-version.txt"
   var specs = @(find spec -maxdepth 1 -name '*.test.sh' | env LC_ALL=C sort)
   var fixtures = @(env PYTHONPATH=.:vendor python2.7 test/sh_spec.py --print-table @specs |
                     awk '$1 == "osh" { print $2 }')

@@ -6,7 +6,7 @@ the experimental operators, intentional pattern fixes and independent tests.
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
 The [December 27 comparison](qualification/osh-and-ysh.md) expands the
-shell checks to all 135 OSH fixtures. D accepts 2,593 of 2,760 cases,
+shell checks to all 135 OSH fixtures. D accepts 2,594 of 2,760 cases,
 including every case accepted by the Python shell. This comparison is
 separate from the active YSH tests below.
 

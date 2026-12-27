@@ -4,14 +4,16 @@ The previous D tree was [82379c8](https://github.com/dilapidated-shed/oils/commi
 
 | Suite | Cases | Previous D | Current D | Python | Only Python passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 135 OSH fixtures | 2,760 | 2,438 | 2,593 | 2,569 | 0 |
+| 135 OSH fixtures | 2,760 | 2,439 | 2,594 | 2,569 | 0 |
 | 84 active YSH fixtures | 1,163 | 1,100 | 1,100 | 1,087 | 0 |
 
-OSH counts include shell-specific alternatives. D has 2,501 strict passes, 92 accepted alternatives, 142 failures and 25 cases marked N-I. The previous D tree missed 152 cases accepted by Python. Matching case numbers across all files shows 155 newly accepted D cases and no previously accepted case lost. YSH still has [63 shared failures](active-shared-failures.tsv). Neither suite establishes equivalence on arbitrary programs.
+OSH counts include shell-specific alternatives. D has 2,502 strict passes, 92 accepted alternatives, 141 failures and 25 cases marked N-I. The previous D tree missed 152 cases accepted by Python. Matching case numbers across all files shows 155 newly accepted D cases and no previously accepted case lost. YSH still has [63 shared failures](active-shared-failures.tsv). Neither suite establishes equivalence on arbitrary programs.
+
+Python missed the timing-sensitive SIGINT test in `builtin-trap` case 27 during this run. It produced the accepted result in isolation, bringing Python's total to 2,570 if included. D accepted that case in the full run. The Python-only count is zero either way.
 
 ## Repeat the comparison
 
-Build both interpreters with the [workflow](../../../.github/workflows/ysh-d.yml) through the Python reference step. From the repository root run each command separately.
+Build both interpreters with the [workflow](../../../.github/workflows/ysh-d.yml) through the Python reference step. Ensure GNU awk runs with only PATH in its environment. The timing test invokes it after the harness clears library search paths. From the repository root run each command separately.
 
 ```
 python3 ysh/d/qualification/run-inherited-spec.py --require-reference-parity
@@ -23,6 +25,8 @@ The second command discovers the OSH fixtures with the original harness's `--pri
 For a before-and-after comparison, use the same observer from this revision on both builds. Join the tables by fixture and zero-based case, counting `pass` and `ok` results including numbered alternatives. Verify both directions, since newly passing tests can conceal regressions in the total.
 
 ## What the checks cover
+
+The [resource-limit check](qualify-ulimit.grease) retains the native and reference labels. Case 22 has two mutually exclusive expected outputs. The original harness grades the D shell's builtin write error as a failure under the generic label even when its output matches Python. The check extracts the unchanged case from the harness and checks the D output directly. The builtin must return 1 and the script must continue to status 0. On a second run with the default signal action restored, the same oversized write must terminate with status 153. An external writer must also receive SIGXFSZ. All three paths must stop at 512 bytes.
 
 * Array declarations, indexed arithmetic and append operations preserve the order of expansion and assignment. Aliases, field splitting, here-documents, command parsing, globbing, redirects, trace output and exit status have additional cases.
 * The legacy OSH byte escapes follow [EvalCStringToken](../../../osh/word_compile.py) and [Utf8Encode](../../../data_lang/j8.py). A shell byte string can contain invalid UTF-8. Unicode literals and JSON decoding still enforce their own rules.
