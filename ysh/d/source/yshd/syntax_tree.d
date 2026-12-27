@@ -575,6 +575,47 @@ package string conditionalOperatorId(string spelling) {
     }
 }
 
+// DBracket and BashRegex share the same boundaries for both the abbreviated
+// tree and the lossless token report. The tree additionally groups parens.
+package string conditionalLiteralId(string literal, bool regex, out size_t size) {
+    char ch = literal[0];
+    size = 1;
+    if (nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128) {
+        while (size < literal.length) {
+            ch = literal[size];
+            if (!(nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128)) break;
+            ++size;
+        }
+        if (!regex) {
+            auto id = conditionalOperatorId(literal[0 .. size]);
+            if (id !is null) return id;
+        }
+        return "Lit_Chars";
+    }
+    if (regex) {
+        if (ch == '(') return "BashRegex_LParen";
+        if (ch == ')') return "Right_BashRegexGroup";
+        if (" \t\r".indexOf(ch) >= 0) {
+            while (size < literal.length && " \t\r".indexOf(literal[size]) >= 0) ++size;
+            return "Lit_Chars";
+        }
+    } else {
+        if (literal.length > 1 && conditionalOperatorId(literal[0 .. 2]) !is null) ++size;
+        auto id = conditionalOperatorId(literal[0 .. size]);
+        if (id !is null) return id;
+    }
+    switch (ch) {
+    case '~': return "Lit_Tilde";
+    case '/': return "Lit_Slash";
+    case ':': return regex ? "Lit_Other" : "Lit_Colon";
+    case '#': return regex ? "Lit_Other" : "Lit_Pound";
+    case '$': return regex ? "Lit_Other" : "Lit_Dollar";
+    case '!': return regex ? "Lit_Other" : "KW_Bang";
+    case '\n': case '&': case ';': case '<': case '>': return "Lit_Chars";
+    default: return "Lit_Other";
+    }
+}
+
 // DBracket and BashRegex use different literal token IDs from command words.
 // Quotes and substitutions still share the ordinary word tree renderer.
 package SyntaxNode syntaxConditionalWord(BraceWordPart[] parsed, CaptureSyntaxParser capture, bool regex) {
@@ -587,22 +628,14 @@ package SyntaxNode syntaxConditionalWord(BraceWordPart[] parsed, CaptureSyntaxPa
 
     void flushLiterals() {
         for (size_t start; valid && start < literal.length;) {
-            char ch = literal[start];
-            size_t end = start + 1;
-            string id;
-            if (nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128) {
-                while (end < literal.length) {
-                    ch = literal[end];
-                    if (!(nameContinue(ch) || ch == '-' || ch == '.' || cast(ubyte)ch >= 128)) break;
-                    ++end;
-                }
-                if (!regex) id = conditionalOperatorId(literal[start .. end]);
-                if (id is null) id = "Lit_Chars";
-            } else if (regex && ch == '(') {
+            size_t size;
+            auto id = conditionalLiteralId(literal[start .. $], regex, size);
+            const end = start + size;
+            if (id == "BashRegex_LParen") {
                 groups ~= cast(SyntaxNode[])null;
                 start = end;
                 continue;
-            } else if (regex && ch == ')') {
+            } else if (id == "Right_BashRegexGroup") {
                 if (groups.length == 1) { valid = false; break; }
                 auto child = groups[$ - 1];
                 groups.length--;
@@ -612,30 +645,8 @@ package SyntaxNode syntaxConditionalWord(BraceWordPart[] parsed, CaptureSyntaxPa
                 groups[$ - 1] ~= SyntaxNode.record("word_part.BashRegexGroup", fields);
                 start = end;
                 continue;
-            } else if (regex && (ch == ' ' || ch == '\t' || ch == '\r')) {
-                while (end < literal.length && " \t\r".indexOf(literal[end]) >= 0) ++end;
-                id = "Lit_Chars";
-            } else {
-                if (!regex && end < literal.length && conditionalOperatorId(literal[start .. end + 1]) !is null)
-                    ++end;
-                auto spelling = literal[start .. end];
-                if (!regex) id = conditionalOperatorId(spelling);
-                if (id is null) {
-                    switch (spelling) {
-                    case "~": id = "Lit_Tilde"; break;
-                    case "/": id = "Lit_Slash"; break;
-                    case ":": id = regex ? "Lit_Other" : "Lit_Colon"; break;
-                    case "#": id = regex ? "Lit_Other" : "Lit_Pound"; break;
-                    case "$": id = regex ? "Lit_Other" : "Lit_Dollar"; break;
-                    case "!": id = regex ? "Lit_Other" : "KW_Bang"; break;
-                    case "\n": case "&": case ";": case "<": case ">":
-                        if (regex && groups.length == 1) { valid = false; break; }
-                        id = "Lit_Chars";
-                        break;
-                    default: id = "Lit_Other"; break;
-                    }
-                }
-            }
+            } else if (regex && groups.length == 1 && "\n&;<>".indexOf(literal[start]) >= 0)
+                valid = false;
             if (valid) groups[$ - 1] ~= SyntaxNode.token(id, literal[start .. end]);
             start = end;
         }

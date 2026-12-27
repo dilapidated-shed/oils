@@ -119,10 +119,8 @@ void reportChildSignal(int rawStatus, Memory mem) {
 private void prepareSubProgram(Memory mem, bool separateGroup = false) {
     mem.trace.newProcess(getpid());
     if (mem.crashDump !is null) mem.crashDump.reset();
-    auto ownsAllChildren = mem.jobs.ownsAllChildren;
     auto terminal = mem.jobs.terminal;
-    mem.jobs = new JobTable();
-    mem.jobs.ownsAllChildren = ownsAllChildren;
+    mem.jobs = mem.jobs.forSubprogram();
     mem.traps.clearForSubProgram(mem.options.get("errtrace"));
     if (terminal !is null) terminal.prepareChild(separateGroup);
     mem.foregroundPipelineGroup = 0;
@@ -239,7 +237,11 @@ private int evaluateChild(string source, Memory mem,
     catch (ProcReturn control) { status = control.status; }
     catch (LoopControl control) { control.reportProcessBoundary(mem); status = 1; }
     catch (InterpreterFailure error) { mem.errorFile.writeln("ysh-d: internal interpreter failure: ", error.msg); status = 1; }
-    catch (YshError error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = error.status; }
+    catch (YshError error) {
+        import yshd.source_report : reportSourceError;
+        reportSourceError(mem, error);
+        status = error.status;
+    }
     catch (ErrnoException error) { mem.diagnostic("ysh-d: I/O error (main): " ~ error.msg); status = 2; }
     catch (Throwable error) { mem.errorFile.writeln("ysh-d: ", error.msg); status = 3; }
     mem.outputFile.flush();
@@ -518,7 +520,7 @@ int runSourceJob(string[] stages, Memory mem,
 /// interpreter, matching YSH's last-stage variable binding. Real pipes provide
 /// streaming and backpressure. Each producer gets process-isolated shell state.
 int runSourcePipeline(string[] stages, Memory mem,
-        int delegate(string, Memory) executeStage) {
+        int delegate(string, Memory) executeStage, bool externalTail = false) {
     if (stages.length == 0) throw new YshError("pipeline needs a command");
     if (stages.length == 1) return executeStage(stages[0], mem);
     mem.requireImpure("Pipelines");
@@ -528,6 +530,8 @@ int runSourcePipeline(string[] stages, Memory mem,
     version (Posix) {
         auto terminal = mem.jobs.terminal;
         auto ownsTerminal = terminal !is null && !mem.foregroundPipelineGroup;
+        const allowStop = ownsTerminal && externalTail;
+        Job pipeline;
         scope (exit) if (ownsTerminal) {
             mem.foregroundPipelineGroup = 0;
             terminal.reclaim();
@@ -548,7 +552,19 @@ int runSourcePipeline(string[] stages, Memory mem,
                 gate.close();
             }
             // Also reap producers when the final command exits or throws.
-            foreach (child; children) if (!child.done) mem.jobs.waitForeground(child);
+            if (pipeline is null) {
+                foreach (child; children) if (!child.done) mem.jobs.waitForeground(child);
+            } else {
+                mem.jobs.pendingPipeline = null;
+                if (!pipeline.visible && !pipeline.done()) {
+                    // The last stage threw during expansion or dispatch.
+                    // No caller remains to resume a stopped producer.
+                    foreach (index, pid; pipeline.pids)
+                        if (pipeline.states[index] != ChildState.done) kill(pid, SIGKILL);
+                    mem.jobs.waitFor(pipeline, mem, false);
+                }
+                if (!pipeline.visible) mem.jobs.discard(pipeline);
+            }
         }
         foreach (ref link; links) link = pipe();
         if (terminal !is null) gate = ForegroundLaunch.open();
@@ -557,7 +573,7 @@ int runSourcePipeline(string[] stages, Memory mem,
             if (child < 0) throw new YshError("fork failed for pipeline stage");
             if (child == 0) {
                 signal(SIGPIPE, SIG_DFL);
-                prepareSubProgram(mem);
+                prepareSubProgram(mem, allowStop);
                 if (terminal !is null) awaitForegroundLaunch(gate);
                 if (index > 0) mem.inputFile = links[index - 1].readEnd;
                 mem.outputFile = links[index].writeEnd;
@@ -573,6 +589,11 @@ int runSourcePipeline(string[] stages, Memory mem,
         if (terminal !is null) {
             startForegroundPipelineMembers(gate, children, mem, TraceProcessKind.pipelinePart);
             released = true;
+            if (allowStop) {
+                pipeline = mem.jobs.add([], mem.foregroundPipelineGroup, false, []);
+                mem.jobs.appendPipelineChildren(pipeline, children);
+                mem.jobs.pendingPipeline = pipeline;
+            }
         }
         foreach (index, ref link; links) {
             link.writeEnd.close();
@@ -593,8 +614,19 @@ int runSourcePipeline(string[] stages, Memory mem,
         }
         mem.inputFile = originalInput;
         links[$ - 1].readEnd.close();
+        if (pipeline !is null) {
+            mem.jobs.pendingPipeline = null;
+            mem.foregroundPipelineGroup = 0;
+            auto result = mem.jobs.waitControlledForeground(pipeline, mem);
+            if (!pipeline.done()) {
+                mem.pipelineStatus = pipeline.statuses.dup;
+                return result;
+            }
+        }
         foreach (index, child; children) {
-            statuses[index] = mem.jobs.waitForeground(child, mem, mem.foregroundPipelineGroup);
+            statuses[index] = pipeline is null
+                ? mem.jobs.waitForeground(child, mem, mem.foregroundPipelineGroup)
+                : pipeline.statuses[index];
             if (statuses[index] == 141 && mem.options.get("sigpipe_status_ok")) statuses[index] = 0;
         }
         mem.pipelineStatus = statuses.dup;
@@ -849,25 +881,34 @@ int runExternal(string[] argv, Memory mem, bool useDefaultPath = false) {
     auto controlled = terminal !is null && !replacing;
     auto joinsPipeline = controlled && mem.foregroundPipelineGroup != 0;
     auto standalone = controlled && !joinsPipeline;
+    auto pipeline = joinsPipeline ? mem.jobs.pendingPipeline : null;
     ForegroundLaunch gate;
     if (controlled) gate = ForegroundLaunch.open();
     scope (exit) if (controlled) gate.close();
     auto child = launchExternal(argv, mem.descriptorFile(0), mem.descriptorFile(1),
         mem.descriptorFile(2), environment, replacing, useDefaultPath, descriptorsForExec(mem),
-        false, "", false, path, terminal, controlled ? &gate : null, standalone);
+        false, "", false, path, terminal, controlled ? &gate : null, standalone || pipeline !is null);
     if (standalone) {
         auto job = mem.jobs.add([child], child, false, ["Simple"]);
         return startControlledForeground(job, mem, gate, TraceProcessKind.external, argv);
     }
     auto tracked = mem.jobs.registerForeground(child);
     bool released;
-    scope (exit) if (!tracked.done) {
+    bool transferred;
+    scope (exit) if (!transferred && !tracked.done) {
         if (joinsPipeline && !released) kill(child, SIGKILL);
         mem.jobs.waitForeground(tracked);
     }
     if (joinsPipeline) {
         startForegroundPipelineMembers(gate, [tracked], mem, TraceProcessKind.external, argv);
         released = true;
+        if (pipeline !is null) {
+            mem.jobs.pendingPipeline = null;
+            pipeline.group = mem.foregroundPipelineGroup;
+            mem.jobs.appendPipelineChildren(pipeline, [tracked]);
+            transferred = true;
+            return mem.jobs.waitFor(pipeline, mem, false, true);
+        }
     } else mem.trace.processStart(child, TraceProcessKind.external, argv, mem);
     return mem.jobs.waitForeground(tracked, mem, mem.foregroundPipelineGroup);
 }

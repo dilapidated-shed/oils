@@ -13,6 +13,36 @@ version (unittest) {
     import yshd.value : FatalRuntimeError, Value;
 
     unittest {
+        import std.file : exists;
+        auto directory = buildPath(tempDir(), "grease-glob-status-" ~ randomUUID().toString());
+        mkdir(directory);
+        scope (exit) rmdirRecurse(directory);
+        auto previous = getcwd();
+        chdir(directory);
+        scope (exit) chdir(previous);
+        mkdir("sub");
+        write("sub/nested.txt", "");
+        write("top.txt", "");
+        write("top.md", "");
+        write("10", "");
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.setShellVar("GLOBIGNORE", Value.str("*.txt"));
+        assert(evaluateShellWords("top.* sub/*", mem) == ["top.md", "sub/nested.txt"]);
+        mem.options.set("failglob", true);
+        executeProgram("echo *.missing; echo command=$?\n" ~
+            "for x in *.missing; do echo unexpected; done; echo loop=$?\n" ~
+            "a=(old); a=(new *.missing); echo array=$?:${a[0]}\n" ~
+            "declare -a a=(*.missing); echo declared=$?:${a[0]}\n" ~
+            "echo x >zz-*-xx; echo redirect=$?\n" ~
+            "echo x >& 1*; echo descriptor=$?\n", mem);
+        output.rewind();
+        foreach (expected; ["command=1", "loop=1", "array=1:old", "declared=1:old", "redirect=1", "descriptor=1"])
+            assert(output.readln() == expected ~ "\n", expected);
+        assert(output.readln().length == 0 && !exists("zz-*-xx"));
+    }
+
+    unittest {
         auto directory = buildPath(tempDir(), "grease-path-star-" ~ randomUUID().toString());
         mkdir(directory);
         scope (exit) rmdirRecurse(directory);

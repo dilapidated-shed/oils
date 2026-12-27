@@ -159,6 +159,18 @@ version (unittest) {
     unittest {
         auto base = directory();
         scope (exit) rmdirRecurse(base);
+        auto source = buildPath(base, "broken.grease");
+        write(source, "echo >\n");
+        auto mem = memory();
+        mem.initializeArguments("zero", ["caller"]);
+        run(". '" ~ source ~ "' temporary; echo \"$?:$1\"", mem);
+        assert(contents(mem.outputFile) == "2:caller\n");
+        assert(contents(mem.errorFile).length);
+    }
+
+    unittest {
+        auto base = directory();
+        scope (exit) rmdirRecurse(base);
         auto source = buildPath(base, "arguments.grease");
         write(source, "shift -1\n");
         auto mem = memory();

@@ -3,6 +3,15 @@ module yshd.split;
 import std.array : join;
 import std.string : indexOf, replace;
 
+/// The separator for "$*" is one whole character. Invalid UTF-8 bytes are
+/// opaque single units, never aliases for a byte inside another character.
+package string firstShellCharacter(string text) {
+    import yshd.io_ysh : utf8ScalarLength;
+    if (!text.length) return "";
+    auto width = utf8ScalarLength(text, 0);
+    return text[0 .. width ? width : 1];
+}
+
 /// osh/split.py:IfsSplitterState combines literal and split fragments without
 /// losing empty quoted words or the delimiter bytes needed by read's last
 /// variable. All character tests are byte tests, including invalid UTF-8.

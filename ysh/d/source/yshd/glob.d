@@ -50,7 +50,8 @@ string[] globPaths(string pattern, Memory mem, bool shellFilters = true) {
             if (hasIgnore) {
                 if (baseName(path) == "." || baseName(path) == "..") continue;
                 bool skip;
-                foreach (ignore; ignored) if (fnmatch(ignore.toStringz(), path.toStringz(), 0) == 0) { skip = true; break; }
+                foreach (ignore; ignored)
+                    if (fnmatch(ignore.toStringz(), path.toStringz(), FNM_PATHNAME) == 0) { skip = true; break; }
                 if (skip) continue;
             } else {
                 if (mem.options.get("no_dash_glob") && path.length && path[0] == '-') continue;

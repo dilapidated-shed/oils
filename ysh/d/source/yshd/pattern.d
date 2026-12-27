@@ -175,9 +175,21 @@ struct ShellWord {
     }
 }
 
-/// osh/split.py:IFS splitting applies to unquoted expansion bytes, never to
+private bool isFieldDelimiter(string ifs, string character) {
+    import yshd.split : firstShellCharacter;
+    if (character[0] < 128) return ifs.indexOf(character[0]) >= 0;
+    while (ifs.length) {
+        auto delimiter = firstShellCharacter(ifs);
+        if (character == delimiter) return true;
+        ifs = ifs[delimiter.length .. $];
+    }
+    return false;
+}
+
+/// IFS splitting applies to unquoted expansion characters, never to
 /// literal text or quoted fragments. Preserve fragment quoting for globbing.
 ShellWord[] splitShellWord(ShellWord word, string ifs) {
+    import yshd.split : firstShellCharacter;
     ShellWord[] fields;
     ShellWord field;
     bool present, whitespace;
@@ -194,21 +206,40 @@ ShellWord[] splitShellWord(ShellWord word, string ifs) {
             present = true;
             field.append("", true);
         }
-        foreach (i, ch; fragment.text) {
-            bool delimiter = fragment.splitEligible && !fragment.quoted && ifs.indexOf(ch) >= 0;
+        for (size_t i; i < fragment.text.length;) {
+            auto character = firstShellCharacter(fragment.text[i .. $]);
+            i += character.length;
+            auto ch = character[0];
+            bool delimiter = fragment.splitEligible && !fragment.quoted && isFieldDelimiter(ifs, character);
             if (delimiter && (ch == ' ' || ch == '\t' || ch == '\n')) {
                 if (present) whitespace = true;
             } else if (delimiter) {
                 emit(); // Non-whitespace IFS delimiters also delimit empty fields.
             } else {
                 if (whitespace && present) emit();
-                field.append(fragment.text[i .. i + 1], fragment.quoted);
+                field.append(character, fragment.quoted);
                 present = true;
             }
         }
     }
     if (present) fields ~= field;
     return fields;
+}
+
+unittest {
+    string[] fields(string text, string ifs) {
+        ShellWord word;
+        word.append(text, false, true);
+        string[] values;
+        foreach (field; splitShellWord(word, ifs)) values ~= field.text();
+        return values;
+    }
+    assert(fields("ça界b🌐ç", " ç界🌐") == ["", "a", "b", ""]);
+    assert(fields("éçè", "ç") == ["é", "è"]);
+    assert(fields("\xc3 \xa7", "ç ") == ["\xc3", "\xa7"]);
+    assert(fields("ç\xa7x", "\xa7") == ["ç", "x"]);
+    assert(fields("a\xffb", "\xff") == ["a", "b"]);
+    assert(fields("a\xed\xa0\x80b", " ") == ["a\xed\xa0\x80b"]);
 }
 
 string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = false) {
@@ -241,7 +272,10 @@ string[] expandShellWord(ShellWord word, Memory mem, bool commandPosition = fals
         if (!noGlob) {
             auto paths = globPaths(pattern, mem);
             if (paths.length) { result ~= paths; return; }
-            if (mem.options.get("failglob")) throw new FatalRuntimeError("Pattern matched no files: " ~ literal);
+            if (mem.options.get("failglob")) {
+                import yshd.traps : shellQuote;
+                throw new WordExpansionFailure("failglob: Pattern " ~ shellQuote(literal) ~ " matched no files");
+            }
             if (mem.options.get("nullglob")) return;
         }
         result ~= simple && !preserveLiteral ? unescapeGlob(literal) : literal;

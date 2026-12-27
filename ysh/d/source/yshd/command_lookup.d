@@ -187,7 +187,7 @@ CommandResolution[] resolveCommand(string name, Memory mem, bool all,
     CommandResolution[] result;
     if (auto expansion = name in mem.aliases) result ~= CommandResolution(name, "alias", *expansion);
     foreach (keyword; ("if then else elif fi for while until do done case esac in function select time " ~
-            "{ } [[ ]] ! var const setvar setglobal proc func typed call break continue return").split()) {
+            "{ } [[ ]] ! var const setvar setglobal proc func typed call break continue return exit").split()) {
         if (name == keyword) { result ~= CommandResolution(name, "keyword", ""); break; }
     }
     auto builtin = builtinKind(name);

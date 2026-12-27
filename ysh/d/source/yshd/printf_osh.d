@@ -1,7 +1,7 @@
 module yshd.printf_osh;
 
 import yshd.state : Memory;
-import yshd.value : Value, ValueKind, UsageError, YshError;
+import yshd.value : Value, ValueKind, UsageError, YshError, FatalRuntimeError;
 import yshd.io_ysh : EchoEscapeResult, decodeEchoEscapes;
 import std.string : indexOf, toStringz, stripLeft;
 import std.conv : to;
@@ -126,6 +126,7 @@ int runPrintf(string[] words, Memory mem) {
         // The retained shell arithmetic place parser also owns indexed -v.
         import yshd.arith : assignShellString;
         try { assignShellString(destination, output, mem); }
+        catch (FatalRuntimeError error) { throw error; }
         catch (YshError error) { mem.errorFile.writeln(error.msg); return error.status; }
     } else mem.outputFile.write(output);
     return 0;

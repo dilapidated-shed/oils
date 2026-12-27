@@ -80,14 +80,10 @@ private char hexDigit(uint value) {
     return "0123456789abcdef"[value & 0xf];
 }
 
-private void appendUtf8(ref string result, uint codePoint) {
-    // Unicode scalar values only. Invalid scalar values become U+FFFD, which
-    // is also what the lossy JSON path uses for invalid UTF-8 input.
-    if (codePoint > 0x10ffff ||
-            (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
-        codePoint = 0xfffd;
-    }
-
+// osh/word_compile.py:EvalCStringToken uses data_lang/j8.py:Utf8Encode
+// for legacy C-style escapes. The result is bytes, possibly invalid UTF-8.
+// Keep this separate from the scalar checks for J8, JSON and YSH literals.
+package void appendShellEscape(ref string result, uint codePoint) {
     if (codePoint <= 0x7f) {
         result ~= cast(char)codePoint;
     } else if (codePoint <= 0x7ff) {
@@ -98,7 +94,7 @@ private void appendUtf8(ref string result, uint codePoint) {
         result ~= cast(char)(0x80 | ((codePoint >> 6) & 0x3f));
         result ~= cast(char)(0x80 | (codePoint & 0x3f));
     } else {
-        result ~= cast(char)(0xf0 | (codePoint >> 18));
+        result ~= cast(char)(0xf0 | ((codePoint >> 18) & 7));
         result ~= cast(char)(0x80 | ((codePoint >> 12) & 0x3f));
         result ~= cast(char)(0x80 | ((codePoint >> 6) & 0x3f));
         result ~= cast(char)(0x80 | (codePoint & 0x3f));
@@ -238,7 +234,7 @@ string encodeJsonString(string value) {
                 offset += 3;
                 continue;
             }
-            appendUtf8(result, 0xfffd);
+            result ~= "\xef\xbf\xbd";
             ++offset;
         } else {
             result ~= value[offset .. offset + length];
@@ -624,7 +620,7 @@ EchoEscapeResult decodeEchoEscapes(string value) {
                 ++p;
                 ++digits;
             }
-            appendUtf8(result.text, number);
+            appendShellEscape(result.text, number);
             i = p;
             break;
         default:
@@ -668,6 +664,10 @@ string renderEcho(string[] arguments, bool noNewline = false,
 }
 
 unittest {
+    assert(renderEcho([`\uDC00\U00110000\Uffffffff`], true, true) ==
+        "\xed\xb0\x80\xf4\x90\x80\x80\xf7\xbf\xbf\xbf");
+    assert(utf8ScalarLength("\xed\xb0\x80", 0) == 0);
+    assert(utf8ScalarLength("\xf4\x90\x80\x80", 0) == 0);
     assert(renderWrite(["a", "b"]) == "a\nb\n");
     assert(renderWrite(["a", "b"], "_", " END") == "a_b END");
     assert(renderWrite(["x"], "\n", "") == "x");

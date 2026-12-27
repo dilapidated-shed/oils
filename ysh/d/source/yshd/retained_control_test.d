@@ -11,6 +11,59 @@ version (unittest) {
     import yshd.value : ValueKind, YshError;
 
     unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`i=3
+            change() ( i=9; echo "$i" )
+            change
+            echo "$i"
+            show!brace() { echo }; }
+            show!brace
+            while false; do
+            done
+            if true; then
+            fi
+        `, mem);
+        output.rewind();
+        assert(output.readln() == "9\n");
+        assert(output.readln() == "3\n");
+        assert(output.readln() == "}\n");
+        foreach (source; ["foo(ls)", "foo-$(echo hi)() { ls; }", "a=x break", "| cat"]) {
+            bool rejected;
+            try { parseProgram(source, mem.returnMode, mem.options); }
+            catch (YshError error) { rejected = error.status == 2; }
+            assert(rejected, source);
+        }
+    }
+
+    unittest {
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`if cat <<EOF; then
+condition
+EOF
+  echo then
+fi
+while cat <<A && cat <<B; do cat <<C; break; done
+one
+A
+two
+B
+three
+C
+while read x; do echo "X $x"; done <<A; echo end; while read x; do echo "Y $x"; done <<B
+left
+A
+right
+B
+`, mem);
+        output.rewind();
+        string actual;
+        foreach (line; output.byLineCopy()) actual ~= line ~ "\n";
+        assert(actual == "condition\nthen\none\ntwo\nthree\nX left\nend\nY right\n", actual);
+    }
+
+    unittest {
         import yshd.value : YshTypeError;
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
@@ -288,7 +341,9 @@ EOF
         string actual;
         foreach (line; output.byLineCopy()) actual ~= line ~ "\n";
         assert(actual == "a2\nb2\ndone is data\n", actual);
-        foreach (source; ["for item in a; do done", "while true; do", "for item in a; do echo x", "until true; do done"])
+        parseProgram("for item in a; do done");
+        parseProgram("until true; do done");
+        foreach (source; ["for item in a; do ; done", "while true; do", "for item in a; do echo x", "until true; do ; done"])
         {
             bool rejected;
             try { parseProgram(source); } catch (YshError error) { rejected = error.status == 2; }

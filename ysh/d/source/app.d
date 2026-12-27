@@ -127,9 +127,11 @@ private Memory shellMemory(string executablePath, string argumentZero, string[] 
     auto mem = new Memory();
     mem.helpBuiltin = help;
     mem.options = options is null ? new ShellOptions(true) : options;
+    const initYshGlobals = mem.options.get("init_ysh_globals");
+    if (!initYshGlobals) mem.globalFrame.cells.remove("ARGV");
     mem.initializeShellEnvironment();
     mem.initializeDirectory();
-    mem.initializeArguments(argumentZero, arguments);
+    mem.initializeArguments(argumentZero, arguments, initYshGlobals);
     mem.trace.configureMetrics(mem.getEnv("OILS_TRACE_DIR"));
     auto crashDirectory = mem.getEnv("OILS_CRASH_DUMP_DIR");
     if (crashDirectory.length) mem.crashDump = new CrashDump(crashDirectory);
@@ -385,6 +387,8 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
     if (mainPath is null) runStartupRc(mem, rc, home);
 
     auto source = loadMain is null || (rc.headless && mainPath is null) ? null : loadMain();
+    if (mem.helpBuiltin.shellLanguage == "osh" && tool == SourceTool.disabled)
+        source = oshPhysicalLines(source);
     if (mainPath !is null) {
         runStartupRc(mem, rc, home);
         mem.pushSourceDirectory(mainPath);
@@ -466,6 +470,29 @@ private int runBatch(Memory mem, StartupEval[] evalPaths, scope string delegate(
 
 private int runBatchSource(string source, Memory mem) {
     return runBatch(mem, [], () => source);
+}
+
+// The reference OSH lexer reads a physical line at a time, with NUL
+// marking the end of each input buffer. Leave inspection input untouched.
+private string oshPhysicalLines(string source) {
+    import std.array : appender;
+    auto nul = source.indexOf('\0');
+    if (nul < 0) return source;
+    auto result = appender!string();
+    while (nul >= 0) {
+        if (nul == 0 || source[nul - 1] == '\n') {
+            import yshd.value : FatalRuntimeError;
+            throw new FatalRuntimeError("NUL at the start of an input line");
+        }
+        result.put(source[0 .. nul]);
+        source = source[nul .. $];
+        auto newline = source.indexOf('\n');
+        if (newline < 0) return result.data;
+        source = source[newline + 1 .. $];
+        nul = source.indexOf('\0');
+    }
+    result.put(source);
+    return result.data;
 }
 
 private string readBatchStdin() {
@@ -566,7 +593,7 @@ int main(string[] args) {
                 if (astFormat != "none" && astFormat != "abbrev-text")
                     throw new UsageError("Untranslated AST format: " ~ astFormat);
                 ++sourceIndex;
-            } else if (option == "--") {
+            } else if (option == "--" || option == "-") {
                 ++sourceIndex;
                 literalPath = true;
                 break;
@@ -574,7 +601,7 @@ int main(string[] args) {
                 bool enabled = option[0] == '-';
                 for (size_t flagIndex = 1; flagIndex < option.length; ++flagIndex) {
                     auto flag = option[flagIndex];
-                    if (flag == 'c' && enabled) {
+                    if (flag == 'c') {
                         commandString = true;
                     } else if (flag == 'i') {
                         rc.interactive = true;
@@ -585,8 +612,7 @@ int main(string[] args) {
                             showShellOptions = true;
                             continue;
                         }
-                        if (flagIndex + 1 != option.length)
-                            throw new UsageError("shell option flag requires an option name");
+                        // Each -o in a cluster consumes its own following word.
                         ++sourceIndex;
                         options.set(args[sourceIndex], enabled);
                     } else {
@@ -771,6 +797,33 @@ unittest {
         mem.outputFile.rewind();
         assert(mem.outputFile.rawRead(bytes).length == 0);
     }
+}
+
+unittest {
+    assert(oshPhysicalLines("one \0two\nthree\nfour\0junk") == "one three\nfour");
+    import std.exception : assertThrown;
+    import yshd.value : FatalRuntimeError;
+    assertThrown!FatalRuntimeError(oshPhysicalLines("\0ignored\necho bad\n"));
+    assertThrown!FatalRuntimeError(oshPhysicalLines("one\n\0ignored\necho bad\n"));
+    assert(main(["osh-d", "-c", "test ! -v ARGV && test \"$1\" = arg", "osh", "arg"]) == 0);
+    assert(main(["osh-d", "-c", "export pending; test ! -v pending && ! declare -p pending"]) == 0);
+    assert(main(["osh-d", "-c", "export pending; pending=ready; test \"$(printenv pending)\" = ready"]) == 0);
+    assert(main(["osh-d", "-c", "f() { n=$(( $* )); }; f 3 + 4; test $n = 7"]) == 0);
+    assert(main(["osh-d", "-c", "for i\nin one two\ndo last=$i; done; test $last = two"]) == 0);
+    assert(main(["osh-d", "-c", "for i; in one two; do true; done"]) == 2);
+    assert(main(["osh-d", "-c", "if false; then echo ${(m)x}; fi"]) == 0);
+    assert(main(["osh-d", "-c", "echo ${(m)x}"]) == 1);
+    assert(main(["osh-d", "-c", "x=aa; test \"${x//a/{y}}\" = '{y{y}'"]) == 0);
+    assert(main(["osh-d", "-c", "x=aa; test \"${x//a/\\{y\\}}\" = '{y}{y}'"]) == 0);
+    foreach (code; [";", "do echo bad", "}", "echo ${%}", "echo $(if true)", "foo$identity('x')"]) {
+        assert(main(["osh-d", "-c", code]) == 2, code);
+    }
+}
+
+unittest {
+    assert(main(["osh-d", "+c", "exit 23"]) == 23);
+    assert(main(["osh-d", "-c", "-", "exit 24"]) == 24);
+    assert(main(["osh-d", "-oo", "errexit", "noglob", "-c", "false; exit 25"]) == 1);
 }
 
 unittest {

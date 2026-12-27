@@ -1,6 +1,9 @@
 #!/usr/bin/env grease
 # Supplementary OSH observations. Keep the active YSH gates separate.
+# With --all, discover every OSH fixture from the upstream suite table.
 set -eu -o pipefail
+var all = (ARGV === ['--all'])
+if (not all and len(ARGV) !== 0) { exit 2 }
 var directory = $(dirname "$0")
 var root = $(realpath "$directory/../../..")
 cd "$root"
@@ -38,7 +41,11 @@ proc observe (fixture, count) {
     # labels, timeout verdicts and missing or reordered case numbers.
     test "$status" -le 1
     tail -n +2 "$stem.tsv" | cut -f 1 | diff -u "$expected" -
-    test "$(grep -Ec '^[0-9]+	osh	(pass|ok(-[0-9]+)?|FAIL)$' "$stem.tsv")" -eq "$count"
+    if (all) {
+      test "$(grep -Ec '^[0-9]+	osh	(pass|ok(-[0-9]+)?|FAIL|N-I|BUG)$' "$stem.tsv")" -eq "$count"
+    } else {
+      test "$(grep -Ec '^[0-9]+	osh	(pass|ok(-[0-9]+)?|FAIL)$' "$stem.tsv")" -eq "$count"
+    }
     if test "$status" -eq 1 { grep -q '	FAIL$' "$stem.tsv" }
     tail -n +2 "$stem.tsv" | cut -f 3 > "$stem.results"
   }
@@ -46,15 +53,41 @@ proc observe (fixture, count) {
     sed "s/^/$fixture	/" >> "$output/paired.tsv"
 }
 
-observe builtin-bind 9
-observe builtin-fc 14
-observe builtin-kill 20
-observe interactive 18
-observe array 78
-observe vars-special 42
-observe sh-options-bash 9
-test "$(wc -l < "$output/paired.tsv")" -eq 191
+if (all) {
+  var specs = @(find spec -maxdepth 1 -name '*.test.sh' | env LC_ALL=C sort)
+  var fixtures = @(env PYTHONPATH=.:vendor python2.7 test/sh_spec.py --print-table @specs |
+                    awk '$1 == "osh" { print $2 }')
+  test $[len(fixtures)] -gt 0
+  for fixture in (fixtures) {
+    var n = $(env PYTHONPATH=.:vendor python2.7 test/sh_spec.py --list "spec/$fixture.test.sh" | wc -l)
+    test "$n" -gt 0
+    observe "$fixture" "$n"
+  }
+} else {
+  observe builtin-bind 9
+  observe builtin-fc 14
+  observe builtin-kill 20
+  observe interactive 18
+  observe array 78
+  observe vars-special 42
+  observe sh-options-bash 9
+  test "$(wc -l < "$output/paired.tsv")" -eq 191
+}
 printf 'source_revision\t%s\n' "$(git rev-parse HEAD)" > "$output/receipt.tsv"
 printf 'tracked_diff_sha256\t%s\n' "$(git diff HEAD --binary | sha256sum | cut -d ' ' -f 1)" >> "$output/receipt.tsv"
 sha256sum "$0" "$native" "$root/bin/osh" "$output/paired.tsv" "$output/exits.tsv" > "$output/sha256sums.txt"
-grep -E '^fixture|	FAIL' "$output/paired.tsv"
+if (all) {
+  awk 'NR > 1 {
+    d = ($3 ~ /^(pass|ok)/)
+    p = ($4 ~ /^(pass|ok)/)
+    native += d
+    reference += p
+    if (p && !d) { print "Python only", $1, $2; misses++ }
+  }
+  END {
+    print NR-1, "cases,", native, "D accepted,", reference, "Python accepted,", misses+0, "Python only"
+    exit (misses > 0)
+  }' "$output/paired.tsv"
+} else {
+  grep -E '^fixture|	FAIL' "$output/paired.tsv"
+}

@@ -114,6 +114,12 @@ private class ArithmeticLexer {
             if (ch == '\\') { position += position + 1 < source.length ? 2 : 1; continue; }
             if (ch == '$' && position + 1 < source.length) {
                 auto open = source[position + 1];
+                if ("*?!-".indexOf(open) >= 0) {
+                    // Special parameters are a single word, even when their
+                    // final byte also spells an arithmetic operator.
+                    position += 2;
+                    continue;
+                }
                 if (open == '(' || open == '{' || open == '[') {
                     position = delimitedEnd(source, position + 1, open == '(' ? ')' : open == '[' ? ']' : '}');
                     continue;
@@ -210,6 +216,8 @@ private class ArithmeticParser {
         if (token.text == ":") {
             advance();
             if (!token.text.length) {
+                if (options !is null && options.get("strict_parse_slice"))
+                    throw new ParseError("Slice length: Add explicit zero, or omit : for N (strict_parse_slice)");
                 result[1] = new Node(Kind.word, "0");
                 result[1].empty = true;
             } else result[1] = expression(0);
@@ -511,7 +519,7 @@ private bool parseInteger(string text, out BigInt result) {
     return true;
 }
 
-private struct Reference {
+package struct Reference {
     Memory mem;
     string name;
     bool indexed;
@@ -614,7 +622,8 @@ private class ArithmeticContext {
 
     string indexKey(Node index, Value array, string site = null) {
         if (array.kind == ValueKind.bashAssocValue) {
-            if (index.kind != Kind.word) throw new FatalRuntimeError("Assoc array keys must be quoted words or substitutions");
+            if (index.kind != Kind.word)
+                throw new FatalRuntimeError(`fatal: Assoc array keys must be strings: $x 'x' "$x" etc. (OILS-ERR-101)`);
             return expandWord(index.text, mem, mem.options);
         }
         return normalizeIndex(eval(index), array, mem, site);
@@ -745,12 +754,38 @@ BigInt evaluateShellArithmetic(string source, Memory mem) {
     return parseShellArithmetic(source, mem.options).evaluate(mem);
 }
 
-/// Builtin string assignment shares the same lvalue and single-resolution
-/// index path as retained arithmetic, without converting text to a number.
+/// The key has already undergone shell word expansion. Use recursive
+/// arithmetic conversion, including its command-substitution guard.
+package BigInt initializerIndex(string text, Memory mem) {
+    return (new ArithmeticContext(mem)).number(Value.str(text));
+}
+
+/// osh/sh_expr_eval.py:UnsafeArith.ParseLValue. Builtin destinations arrive
+/// as data. Resolve the parsed index once, with command substitutions off
+/// by default, before unset or printf -v touches the destination.
+package Reference shellBuiltinDestination(string destination, Memory mem) {
+    import yshd.value : UsageError;
+    if (validName(destination)) return Reference(mem, destination);
+    if (mem.options.get("no_parse_sh_arith"))
+        throw new FatalRuntimeError("Invalid variable name (no_parse_sh_arith)");
+    ShellArithmetic parsed;
+    try {
+        parsed = parseShellArithmetic(destination, mem.options);
+        requirePlace(parsed.root);
+    } catch (ParseError error) {
+        throw new UsageError("got invalid LHS expression");
+    }
+    size_t[] disabled;
+    if (!mem.options.get("eval_unsafe_arith")) {
+        disabled = [ShellOptions.number("_allow_command_sub")];
+        mem.options.push(disabled, false);
+    }
+    scope (exit) { if (disabled.length) mem.options.pop(disabled); }
+    return (new ArithmeticContext(mem)).place(parsed.root);
+}
+
 void assignShellString(string destination, string text, Memory mem) {
-    auto parsed = parseShellArithmetic(destination, mem.options);
-    requirePlace(parsed.root);
-    auto target = (new ArithmeticContext(mem)).place(parsed.root);
+    auto target = shellBuiltinDestination(destination, mem);
     target.store(Value.str(text));
 }
 
@@ -791,5 +826,10 @@ private string normalizeIndex(BigInt offset, Value array, Memory mem, string sit
 }
 
 string evaluateShellIndex(string source, Value array, Memory mem, string site = null) {
-    return normalizeIndex(evaluateShellArithmetic(source, mem), array, mem, site);
+    auto parsed = parseShellArithmetic(source, mem.options);
+    try { return (new ArithmeticContext(mem)).indexKey(parsed.root, array, site); }
+    catch (FatalRuntimeError error) {
+        if (array.kind == ValueKind.bashAssocValue) error.locate(parsed.root.text, 0, parsed.root.text.length);
+        throw error;
+    }
 }

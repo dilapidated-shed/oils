@@ -87,15 +87,28 @@ class Job {
 class JobTable {
     bool controlEnabled;
     JobTerminal terminal;
+    package Job pendingPipeline;
     // The CLI owns all of its child launches. Embedded callers may have
     // unrelated children and keep foreground waits restricted to their PID.
     bool ownsAllChildren;
     private Job[] jobs;
+    private Job[] inheritedJobs;
     private ForegroundChild[int] foregroundChildren;
     private size_t hereInputChildren;
     private HereInputWriter[] deferredHereInputs;
     private bool reapingHereInputs;
     private int nextId = 1;
+
+    /// A forked shell can list the parent's jobs but cannot wait for them
+    /// or resolve their job IDs for signals and foreground control.
+    package JobTable forSubprogram() {
+        auto child = new JobTable();
+        child.ownsAllChildren = ownsAllChildren;
+        child.inheritedJobs = inheritedJobs;
+        foreach (job; jobs) if (job.visible && !job.consumed) child.inheritedJobs ~= job;
+        if (child.inheritedJobs.length) child.nextId = child.inheritedJobs[$ - 1].id + 1;
+        return child;
+    }
 
     Job add(int[] pids, int group, bool visible, string[] descriptions) {
         auto job = new Job(pids, group, visible, descriptions);
@@ -134,6 +147,20 @@ class JobTable {
         foregroundChildren[pid] = child;
         if (hereInput) ++hereInputChildren;
         return child;
+    }
+
+    // The launch gate assigns a common process group before the final
+    // command runs. Transfer the live PID registrations to one job. Only
+    // that job should receive stop reports or survive a return to the prompt.
+    package void appendPipelineChildren(Job job, ForegroundChild[] children) {
+        foreach (child; children) {
+            assert(!child.hereInput);
+            if (!child.done) foregroundChildren.remove(child.pid);
+            job.pids ~= child.pid;
+            job.states ~= child.done ? ChildState.done : ChildState.running;
+            job.statuses ~= child.status;
+            job.descriptions ~= "Simple";
+        }
     }
 
     bool hasHereInputWriters() const { return hereInputChildren != 0; }
@@ -202,8 +229,14 @@ class JobTable {
                     throw new YshError("reaped an unregistered shell child " ~ to!string(result), 127);
                 if (mem !is null) {
                     reportChildSignal(raw, mem);
+                    auto job = event.job;
+                    // A background reader can stop on SIGTTIN while another
+                    // job owns the terminal. Report it without reclaiming the
+                    // terminal, including when the last member just exited.
+                    if (job !is null && job.visible && !job.foreground &&
+                            !job.running() && !job.done() && mem.options.get("interactive"))
+                        reportStopped(job, mem);
                     if (event.exitedPid) {
-                        auto job = event.job;
                         if (job !is null && job.visible && !job.foreground && job.done() &&
                                 mem.options.get("interactive")) {
                             auto kind = job.pids.length > 1 ? "PGID" : "PID";
@@ -257,10 +290,11 @@ class JobTable {
         return child.status;
     }
 
-    int waitFor(Job job, Memory mem, bool interruptible = true) {
-        while (!job.done() && job.running()) {
+    int waitFor(Job job, Memory mem, bool interruptible = true, bool tailOnly = false) {
+        while (tailOnly ? job.states[$ - 1] == ChildState.running : job.running()) {
             int pid;
-            foreach (i, state; job.states) if (state == ChildState.running) { pid = job.pids[i]; break; }
+            if (tailOnly) pid = job.pidForWait();
+            else foreach (i, state; job.states) if (state == ChildState.running) { pid = job.pids[i]; break; }
             WaitEvent event;
             auto interrupted = waitOne(ownsAllChildren ? -1 : pid, event, mem);
             if (interrupted > 0) {
@@ -271,6 +305,9 @@ class JobTable {
                 throw new YshError("child status is unavailable for PID " ~ to!string(pid), 127);
             }
         }
+        // Only after the final stage releases the shell's pipe reader can
+        // we wait for a producer which may be blocked on a full pipe.
+        if (tailOnly) return job.statuses[$ - 1];
         auto status = job.status();
         consume(job);
         return status;
@@ -315,15 +352,17 @@ class JobTable {
                 job.visible = true;
                 job.id = nextId++;
             }
-            foreach (index, state; job.states) {
-                if (state == ChildState.stopped) {
-                    mem.errorFile.writef("\n[%%%d] PID %d Stopped with signal %d\n",
-                        job.id, job.pids[index], status - 128);
-                    break;
-                }
-            }
+            reportStopped(job, mem);
         }
         return status;
+    }
+
+    private void reportStopped(Job job, Memory mem) {
+        foreach (index, state; job.states) if (state == ChildState.stopped) {
+            mem.errorFile.writef("\n[%%%d] PID %d Stopped with signal %d\n",
+                job.id, job.pids[index], job.statuses[index] - 128);
+            return;
+        }
     }
 
     // ProcessGroupId() in core/process.py gives kill a positive leader PID.
@@ -343,17 +382,16 @@ class JobTable {
 
     private Job find(string word, bool resumableOnly = false) {
         if (!word.length || word[0] == '%') {
-            if (!word.length || word == "%" || word == "%%" || word == "%+") {
-                foreach_reverse (job; jobs) if (selectable(job, resumableOnly)) return job;
-                return null;
-            }
-            if (word == "%-") {
-                bool skipped;
-                foreach_reverse (job; jobs) if (selectable(job, resumableOnly)) {
-                    if (skipped) return job;
-                    skipped = true;
+            if (!word.length || word == "%" || word == "%%" || word == "%+" || word == "%-") {
+                // core/process.py:GetCurrentAndPreviousJobs prefers stopped
+                // jobs over newer running ones. A lone job owns both specs.
+                Job current;
+                foreach (running; [false, true]) foreach_reverse (job; jobs) {
+                    if (!selectable(job, true) || job.running() != running) continue;
+                    if (word != "%-" || current !is null) return job;
+                    current = job;
                 }
-                return null;
+                return current;
             }
             // Only % followed by decimal digits selects by number. A job
             // name must not accidentally resolve to a signed job number.
@@ -445,7 +483,8 @@ class JobTable {
             else if (word == "--debug") showDebug = true;
             else throw new UsageError("jobs: unexpected argument " ~ word);
         }
-        foreach (job; jobs) if (job.visible && !job.consumed) {
+        auto displayJobs = inheritedJobs.length ? inheritedJobs ~ jobs : jobs;
+        foreach (job; displayJobs) if (job.visible && !job.consumed) {
             if (pidOnly) { mem.outputFile.writeln(job.pids[0]); continue; }
             foreach (i, pid; job.pids) {
                 // core/process.py:Pipeline.DisplayJob currently omits its
@@ -460,7 +499,7 @@ class JobTable {
         if (showDebug) {
             mem.outputFile.writeln();
             mem.outputFile.writeln("[process debug info]");
-            foreach (job; jobs) foreach (i, pid; job.pids)
+            foreach (job; displayJobs) foreach (i, pid; job.pids)
                 mem.outputFile.writeln("PID ", pid, " status ", job.statuses[i]);
         }
         return 0;

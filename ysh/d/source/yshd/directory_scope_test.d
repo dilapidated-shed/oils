@@ -17,6 +17,14 @@ version (unittest) {
     unittest {
         auto initial = getcwd();
         scope (exit) chdir(initial);
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram("unset OLDPWD; cd /", mem);
+        assert(mem.getCell("OLDPWD").exported && mem.get("OLDPWD").stringValue == initial);
+    }
+
+    unittest {
+        auto initial = getcwd();
+        scope (exit) chdir(initial);
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         mem.options.set("ysh:all", true);

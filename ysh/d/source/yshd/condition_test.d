@@ -205,7 +205,10 @@ EOS"[0 .. $ - 1]);
         executeProgram("if true; then cat <<EOF\nfi is data\nEOF\nfi\n", mem);
         output.seek(documentStart);
         assert(output.readln() == "fi is data\n");
-        foreach (source; ["if false; then var bad = (1 +); fi", "if true; then fi", "if true; then :; else fi", "if ; then :; fi"])
+        // Empty command lists are legal. A stray semicolon is not a list.
+        parseProgram("if true; then fi");
+        parseProgram("if true; then :; else fi");
+        foreach (source; ["if false; then var bad = (1 +); fi", "if true; then ; fi", "if true; then :; else ; fi", "if ; then :; fi"])
         {
             bool rejected;
             try { parseProgram(source); } catch (YshError error) { rejected = error.status == 2; }
