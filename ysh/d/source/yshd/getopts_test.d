@@ -23,8 +23,11 @@ version (unittest) {
     private void selected(Memory mem, string index, string option, string argument, string name = "opt") {
         assert(mem.get("OPTIND").kind == ValueKind.stringValue);
         assert(mem.get("OPTIND").stringValue == index);
-        assert(mem.get(name).kind == ValueKind.stringValue);
-        assert(mem.get(name).stringValue == option);
+        // getopts can write the ordinary "_" cell. Reading $_ instead
+        // would inspect the last argument of the previous simple command.
+        auto destination = name == "_" ? mem.rawCell(name).value : mem.get(name);
+        assert(destination.kind == ValueKind.stringValue);
+        assert(destination.stringValue == option);
         assert(mem.get("OPTARG").kind == ValueKind.stringValue);
         assert(mem.get("OPTARG").stringValue == argument);
     }
@@ -229,7 +232,12 @@ version (unittest) {
             auto mem = memory();
             assert(runGetOpts(["a", name, "-a"], mem) == 0);
             selected(mem, "2", "a", "", name);
+            if (name == "_") assert(mem.get(name).stringValue == "");
         }
+        auto invoked = memory();
+        executeProgram("getopts a _ -a", invoked);
+        selected(invoked, "2", "a", "", "_");
+        assert(invoked.wordVariable("_") == "-a");
         foreach (words; [cast(string[])[], ["a"]]) {
             auto mem = memory();
             mem.setGlobal("OPTARG", Value.str("unchanged"));

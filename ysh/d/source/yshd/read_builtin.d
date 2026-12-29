@@ -36,7 +36,7 @@ void runReadBuiltin(string[] words, ParsedArguments parsed, bool hasBlock, Memor
 /// The command owner evaluates typed values before redirection and temporary
 /// environment effects. read consumes that packet without evaluating again.
 void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped, bool hasBlock, Memory mem) {
-    bool all, line, rawLine, allLines, withEol;
+    bool all, line, rawLine, allLines, withEol, j8;
     bool raw, nulDelimited, hasDelimiter, optionsDone;
     bool silent, hasTimeout;
     double timeout;
@@ -53,6 +53,7 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
         if (!optionsDone && word == "--all") { all = true; continue; }
         if (!optionsDone && word == "--line") { line = true; continue; }
         if (!optionsDone && word == "--raw-line") { rawLine = true; continue; }
+        if (!optionsDone && word == "--j8") { j8 = true; continue; }
         if (!optionsDone && word == "--all-lines") { allLines = true; continue; }
         if (!optionsDone && word == "--with-eol") { withEol = true; continue; }
         if (!optionsDone && (word == "--num-bytes" || word.startsWith("--num-bytes="))) {
@@ -145,6 +146,8 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
     }
 
     if (all && line) throw new YshError("read accepts only one of --all and --line");
+    if (j8 && (!rawLine || line || all || allLines || byteCount != -1 || withEol))
+        throw new UsageError("read --j8 requires --raw-line without another input mode or --with-eol");
     bool yshMode = all || line || rawLine || allLines || byteCount != -1;
     if (hasBlock) throw new UsageError("read does not accept a block");
 
@@ -189,6 +192,26 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
             mem.errorFile.writeln("read: ", error.msg);
             mem.lastStatus = 1;
             return;
+        }
+        // spec/ysh-builtins.test.sh requests a single J8 line. Decode one
+        // physical record without consuming the start of the next command.
+        // This flag, like --all-lines, is absent from the reference READ_SPEC.
+        if (j8 && !endOfInput) {
+            import yshd.data_decode : DataDecodeError, decodeJ8Lines;
+            import std.string : indexOf;
+            if (result.indexOf('\0') >= 0) {
+                mem.diagnostic("read: unescaped NUL in J8 line");
+                mem.lastStatus = 1;
+                return;
+            }
+            try {
+                auto decoded = decodeJ8Lines(result);
+                result = decoded.length ? decoded[0] : "";
+            } catch (DataDecodeError error) {
+                mem.diagnostic("read: " ~ error.msg);
+                mem.lastStatus = 1;
+                return;
+            }
         }
         place.placeValue.assign(allLines ? readLines(result, withEol) : Value.str(result));
         mem.lastStatus = endOfInput && !all && !allLines ? 1 : 0;

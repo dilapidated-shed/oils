@@ -11,6 +11,43 @@ version (unittest) {
     import yshd.value : ValueKind, YshError;
 
     unittest {
+        import yshd.value : YshTypeError;
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram(`
+            var table = __sh_function__
+            f() { echo old; }
+            assert [type(table.f) === 'Proc']
+            var copy = dict(table)
+            setvar copy.f = 42
+            assert [copy.f === 42]
+        `, mem);
+        // Previously either write of 42 left a null callable in dispatch.
+        foreach (source; ["setvar table.f = 42", "call __sh_function__->update({f: 42})",
+                "call table->erase('f')", "call table->clear()"]) {
+            bool rejected;
+            try { executeProgram(source, mem); }
+            catch (YshTypeError error) { rejected = error.msg == "__sh_function__ is read-only"; }
+            assert(rejected, source);
+        }
+        executeProgram(`
+            f
+            f() { echo new; }
+            runproc f
+            invoke --sh-func f
+            type -t f
+            unset -f f
+            assert [get(table, 'f') is null]
+            g() { echo unused; }
+            unset g
+            assert [get(table, 'g') is null]
+        `, mem);
+        output.rewind();
+        foreach (expected; ["old\n", "new\n", "new\n", "function\n", ""])
+            assert(output.readln() == expected);
+    }
+
+    unittest {
         auto output = File.tmpfile();
         auto errors = File.tmpfile();
         auto mem = new Memory(output, errors);

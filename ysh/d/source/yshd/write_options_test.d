@@ -7,6 +7,17 @@ version (unittest) {
     import yshd.state : Memory;
     import yshd.value : YshTypeError;
 
+    unittest {
+        import yshd.write_options : writeOutput;
+        import yshd.value : UsageError;
+        import std.exception : assertThrown;
+        assert(writeOutput(["--sep=,", "--end=!", "--json=false", "--j8=0", "-nF", "a", "b"], null) == "a,b!");
+        assert(writeOutput(["--sep=", "-n1", "a", "b"], null) == "ab");
+        assert(writeOutput(["--", "--sep=,"], null) == "--sep=,\n");
+        assertThrown!UsageError(writeOutput(["--json=maybe"], null));
+        assertThrown!UsageError(writeOutput(["--separate=,"], null));
+    }
+
     private string contents(File file) {
         file.flush();
         file.rewind();

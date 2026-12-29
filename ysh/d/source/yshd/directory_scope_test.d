@@ -15,6 +15,40 @@ version (unittest) {
     import yshd.dirs : runDirectoryBuiltin;
 
     unittest {
+        auto initial = getcwd();
+        scope (exit) chdir(initial);
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        mem.options.set("ysh:all", true);
+        mem.declareLocal("initial", Value.str(initial));
+        executeProgram(`
+            proc forward (; cmd) {
+                var i = 'wrong'
+                cd / (; ; cmd)
+                assert [i === 'wrong']
+                assert [getVar('created') === null]
+            }
+            proc caller {
+                var i = 42
+                var cmd = ^(echo "$PWD $i"; var created = i + 1)
+                forward (cmd)
+                assert [created === 43]
+                try { forward (^(error stop (code=17))) }
+                assert [_error.code === 17]
+                assert [i === 42]
+                assert [PWD === initial]
+            }
+            caller
+            assert [getVar('created') === null]
+        `, mem);
+        assert(mem.lastStatus == 0);
+        assert(mem.currentFrame is mem.globalFrame);
+        assert(mem.workingDirectory == initial && getcwd() == initial);
+        output.rewind();
+        assert(output.readln() == "/ 42\n");
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         mem.options.set("ysh:all", true);
         mem.initializeArguments("special-parameters", []);

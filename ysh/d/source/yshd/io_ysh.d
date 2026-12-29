@@ -28,6 +28,38 @@ enum WriteEncoding {
     j8,
 }
 
+/// frontend/args.py:SetAttachedBool, including the case-sensitive spellings.
+package bool attachedBoolean(string text) {
+    import yshd.value : UsageError;
+    switch (text) {
+    case "1", "T", "true", "True": return true;
+    case "0", "F", "false", "False": return false;
+    default: throw new UsageError("got invalid argument to boolean flag: '" ~ text ~ "'");
+    }
+}
+
+unittest {
+    import std.stdio : File;
+    import yshd.program : executeProgram;
+    import yshd.state : Memory;
+    auto mem = new Memory(File.tmpfile(), File.tmpfile());
+    foreach (flag; ["1", "T", "true", "True"]) {
+        executeProgram("write --json=" ~ flag ~ " --sep=, --end=: a b", mem);
+        assert(mem.lastStatus == 0);
+    }
+    foreach (flag; ["0", "F", "false", "False"]) {
+        executeProgram("write --j8 --j8=" ~ flag ~ " -n1 hi", mem);
+        assert(mem.lastStatus == 0);
+    }
+    executeProgram("write --sep= -n0 -- --end= --json", mem);
+    mem.outputFile.rewind();
+    assert(mem.outputFile.readln() == "\"a\",\"b\":\"a\",\"b\":\"a\",\"b\":\"a\",\"b\":hihihihi--end=--json\n");
+    foreach (arg; ["--json=", "--j8=Talse", "-nn"]) {
+        executeProgram("write " ~ arg ~ " not-printed", mem);
+        assert(mem.lastStatus == 2);
+    }
+}
+
 private bool isHexDigit(char c) {
     return (c >= '0' && c <= '9') ||
         (c >= 'a' && c <= 'f') ||

@@ -228,6 +228,9 @@ jobs:
 
       # The inherited reference and the unchanged test/sh_spec.py require
       # Python 2.  Python never enters the native D implementation.
+      - name: Replay command editing and verify source spans
+        run: node benchmarks/grease-design/command-fields.mjs ysh/d/.build/ysh-d
+
       - name: Build test-only Python 2.7.13 with UCS4
         shell: bash
         run: |

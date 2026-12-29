@@ -98,6 +98,12 @@ class ShellOptions {
     void setOld(string name, bool enabled) {
         auto index = number(name);
         if (spec(index).builtin != "set") throw new UsageError("invalid set option: " ~ name);
+        if (name == "vi" || name == "emacs") {
+            import yshd.bind : selectEditingMode;
+            auto other = name == "vi" ? "emacs" : "vi";
+            selectEditingMode(enabled ? name : other);
+            set(number(other), !enabled);
+        }
         set(index, enabled);
     }
 

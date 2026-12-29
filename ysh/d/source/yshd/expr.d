@@ -20,7 +20,7 @@ import yshd.eval_scope : EvalOptions, parseEvalOptions, withEvalBindings;
 import yshd.braces : BraceWordPart;
 import yshd.program : CaptureBoundaries;
 import yshd.syntax_tree : CaptureSyntaxParser, SyntaxNode, SyntaxField, completeSyntax, syntaxCommandList,
-    syntaxPrefixedSingleQuote, syntaxWord;
+    syntaxFullDoubleQuote, syntaxPrefixedSingleQuote, syntaxWord;
 import yshd.io_ysh : encodeDataValue, WriteEncoding, DataEncodeError, dataOptions;
 import yshd.value : Value, ValueKind, YshDict, YshObject, YshError, YshTypeError, StructuredError, FatalRuntimeError,
     exactlyEqual, kindName, stringify, toBool;
@@ -515,6 +515,13 @@ private class ShellArrayExpr : Expr {
     }
 }
 
+// Check the stream value, not the spelling of the expression. An ordinary
+// object may have a property called stdin, and a saved alias may have any name.
+private Value checkedLookup(Value result, Memory mem) {
+    if (result.kind == ValueKind.stdinValue) mem.requireImpure("Standard input references");
+    return result;
+}
+
 private class VariableExpr : Expr {
     private string name_;
 
@@ -525,7 +532,7 @@ private class VariableExpr : Expr {
     override Value eval(Memory mem) {
         if (mem.getCell(name_) is null && builtinFunctionName(name_))
             return Value.builtin(new YshNativeFunction(name_));
-        return mem.get(name_);
+        return checkedLookup(mem.get(name_), mem);
     }
 
     Value evalLeft(Memory mem, AssignmentScope assignmentScope) {
@@ -616,7 +623,16 @@ private long normalizeSliceBound(long bound, size_t length) {
     return result;
 }
 
-private Value subscriptGet(Value object, Value index, Memory mem = null) {
+private Value requireIndexMethod(YshObject object) {
+    auto prototype = object.prototype;
+    auto method = prototype is null ? null : prototype.properties.find("__index__");
+    if (method !is null && (method.kind == ValueKind.functionValue ||
+            method.kind == ValueKind.builtinFunctionValue))
+        return *method;
+    throw new YshTypeError("Obj has no index method");
+}
+
+private Value subscriptGet(Value object, Value index, Memory mem) {
     final switch (object.kind) {
     case ValueKind.stringValue:
         if (index.kind == ValueKind.sliceValue) {
@@ -633,9 +649,10 @@ private Value subscriptGet(Value object, Value index, Memory mem = null) {
                 cast(size_t)lower .. cast(size_t)upper]);
         }
 
+        if (index.kind != ValueKind.integer)
+            throw new YshTypeError("Str index expected Int or Slice");
         auto i = normalizeIndex(
-            bigIntToLong(convertToInt(index), "Str index expected Int"),
-            object.stringValue.length);
+            bigIntToLong(index.integerValue, "Str index expected Int"), object.stringValue.length);
         if (i < 0 || i >= object.stringValue.length) {
             throw new YshError("index out of range");
         }
@@ -672,12 +689,7 @@ private Value subscriptGet(Value object, Value index, Memory mem = null) {
         return *found;
 
     case ValueKind.objectValue:
-        auto prototype = object.objectValue.prototype;
-        auto method = prototype is null ? null : prototype.properties.find("__index__");
-        if (method !is null && (method.kind == ValueKind.functionValue ||
-                method.kind == ValueKind.builtinFunctionValue))
-            return invokeFunction(*method, [object, index], null, mem);
-        throw new YshTypeError("Obj has no index method");
+        return invokeFunction(requireIndexMethod(object.objectValue), [object, index], null, mem);
 
     case ValueKind.nullValue:
     case ValueKind.boolean:
@@ -766,52 +778,7 @@ private class SubscriptExpr : Expr {
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
         auto index = index_.eval(mem);
-        return subscriptGet(object, index, mem);
-    }
-
-    void assign(Memory mem, Value value) {
-        auto object = object_.eval(mem);
-        auto index = index_.eval(mem);
-
-        final switch (object.kind) {
-        case ValueKind.list:
-            auto i = listIndex(index);
-            if (i < 0) {
-                i += cast(long)object.listValue.length;
-            }
-            if (i < 0 || i >= object.listValue.length) {
-                throw new YshError("index out of range");
-            }
-            object.listValue.items[cast(size_t)i] = value;
-            return;
-        case ValueKind.dict:
-            object.dictValue.set(dictKey(index), value);
-            return;
-        case ValueKind.nullValue:
-        case ValueKind.boolean:
-        case ValueKind.integer:
-        case ValueKind.floating:
-        case ValueKind.stringValue:
-        case ValueKind.sliceValue:
-        case ValueKind.rangeValue:
-        case ValueKind.functionValue:
-        case ValueKind.procValue:
-        case ValueKind.placeValue:
-        case ValueKind.eggexValue:
-        case ValueKind.matchValue:
-        case ValueKind.expressionValue:
-        case ValueKind.commandValue:
-        case ValueKind.objectValue:
-        case ValueKind.builtinFunctionValue:
-    case ValueKind.builtinProcValue:
-        case ValueKind.boundFunctionValue:
-        case ValueKind.bashArrayValue:
-        case ValueKind.bashAssocValue:
-        case ValueKind.stdinValue:
-        case ValueKind.frameValue:
-        case ValueKind.debugFrameValue:
-            throw new YshTypeError("obj[index] expected List or Dict");
-        }
+        return checkedLookup(subscriptGet(object, index, mem), mem);
     }
 }
 
@@ -826,32 +793,16 @@ private class AttributeExpr : Expr {
 
     override Value eval(Memory mem) {
         auto object = object_.eval(mem);
-        if (object.kind == ValueKind.objectValue) return objectAttribute(object, name_, false);
+        if (object.kind == ValueKind.objectValue)
+            return checkedLookup(objectAttribute(object, name_, false), mem);
         if (object.kind == ValueKind.dict) {
             auto found = object.dictValue.find(name_);
-            if (found !is null) {
-                return *found;
-            }
-        }
-        if (valueMethodExists(object.kind, name_)) {
-            return Value.bound(new YshBoundMethod(object, name_, false));
-        }
-        if (object.kind == ValueKind.dict) {
+            if (found !is null) return checkedLookup(*found, mem);
             throw new YshError(format("Dict key not found: '%s'", name_));
         }
+        if (valueMethodExists(object.kind, name_, false))
+            return Value.bound(new YshBoundMethod(object, name_));
         throw new YshTypeError("value has no attribute '" ~ name_ ~ "'");
-    }
-
-    void assign(Memory mem, Value value) {
-        auto object = object_.eval(mem);
-        if (object.kind == ValueKind.objectValue) {
-            object.objectValue.properties.set(name_, value);
-            return;
-        }
-        if (object.kind != ValueKind.dict) {
-            throw new YshTypeError("attribute assignment expected Dict in this translated slice");
-        }
-        object.dictValue.set(name_, value);
     }
 }
 
@@ -901,10 +852,12 @@ class ParsedArguments {
             } else if (argument.named) {
                 if (value.kind != ValueKind.dict)
                     throw new YshTypeError("named " ~ argument.spread ~ " spread requires Dict");
-                foreach (key, item; value.dictValue) result.named.set(key, item);
+                foreach (key, item; value.dictValue) result.named.set(key, checkedLookup(item, mem));
             } else {
                 if (value.kind != ValueKind.list)
                     throw new YshTypeError("positional " ~ argument.spread ~ " spread requires List");
+                if (mem.pureEvaluation)
+                    foreach (item; value.listValue.items) checkedLookup(item, mem);
                 result.positional ~= value.listValue.items;
             }
         }
@@ -997,8 +950,9 @@ private Value callBuiltinFunction(string name, Value[] arguments,
         if (arguments.length != 2 || arguments[0].kind != ValueKind.commandValue ||
                 arguments[1].kind != ValueKind.frameValue)
             throw new YshTypeError("bindFrame() expects Command and Frame");
-        // The reference validates the operands but does not yet bind a fragment.
-        return Value.nullValue();
+        import yshd.program : YshCommand;
+        auto command = cast(YshCommand)arguments[0].callableValue;
+        return Value.closure(ValueKind.commandValue, command.bindFrame(arguments[1].frameValue));
     }
 
     switch (name) {
@@ -1133,7 +1087,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
             ? arguments[0].dictValue.find(arguments[1].stringValue)
             : arguments[0].objectValue.properties.find(arguments[1].stringValue);
         if (found !is null) {
-            return *found;
+            return checkedLookup(*found, mem);
         }
         return arguments.length == 3 ? arguments[2] : Value.nullValue();
 
@@ -1142,7 +1096,7 @@ private Value callBuiltinFunction(string name, Value[] arguments,
                 arguments[0].kind != ValueKind.stringValue) {
             throw new YshTypeError(name ~ "() expects one Str argument");
         }
-        return mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet");
+        return checkedLookup(mem.getVariableOrNull(arguments[0].stringValue, name == "shvarGet"), mem);
 
     case "setVar":
         if (arguments.length != 2 || arguments[0].kind != ValueKind.stringValue)
@@ -1227,14 +1181,8 @@ private Value callBuiltinFunction(string name, Value[] arguments,
                 items ~= Value.integer(i);
             }
             return Value.list(items);
-        case ValueKind.stringValue:
-            Value[] chars;
-            foreach (dchar ch; arguments[0].stringValue) {
-                chars ~= Value.str(ch.to!string);
-            }
-            return Value.list(chars);
         default:
-            throw new YshTypeError("list() expects List, Dict, Range, or Str");
+            throw new YshTypeError("list() expects List, Dict, or Range");
         }
 
     case "keys":
@@ -1271,7 +1219,8 @@ private Value callBuiltinFunction(string name, Value[] arguments,
 }
 
 private long methodInt(Value value, string description) {
-    return bigIntToLong(convertToInt(value), description);
+    if (value.kind != ValueKind.integer) throw new YshTypeError(description);
+    return bigIntToLong(value.integerValue, description);
 }
 
 private string requireString(Value value, string description) {
@@ -1426,14 +1375,28 @@ private Value replaceString(string source, Value[] arguments, YshDict named, Mem
     return Value.str(result ~ source[position .. $]);
 }
 
-private bool valueMethodExists(ValueKind kind, string name) {
+// The reference registers mutators under "M/name". Only -> selects this
+// namespace. Check it at lookup, before evaluating any call arguments.
+private bool valueMethodExists(ValueKind kind, string name, bool mutating) {
+    if (mutating) {
+        switch (kind) {
+        case ValueKind.placeValue:
+            return name == "setValue";
+        case ValueKind.list:
+            return name == "append" || name == "extend" || name == "pop" ||
+                name == "clear" || name == "remove" || name == "insert" || name == "reverse";
+        case ValueKind.dict:
+            return name == "erase" || name == "clear" || name == "inc" ||
+                name == "append" || name == "update";
+        default:
+            return false;
+        }
+    }
     switch (kind) {
     case ValueKind.debugFrameValue:
         return name == "toString";
     case ValueKind.matchValue:
         return name == "group" || name == "start" || name == "end";
-    case ValueKind.placeValue:
-        return name == "setValue";
     case ValueKind.commandValue:
         return name == "sourceCode";
     case ValueKind.procValue:
@@ -1460,35 +1423,9 @@ private bool valueMethodExists(ValueKind kind, string name) {
             return false;
         }
     case ValueKind.list:
-        switch (name) {
-        case "append":
-        case "extend":
-        case "pop":
-        case "clear":
-        case "remove":
-        case "insert":
-        case "reverse":
-        case "indexOf":
-        case "lastIndexOf":
-        case "join":
-            return true;
-        default:
-            return false;
-        }
+        return name == "indexOf" || name == "lastIndexOf" || name == "join";
     case ValueKind.dict:
-        switch (name) {
-        case "keys":
-        case "values":
-        case "erase":
-        case "clear":
-        case "get":
-        case "inc":
-        case "append":
-        case "update":
-            return true;
-        default:
-            return false;
-        }
+        return name == "keys" || name == "values" || name == "get";
     default:
         return false;
     }
@@ -1688,7 +1625,8 @@ private Value callValueMethod(Value receiver, string name,
                     list.items.length == 0) {
                 throw new YshTypeError("pop() expects a non-empty List");
             }
-            auto result = list.items[$ - 1];
+            // Reject a forbidden result before removing the caller's item.
+            auto result = checkedLookup(list.items[$ - 1], mem);
             list.items = list.items[0 .. $ - 1];
             return result;
         }
@@ -1885,11 +1823,11 @@ private Value objectAttribute(Value receiver, string name, bool mutating) {
     auto inherited = prototype is null ? null : prototype.find(mutating ? "M/" ~ name : name);
     if (inherited is null) throw new YshError("Attribute not found on Obj prototype: " ~ name);
     if (inherited.kind == ValueKind.functionValue || inherited.kind == ValueKind.builtinFunctionValue)
-        return Value.bound(new YshObjectMethod(receiver, *inherited));
+        return Value.bound(new YshBoundFunction(receiver, *inherited));
     return *inherited;
 }
 
-private class YshObjectMethod {
+private class YshBoundFunction {
     Value receiver;
     Value target;
     this(Value receiver, Value target) { this.receiver = receiver; this.target = target; }
@@ -1902,6 +1840,9 @@ private class YshNativeFunction {
     string name;
     this(string name) { this.name = name; }
     Value invoke(Value[] arguments, YshDict named, Memory mem, SourcePosition position) {
+        // Check the actual builtin at invocation so binding or passing
+        // a method before evalExpr cannot bypass the pure evaluator.
+        if (name.startsWith("vm.")) mem.requireImpure("VM inspection operations");
         if (name == "vm.getFrame") {
             if (arguments.length != 2 || arguments[0].kind != ValueKind.objectValue ||
                     arguments[1].kind != ValueKind.integer || (named !is null && named.length))
@@ -2060,6 +2001,13 @@ private bool isFunction(Value value) {
 
 private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
         SourcePosition position = SourcePosition.init) {
+    // Check each call result, including intermediate values in a composition.
+    // A bound Dict.get, for example, never goes through AttributeExpr again.
+    return checkedLookup(dispatchFunction(callee, arguments, named, mem, position), mem);
+}
+
+private Value dispatchFunction(Value callee, Value[] arguments, YshDict named, Memory mem,
+        SourcePosition position) {
     if (!isFunction(callee)) throw new YshTypeError("YSH expression call requires Func");
     if (auto userFunction = cast(YshFunction)callee.callableValue) {
         auto debugSite = DebugScope(mem, position);
@@ -2072,9 +2020,9 @@ private Value invokeFunction(Value callee, Value[] arguments, YshDict named, Mem
         return native.invoke(arguments, named);
     }
     if (auto typeIndex = cast(YshTypeIndexFunction)callee.callableValue) return typeIndex.invoke(arguments, named);
-    if (auto objectMethod = cast(YshObjectMethod)callee.callableValue) return objectMethod.invoke(arguments, named, mem, position);
+    if (auto boundFunction = cast(YshBoundFunction)callee.callableValue)
+        return boundFunction.invoke(arguments, named, mem, position);
     if (auto bound = cast(YshBoundMethod)callee.callableValue) return bound.invoke(arguments, named, mem);
-    if (auto pipeline = cast(YshPipelineFunction)callee.callableValue) return pipeline.invoke(arguments, named, mem);
     throw new YshTypeError("Unknown callable value");
 }
 
@@ -2117,12 +2065,10 @@ private final class ComposedFunction : YshFunction {
 private class YshBoundMethod {
     private Value receiver_;
     private string name_;
-    private bool mutating_;
 
-    this(Value receiver, string name, bool mutating) {
+    this(Value receiver, string name) {
         receiver_ = receiver;
         name_ = name;
-        mutating_ = mutating;
     }
 
     Value invoke(Value[] arguments, YshDict namedArguments, Memory mem) {
@@ -2144,32 +2090,19 @@ private class MethodExpr : Expr {
 
     override Value eval(Memory mem) {
         auto receiver = receiver_.eval(mem);
-        if (receiver.kind == ValueKind.objectValue) return objectAttribute(receiver, name_, mutating_);
-        if (valueMethodExists(receiver.kind, name_)) {
-            return Value.bound(new YshBoundMethod(
-                receiver, name_, mutating_));
+        if (mutating_ && receiver.kind == ValueKind.objectValue)
+            return objectAttribute(receiver, name_, true);
+        if (valueMethodExists(receiver.kind, name_, mutating_)) {
+            return Value.bound(new YshBoundMethod(receiver, name_));
         }
+        if (mutating_) throw new YshTypeError("unknown mutating method " ~ name_);
 
-        if (builtinFunctionName(name_)) {
-            return Value.bound(new YshPipelineFunction(receiver, name_));
-        }
-        throw new YshTypeError("unknown method or chained function " ~ name_);
-    }
-}
-
-private class YshPipelineFunction {
-    private Value receiver_;
-    private string name_;
-
-    this(Value receiver, string name) {
-        receiver_ = receiver;
-        name_ = name;
-    }
-
-    Value invoke(Value[] arguments, YshDict namedArguments, Memory mem) {
-        Value[] all = [receiver_];
-        all ~= arguments;
-        return callBuiltinFunction(name_, all, namedArguments, mem);
+        // As in ExprEvaluator._EvalAttribute, => prefers a builtin method,
+        // then captures a lexical function. Obj properties belong to dot.
+        auto target = mem.get(name_);
+        if (target.kind != ValueKind.functionValue && target.kind != ValueKind.builtinFunctionValue)
+            throw new YshTypeError("Fat arrow => expects method or function");
+        return Value.bound(new YshBoundFunction(receiver, target));
     }
 }
 
@@ -2207,7 +2140,7 @@ private class CallExpr : Expr {
         // Resolve the callee before evaluating arguments, which may rebind it.
         if (builtinName.length) {
             auto args = arguments_.eval(mem);
-            return callBuiltinFunction(builtinName, args.positional, args.named, mem);
+            return checkedLookup(callBuiltinFunction(builtinName, args.positional, args.named, mem), mem);
         }
         auto callee = callee_.eval(mem);
         auto args = arguments_.eval(mem);
@@ -2233,7 +2166,7 @@ private Value evalLeftObject(Expr expression, Memory mem,
     if (auto subscript = cast(SubscriptExpr)expression) {
         auto object = evalLeftObject(subscript.object_, mem, assignmentScope);
         auto index = subscript.index_.eval(mem);
-        return subscriptGet(object, index);
+        return subscriptGet(object, index, mem);
     }
 
     if (auto attribute = cast(AttributeExpr)expression) {
@@ -2843,6 +2776,16 @@ private class Parser {
         return parsePower();
     }
 
+    // ysh/expr_parse.py classifies '..' as Unknown_DDot. The shared lexer
+    // has already matched the longer '..<', '..=' and '...' tokens. Check
+    // here so shell words such as ../lib inside a command or array stay raw.
+    private void rejectRetiredRange() {
+        if (current_.kind != TokenKind.dot || !source_[current_.offset .. $].startsWith("..")) return;
+        auto error = new ParseError("Use ..< for half-open range, or ..= for closed range (OILS-ERR-16)");
+        error.locate(source_, current_.offset, 2);
+        throw error;
+    }
+
     // Mirrors grammar.pgen2: power -> atom trailer* ['**' factor].
     private Expr parsePower() {
         const head = current_.offset;
@@ -2879,6 +2822,7 @@ private class Parser {
                     simple is null ? null : simple.name_), source_, offset);
             } else {
                 auto accessKind = current_.kind;
+                rejectRetiredRange();
                 advance();
                 if (current_.kind != TokenKind.name) {
                     throw new ParseError(format(
@@ -3021,6 +2965,7 @@ private class Parser {
     }
 
     private Expr parseAtom() {
+        rejectRetiredRange();
         auto token = current_;
         switch (token.kind) {
         case TokenKind.caret:
@@ -3051,6 +2996,13 @@ private class Parser {
             if (current_.kind != TokenKind.name) throw new ParseError("expected variable name after &");
             auto name = current_.text;
             advance();
+            // expr_to_ast.py rejects place_trailer here. Parenthesized
+            // Places and ->setValue() still take ordinary trailers.
+            if (current_.kind == TokenKind.dot || current_.kind == TokenKind.leftBracket) {
+                auto error = new ParseError("Places in containers not implemented yet");
+                error.locate(source_, current_.offset);
+                throw error;
+            }
             return new PlaceExpr(name);
         case TokenKind.nullKeyword:
             advance();
@@ -3406,14 +3358,8 @@ private class NameResolvedPlace : ResolvedPlace {
     }
 }
 
-private class ObjectAttributeResolvedPlace : ResolvedPlace {
-    Value object;
-    string name;
-    this(Value object, string name) { this.object = object; this.name = name; }
-    override Value read() { return objectAttribute(object, name, false); }
-    override void assign(Value value) { object.objectValue.properties.set(name, value); }
-}
-
+// _DoMutation and EvalAugmented write the container's own slot. An Obj
+// prototype or __index__ participates only when reading a subexpression.
 private class ContainerResolvedPlace : ResolvedPlace {
     private Value object_;
     private Value index_;
@@ -3423,50 +3369,36 @@ private class ContainerResolvedPlace : ResolvedPlace {
         index_ = index;
     }
 
+    private size_t itemIndex() {
+        auto i = normalizeIndex(listIndex(index_), object_.listValue.length);
+        if (i < 0 || i >= object_.listValue.length) throw new YshError("index out of range");
+        return cast(size_t)i;
+    }
+
+    private YshDict properties() {
+        if (object_.kind == ValueKind.dict) return object_.dictValue;
+        if (object_.kind == ValueKind.objectValue) return object_.objectValue.properties;
+        throw new YshTypeError("obj[index] expected List, Dict, or Obj");
+    }
+
+    private string propertyName() {
+        if (object_.kind == ValueKind.objectValue)
+            return requireString(index_, "Obj index should be Str");
+        return dictKey(index_);
+    }
+
     override Value read() {
-        return (new SubscriptExpr(new LiteralExpr(object_), new LiteralExpr(index_))).eval(null);
+        if (object_.kind == ValueKind.list) return object_.listValue.items[itemIndex()];
+        auto props = properties();
+        auto name = propertyName();
+        if (auto found = props.find(name)) return *found;
+        auto missing = object_.kind == ValueKind.dict ? "Dict key" : "Obj attribute";
+        throw new YshError(format("%s not found: '%s'", missing, name));
     }
 
     override void assign(Value value) {
-        final switch (object_.kind) {
-        case ValueKind.list:
-            auto i = listIndex(index_);
-            if (i < 0) {
-                i += cast(long)object_.listValue.length;
-            }
-            if (i < 0 || i >= object_.listValue.length) {
-                throw new YshError("index out of range");
-            }
-            object_.listValue.items[cast(size_t)i] = value;
-            return;
-        case ValueKind.dict:
-            object_.dictValue.set(dictKey(index_), value);
-            return;
-        case ValueKind.nullValue:
-        case ValueKind.boolean:
-        case ValueKind.integer:
-        case ValueKind.floating:
-        case ValueKind.stringValue:
-        case ValueKind.sliceValue:
-        case ValueKind.rangeValue:
-        case ValueKind.functionValue:
-        case ValueKind.procValue:
-        case ValueKind.placeValue:
-        case ValueKind.eggexValue:
-        case ValueKind.matchValue:
-        case ValueKind.expressionValue:
-        case ValueKind.commandValue:
-        case ValueKind.objectValue:
-        case ValueKind.builtinFunctionValue:
-    case ValueKind.builtinProcValue:
-        case ValueKind.boundFunctionValue:
-        case ValueKind.bashArrayValue:
-        case ValueKind.bashAssocValue:
-        case ValueKind.stdinValue:
-        case ValueKind.frameValue:
-        case ValueKind.debugFrameValue:
-            throw new YshTypeError("obj[index] expected List or Dict");
-        }
+        if (object_.kind == ValueKind.list) object_.listValue.items[itemIndex()] = value;
+        else properties().set(propertyName(), value);
     }
 }
 
@@ -3486,13 +3418,15 @@ ResolvedPlace resolvePlace(string source, Memory mem,
         auto object = evalLeftObject(
             subscript.object_, mem, assignmentScope);
         auto index = subscript.index_.eval(mem);
+        // Ordinary objects require dot assignment (spec/ysh-object).
+        // Validate indexing without invoking a getter on the final slot.
+        if (object.kind == ValueKind.objectValue) requireIndexMethod(object.objectValue);
         return new ContainerResolvedPlace(object, index);
     }
 
     if (auto attribute = cast(AttributeExpr)target) {
         auto object = evalLeftObject(
             attribute.object_, mem, assignmentScope);
-        if (object.kind == ValueKind.objectValue) return new ObjectAttributeResolvedPlace(object, attribute.name_);
         return new ContainerResolvedPlace(object, Value.str(attribute.name_));
     }
 
@@ -3511,9 +3445,10 @@ Value evaluate(string source) {
 
 void augmentPlace(string target, string op, string rhs, Memory mem,
         AssignmentScope assignmentScope, const SpliceSyntax* spliceSyntax = null) {
+    // Resolve the target once. The RHS can change the value in that slot.
     auto place = resolvePlace(target, mem, assignmentScope, spliceSyntax);
-    auto left = place.read();
     auto right = evaluateTestList(rhs, mem, spliceSyntax);
+    auto left = place.read();
     auto result = (new BinaryExpr(op, new LiteralExpr(left), new LiteralExpr(right))).eval(mem);
     place.assign(result);
 }
@@ -3679,6 +3614,7 @@ private SyntaxNode syntaxTupleStart(BraceWordPart atom, SyntaxNode first) {
         return SyntaxNode.token(id, atom.token.kind == TokenKind.charValue ? atom.source : atom.token.text);
     switch (atom.token.kind) {
     case TokenKind.comma: return SyntaxNode.token("Arith_Comma", ",");
+    case TokenKind.amp: return SyntaxNode.token("Arith_Amp", "&");
     case TokenKind.leftParen:
         if (first is null || !atom.source[1 .. $].stripLeft().startsWith(")"))
             return SyntaxNode.token("Op_LParen", "(");
@@ -3687,11 +3623,11 @@ private SyntaxNode syntaxTupleStart(BraceWordPart atom, SyntaxNode first) {
         if (atom.source.startsWith("^[")) return SyntaxNode.token("Left_CaretBracket", "^[");
         break;
     case TokenKind.doubleQuoted:
-        return atom.source.startsWith(`"""`) ? null : SyntaxNode.token("Left_DoubleQuote", `"`);
+        if (atom.source.startsWith(`"""`)) break;
+        return SyntaxNode.token("Left_DoubleQuote", `"`);
     case TokenKind.stringValue:
-        if (atom.source.length && "rub".indexOf(atom.source[0]) >= 0) break;
-        return atom.source.startsWith("'") && !atom.source.startsWith("'''")
-            ? SyntaxNode.token("Left_SingleQuote", "'") : null;
+        if (atom.source.startsWith("'''") || atom.source.length && "rub".indexOf(atom.source[0]) >= 0) break;
+        return atom.source.startsWith("'") ? SyntaxNode.token("Left_SingleQuote", "'") : null;
     default: break;
     }
     while (first !is null) {
@@ -3746,21 +3682,28 @@ private SyntaxNode syntaxExpressionNode(Expr expr, ExpressionSyntaxAtoms atoms) 
             // escaped shell word.
             if (atom.token.kind == TokenKind.charValue) return null;
             if (atom.token.kind == TokenKind.stringValue && atom.source.length &&
-                    "rub".indexOf(atom.source[0]) >= 0)
+                    ("rub".indexOf(atom.source[0]) >= 0 || atom.source.startsWith("'''")))
                 return syntaxPrefixedSingleQuote(*atom, true);
-            if (atom.token.kind == TokenKind.doubleQuoted && atom.source.startsWith(`$"""`))
-                return null;
+            if (atom.token.kind == TokenKind.doubleQuoted &&
+                    (atom.source.startsWith(`$"`) || atom.source.startsWith(`"""`)))
+                return syntaxFullDoubleQuote(atom.source, atoms.capture, true);
             auto word = syntaxWord([*atom], atoms.capture);
             if (word is null) return null;
-            auto part = word.fields[0].value;
-            if (atom.token.kind == TokenKind.doubleQuoted && atom.source.startsWith(`$"`))
-                return syntaxPrefixedDoubleQuote(part, "Left_DollarDoubleQuote", `$"`);
-            return part;
+            return word.fields[0].value;
         }
         return SyntaxNode.group("Const", [SyntaxNode.leaf(id), SyntaxNode.leaf("_")]);
     }
     if (auto variable = cast(VariableExpr)expr)
         return SyntaxNode.group("Var", [SyntaxNode.leaf(variable.name_)]);
+    if (auto place = cast(PlaceExpr)expr) {
+        // expr.Place keeps the name token, not the leading ampersand.
+        // expr_to_ast.py rejects container trailers before building this node.
+        return SyntaxNode.record("expr.Place", [
+            SyntaxField("blame_tok", SyntaxNode.token("Expr_Name", place.name)),
+            SyntaxField("var_name", SyntaxNode.leaf(place.name)),
+            SyntaxField("ops", SyntaxNode.array([])),
+        ]);
+    }
     if (auto regex = cast(EggexExpr)expr) return regex.syntax_;
     auto scalar = cast(ScalarStringExpr)expr;
     auto array = cast(ArrayStringExpr)expr;
@@ -3912,6 +3855,19 @@ package SyntaxNode parseSyntaxExpression(string source, ShellOptions options, co
 
 unittest {
     import yshd.program : syntaxTreeText;
+    import std.exception : assertThrown;
+    auto options = new ShellOptions(true);
+    auto input = syntaxTreeText("read --all (&answer)", options);
+    assert(input.indexOf("(expr.Place blame_tok:<Expr_Name answer> var_name:answer ops:[])") >= 0, input);
+    auto tuple = syntaxTreeText("var pair = &first, &second", options);
+    assert(tuple.indexOf(`left:<Arith_Amp "&">`) >= 0, tuple);
+    assert(tuple.indexOf("var_name:first") >= 0 && tuple.indexOf("var_name:second") >= 0, tuple);
+    assertThrown!ParseError(syntaxTreeText("read --all (&d.key)", options));
+    assertThrown!ParseError(syntaxTreeText("var p = &xs[0]", options));
+}
+
+unittest {
+    import yshd.program : syntaxTreeText;
     auto options = new ShellOptions(true);
     auto input = syntaxTreeText("var valid = s ~ / ⟪ 'ab' ⋆ ⟫ /", options);
     foreach (name; ["Eggex_InputStart", "Eggex_ZeroOrMore", "Eggex_InputEnd"])
@@ -4011,6 +3967,25 @@ package void assertValue(Value value, Memory mem) {
 }
 
 unittest {
+    import std.exception : collectException;
+    import yshd.program : sourceTokenReport;
+    auto options = new ShellOptions(true);
+    foreach (source; ["var x = 1..4", "var x = ..4", "echo $[1..4]",
+            "if (\n  x .. y\n) { echo yes }",
+            "case (x) {\n  ((1 .. 3)) { echo yes }\n}",
+            "proc p {\n  fork {\n    for i in (0 .. n) { echo $i }\n  }\n}"]) {
+        auto error = collectException!ParseError(sourceTokenReport(source, options, "[ stdin ]", false));
+        assert(error !is null && error.status == 2);
+        assert(error.msg == "Use ..< for half-open range, or ..= for closed range (OILS-ERR-16)");
+        assert(error.sourceSpan.length == 2);
+        assert(error.sourceSpan.source.ptr + error.sourceSpan.offset == source.ptr + source.indexOf(".."));
+    }
+    foreach (source; ["1..<4", "1..=4", "d.key", "f(...xs)", "'..'", ":| .. ../lib |",
+            "$(echo ..)", "${a:-..}"])
+        validateExpression(source, options);
+}
+
+unittest {
     import yshd.value : repr;
 
     assert(repr(evaluate("1 + 2 * 3")) == "7");
@@ -4090,6 +4065,11 @@ unittest {
     mem.declareLocal("record", evaluate("{old: 1}", mem));
     assignPlace("record.new", Value.integer(2), mem);
     assert(repr(evaluate("record.new", mem)) == "2");
+
+    import std.exception : assertThrown;
+    assertThrown!ParseError(evaluate("&record.new", mem));
+    assertThrown!ParseError(evaluate("&items[0]", mem));
+    assertThrown!YshTypeError(evaluate("(&record).new", mem));
 
     assignPlace("x", Value.integer(99), mem);
     assert(repr(evaluate("x", mem)) == "99");

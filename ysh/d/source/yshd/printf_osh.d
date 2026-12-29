@@ -117,6 +117,33 @@ int runPrintf(string[] words, Memory mem) {
     if (index == words.length) throw new UsageError("printf requires a format string");
     auto parts = parseFormat(words[index++]);
     auto arguments = words[index .. $];
+    string output;
+    try { output = renderPrintf(parts, arguments, mem); }
+    catch (YshError error) {
+        mem.errorFile.writeln(error.msg); return error.status;
+    }
+    if (destination.length) {
+        // The retained shell arithmetic place parser also owns indexed -v.
+        import yshd.arith : assignShellString;
+        try { assignShellString(destination, output, mem); }
+        catch (YshError error) { mem.errorFile.writeln(error.msg); return error.status; }
+    } else mem.outputFile.write(output);
+    return 0;
+}
+
+// D extension to suffix_op.Static. The format is a single conversion, never
+// another shell word. A null memory means syntax checking without rendering.
+package string formatParameter(string spec, string value, Memory mem) {
+    if (!spec.length || spec[0] != '%' || spec.indexOf('\0') >= 0)
+        throw new UsageError("Expected one static printf conversion");
+    auto parts = parseFormat(spec);
+    if (parts.length != 1 || "disouxX".indexOf(parts[0].type) < 0 ||
+            parts[0].width == "*" || parts[0].precision == "*")
+        throw new UsageError("Expected one static integer or string conversion");
+    return mem is null ? "" : renderPrintf(parts, [value], mem);
+}
+
+private string renderPrintf(Part[] parts, string[] arguments, Memory mem) {
     size_t argumentIndex;
     string output;
     bool stop;
@@ -127,83 +154,73 @@ int runPrintf(string[] words, Memory mem) {
         try { return to!long(text); }
         catch (Exception error) { throw new YshError("printf: invalid width or precision", 1); }
     }
-    try {
-        do {
-            auto previous = argumentIndex;
-            foreach (part; parts) {
-                if (!part.type) { output ~= part.literal; continue; }
-                auto width = size(part.width), precision = size(part.precision);
-                auto hasArgument = argumentIndex < arguments.length;
-                auto text = next();
-                switch (part.type) {
-                case 's': if (precision >= 0 && precision < text.length) text = text[0 .. cast(size_t)precision]; break;
-                case 'b': auto decoded = escapes(text, true); text = decoded.text; stop = decoded.stop; break;
-                case 'q':
-                    bool bare = text.length != 0;
-                    foreach (ch; text) if (!(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
-                            ch >= '0' && ch <= '9' || "_-/.:".indexOf(ch) >= 0)) bare = false;
-                    if (!bare) { import yshd.traps : shellQuote; text = shellQuote(text); }
-                    break;
-                case 'c': text = text.length ? text[0 .. 1] : "\0"; break;
-                default:
-                    auto number = part.type == 'T' && !hasArgument ? -1 : integer(text);
-                    if (part.type == 'T') {
-                        import core.sys.posix.stdlib : setenv;
-                        import core.sys.posix.time : tzset;
-                        if (auto timezone = mem.getCell("TZ"))
-                            if (timezone.exported && timezone.value.kind == ValueKind.stringValue)
-                                setenv("TZ", timezone.value.stringValue.toStringz(), 1);
-                        tzset();
-                        import core.stdc.time : time, time_t, localtime, strftime;
-                        time_t seconds = number == -1 ? time(null) : number == -2 ? cast(time_t)mem.shellStartTime : cast(time_t)number;
-                        auto local = localtime(&seconds);
-                        if (local is null) throw new YshError("printf: invalid time", 1);
-                        char[] buffer = new char[128];
-                        size_t length;
-                        if (part.timeFormat.length) {
-                            while (true) {
-                                length = strftime(buffer.ptr, buffer.length, part.timeFormat.toStringz(), local);
-                                if (length) break;
-                                if (buffer.length >= 1 << 20) throw new YshError("printf: time format too large", 1);
-                                buffer.length *= 2;
-                            }
+    do {
+        auto previous = argumentIndex;
+        foreach (part; parts) {
+            if (!part.type) { output ~= part.literal; continue; }
+            auto width = size(part.width), precision = size(part.precision);
+            auto hasArgument = argumentIndex < arguments.length;
+            auto text = next();
+            switch (part.type) {
+            case 's': if (precision >= 0 && precision < text.length) text = text[0 .. cast(size_t)precision]; break;
+            case 'b': auto decoded = escapes(text, true); text = decoded.text; stop = decoded.stop; break;
+            case 'q':
+                bool bare = text.length != 0;
+                foreach (ch; text) if (!(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
+                        ch >= '0' && ch <= '9' || "_-/.:".indexOf(ch) >= 0)) bare = false;
+                if (!bare) { import yshd.traps : shellQuote; text = shellQuote(text); }
+                break;
+            case 'c': text = text.length ? text[0 .. 1] : "\0"; break;
+            default:
+                auto number = part.type == 'T' && !hasArgument ? -1 : integer(text);
+                if (part.type == 'T') {
+                    import core.sys.posix.stdlib : setenv;
+                    import core.sys.posix.time : tzset;
+                    if (auto timezone = mem.getCell("TZ"))
+                        if (timezone.exported && timezone.value.kind == ValueKind.stringValue)
+                            setenv("TZ", timezone.value.stringValue.toStringz(), 1);
+                    tzset();
+                    import core.stdc.time : time, time_t, localtime, strftime;
+                    time_t seconds = number == -1 ? time(null) : number == -2 ? cast(time_t)mem.shellStartTime : cast(time_t)number;
+                    auto local = localtime(&seconds);
+                    if (local is null) throw new YshError("printf: invalid time", 1);
+                    char[] buffer = new char[128];
+                    size_t length;
+                    if (part.timeFormat.length) {
+                        while (true) {
+                            length = strftime(buffer.ptr, buffer.length, part.timeFormat.toStringz(), local);
+                            if (length) break;
+                            if (buffer.length >= 1 << 20) throw new YshError("printf: time format too large", 1);
+                            buffer.length *= 2;
                         }
-                        text = buffer[0 .. length].idup;
-                        if (precision >= 0 && precision < text.length) text = text[0 .. cast(size_t)precision];
-                        break;
                     }
-                    if (number < 0 && "ouxX".indexOf(part.type) >= 0) throw new YshError("printf: negative unsigned number", 1);
-                    if (part.type == 'o') { import std.format : format; text = format("%o", number); }
-                    else if (part.type == 'x') { import std.format : format; text = format("%x", number); }
-                    else if (part.type == 'X') { import std.format : format; text = format("%X", number); }
-                    else text = to!string(number);
-                    auto zeroWidth = part.flags.indexOf('0') >= 0 && width >= 0 ? width : precision;
-                    if (zeroWidth > 1 << 24) throw new YshError("printf: padding too large", 1);
-                    auto sign = text[0] == '-' ? "-" : "";
-                    auto digits = text[sign.length .. $];
-                    if (part.flags.indexOf('0') >= 0 && width >= 0) zeroWidth -= sign.length;
-                    if (zeroWidth >= 0 && cast(ulong)zeroWidth > digits.length)
-                        text = sign ~ "0".replicate(cast(size_t)zeroWidth - digits.length) ~ digits;
+                    text = buffer[0 .. length].idup;
+                    if (precision >= 0 && precision < text.length) text = text[0 .. cast(size_t)precision];
                     break;
                 }
-                if (width > 1 << 24) throw new YshError("printf: padding too large", 1);
-                if (width >= 0 && cast(ulong)width > text.length) {
-                    auto padding = " ".replicate(cast(size_t)width - text.length);
-                    text = part.flags.indexOf('-') >= 0 ? text ~ padding : padding ~ text;
-                }
-                output ~= text;
-                if (stop) break;
+                if (number < 0 && "ouxX".indexOf(part.type) >= 0) throw new YshError("printf: negative unsigned number", 1);
+                if (part.type == 'o') { import std.format : format; text = format("%o", number); }
+                else if (part.type == 'x') { import std.format : format; text = format("%x", number); }
+                else if (part.type == 'X') { import std.format : format; text = format("%X", number); }
+                else text = to!string(number);
+                auto zeroWidth = part.flags.indexOf('0') >= 0 && width >= 0 ? width : precision;
+                if (zeroWidth > 1 << 24) throw new YshError("printf: padding too large", 1);
+                auto sign = text[0] == '-' ? "-" : "";
+                auto digits = text[sign.length .. $];
+                if (part.flags.indexOf('0') >= 0 && width >= 0) zeroWidth -= sign.length;
+                if (zeroWidth >= 0 && cast(ulong)zeroWidth > digits.length)
+                    text = sign ~ "0".replicate(cast(size_t)zeroWidth - digits.length) ~ digits;
+                break;
             }
-            if (stop || previous == argumentIndex) break;
-        } while (argumentIndex < arguments.length);
-    } catch (YshError error) {
-        mem.errorFile.writeln(error.msg); return error.status;
-    }
-    if (destination.length) {
-        // The retained shell arithmetic place parser also owns indexed -v.
-        import yshd.arith : assignShellString;
-        try { assignShellString(destination, output, mem); }
-        catch (YshError error) { mem.errorFile.writeln(error.msg); return error.status; }
-    } else mem.outputFile.write(output);
-    return 0;
+            if (width > 1 << 24) throw new YshError("printf: padding too large", 1);
+            if (width >= 0 && cast(ulong)width > text.length) {
+                auto padding = " ".replicate(cast(size_t)width - text.length);
+                text = part.flags.indexOf('-') >= 0 ? text ~ padding : padding ~ text;
+            }
+            output ~= text;
+            if (stop) break;
+        }
+        if (stop || previous == argumentIndex) break;
+    } while (argumentIndex < arguments.length);
+    return output;
 }

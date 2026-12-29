@@ -77,6 +77,24 @@ version (unittest) {
     }
 
     unittest {
+        import std.exception : assertThrown;
+        auto mem = inputMemory("u'foo'\nb'\\yff'\n\"bad\" extra\nplain\nz\0x\nlast");
+        void check(string text, int status) {
+            runReadBuiltin(["--raw-line", "--j8"], null, false, mem);
+            assert(mem.lastStatus == status && mem.get("_reply").stringValue == text);
+        }
+        assertThrown!UsageError(runReadBuiltin(["--j8"], null, false, mem));
+        assertThrown!UsageError(runReadBuiltin(["--raw-line", "--j8", "--with-eol"], null, false, mem));
+        check("foo", 0);
+        check("\xff", 0);
+        check("\xff", 1);  // Invalid input leaves the destination alone.
+        check("plain", 0);
+        check("plain", 1);
+        check("last", 0);
+        check("", 1);
+    }
+
+    unittest {
         auto mem = inputMemory("\na\nb\n\nlast");
         runReadBuiltin(["--all-lines", "--with-eol", ":lines"], null, false, mem);
         auto value = mem.get("lines");

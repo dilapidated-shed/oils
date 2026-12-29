@@ -1,6 +1,7 @@
 module yshd.write_options;
 
-import yshd.io_ysh : WriteEncoding, renderWrite;
+import std.algorithm.searching : startsWith;
+import yshd.io_ysh : WriteEncoding, renderWrite, attachedBoolean;
 import yshd.value : UsageError, ValueKind, YshDict, YshTypeError;
 
 struct WriteOption {
@@ -44,7 +45,18 @@ package string writeOutput(string[] words, YshDict named) {
         ++first;
         if (word == "--") break;
         foreach (ref option; writeOptions) {
-            if (word != option.flag) continue;
+            if (word != option.flag) {
+                // Keep the attached forms accepted by the existing word parser.
+                if (!word.startsWith(option.flag)) continue;
+                auto suffix = word[option.flag.length .. $];
+                if (option.flag != "-n") {
+                    if (suffix[0] != '=') continue;
+                    suffix = suffix[1 .. $];
+                }
+                if (option.takesWord) setOption(option.name, suffix, true);
+                else setOption(option.name, null, attachedBoolean(suffix));
+                continue flags;
+            }
             if (option.takesWord && first == words.length)
                 throw new UsageError(word ~ " requires an argument");
             setOption(option.name, option.takesWord ? words[first++] : null, true);

@@ -1,6 +1,6 @@
 module yshd.assignment_builtins;
 
-import yshd.state : Memory;
+import yshd.state : Memory, SourcePosition;
 import yshd.value : Value, ValueKind, FatalRuntimeError, UsageError, YshError;
 import std.string : indexOf;
 
@@ -24,7 +24,7 @@ package ValueKind readonlyArrayKind(string[] words) {
 }
 
 int runAssignmentBuiltin(string command, string[] words, Memory mem,
-        Value[size_t] arrayValues = null, size_t firstWord = 0) {
+        Value[size_t] arrayValues = null, size_t firstWord = 0, SourcePosition[size_t] unsetPositions = null) {
     if (command == "export" && mem.options.get("no_exported")) {
         mem.errorFile.writeln("YSH doesn't have export; use setglobal ENV"); return 1;
     }
@@ -63,7 +63,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem,
     }
     foreach (offset, word; words[index .. $]) {
         if (command == "unset") {
-            if (functions) { mem.builtins.shellFunctions.erase(word); continue; }
+            if (functions) { mem.builtins.shellFunctions.undefine(word); continue; }
             try {
                 auto bracket = word.indexOf('[');
                 bool found;
@@ -77,13 +77,24 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem,
                         import yshd.arith : evaluateShellIndex;
                         auto key = cell.value.kind == ValueKind.bashAssocValue ? word[bracket + 1 .. $ - 1] :
                             evaluateShellIndex(word[bracket + 1 .. $ - 1], cell.value, mem);
+                        if (cell.value.kind == ValueKind.bashArrayValue && key.length && key[0] == '-') {
+                            import std.bigint : toDecimalString;
+                            import yshd.arith : shellArrayLength;
+                            import yshd.source_report : formatSourceDiagnostic;
+                            auto message = word ~ ": Index is out of bounds for array of length " ~
+                                toDecimalString(shellArrayLength(cell.value.shellContainer));
+                            auto site = (firstWord + index + offset) in unsetPositions;
+                            mem.diagnostic(site is null ? message : formatSourceDiagnostic(*site, message));
+                            status = 1;
+                            continue;
+                        }
                         cell.value.shellContainer.erase(key); found = true;
                     }
                 } else {
                     if (!identifier(word)) throw new UsageError("unset: invalid variable name");
                     found = mem.unsetShellVariable(word);
                 }
-                if (!found && !variables) mem.builtins.shellFunctions.erase(word);
+                if (!found && !variables) mem.builtins.shellFunctions.undefine(word);
             } catch (YshError error) { mem.errorFile.writeln("unset: ", error.msg); status = 1; }
             continue;
         }
@@ -111,7 +122,7 @@ int runAssignmentBuiltin(string command, string[] words, Memory mem,
         }
         if (cell !is null) {
             if (command == "readonly") cell.readOnly = true;
-            else cell.exported = !unexport;
+            else mem.setShellExport(cell, !unexport);
         }
     }
     return status;

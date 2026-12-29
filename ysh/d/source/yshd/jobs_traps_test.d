@@ -19,6 +19,20 @@ version (Posix) version (unittest) {
     }
 
     unittest {
+        import std.exception : assertThrown;
+        import yshd.value : UsageError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        foreach (spec; ["%", "%%", "%+", "%-", "%1", "%nonexistent", "%99999999999999999"])
+            assert(mem.jobs.waitBuiltin([spec], mem) == 127, spec);
+        assertThrown!UsageError(mem.jobs.waitBuiltin(["not-a-pid"], mem));
+        executeProgram("fork { exit 17 }", mem);
+        assert(mem.jobs.waitBuiltin(["%+1"], mem) == 127);
+        executeProgram("wait %%", mem);
+        assert(mem.lastStatus == 17);
+        assert(mem.jobs.waitBuiltin(["%%"], mem) == 127);
+    }
+
+    unittest {
         auto output = File.tmpfile();
         auto mem = new Memory(output, File.tmpfile());
         auto directory = getcwd();

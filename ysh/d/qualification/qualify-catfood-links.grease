@@ -1,0 +1,42 @@
+#!/usr/bin/env grease
+# Offline links-only test with a production manifest and a staged D executable.
+# The checkout is read only. The updater and generated links live under .build.
+set -eu -o pipefail
+if (len(ARGV) !== 1) {
+  echo 'usage: qualify-catfood-links.grease PATH_TO_CATFOOD_GIT_CHECKOUT' >&2
+  exit 2
+}
+var directory = $(dirname "$0")
+var root = $(realpath "$directory/../../..")
+var native = "$root/ysh/d/.build/ysh-d"
+var checkout = $(realpath "$[ARGV[0]]")
+var consumer = 'cfdf5c331cc108a05b6b22ae0be9dc120a0a9a96'
+test -x "$native"
+git -C "$checkout" cat-file -e "$consumer^{commit}"
+mkdir -p "$root/ysh/d/.build/qualification"
+var output = $(mktemp -d "$root/ysh/d/.build/qualification/catfood-links.XXXXXX")
+var work = "$output/workbench"
+var control = "$output/catfood"
+var installed = "$work/.build/grease/bin/grease"
+mkdir -p "$work/.build/grease/bin" "$control" "$output/home"
+git -C "$checkout" archive "$consumer" | tar xf - -C "$control"
+install -m 755 "$native" "$installed"
+cd "$output"
+# Argument four is links_only. No repository feed, provisioning or build.
+for attempt in first repeat {
+  env -i PATH=/usr/bin:/bin HOME="$output/home" LC_ALL=C.UTF-8 \
+    "$installed" "$control/update-tools.ysh" "$work" 12 "$control/tools.tsv" 1 \
+    > "$output/$attempt.log"
+  test -L "$work/bin/grease"
+  test "$(readlink -f "$work/bin/grease")" = "$installed"
+  cmp "$native" "$work/bin/grease"
+  env -i PATH=/usr/bin:/bin HOME="$output/home" LC_ALL=C.UTF-8 \
+    "$work/bin/grease" -c 'var answer = 6 * 7; write -- "grease=$answer"' \
+    > "$output/$attempt.stdout"
+  printf 'grease=42\n' | cmp - "$output/$attempt.stdout"
+}
+printf 'source_revision\t%s\ncatfood_revision\t%s\nscope\tLINUX_STAGED_LINKS_ONLY\n' \
+  "$(git -C "$root" rev-parse HEAD)" "$consumer" > "$output/receipt.tsv"
+sha256sum "$native" "$installed" "$work/bin/grease" "$control/update-tools.ysh" \
+  "$control/ci/repositories.sh" "$control/tools.tsv" > "$output/sha256sums.txt"
+echo "PASS Cat Food created and refreshed the Grease link in $output"

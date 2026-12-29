@@ -8,6 +8,24 @@ options without running the buffer.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
+The [December 20 replay](qualification/semantic-replay.md) covers all 84
+active fixtures. D passed 1,100 of 1,163 cases, including all 1,087 Python
+passes. The [audit](qualification/active-shared-failures.tsv) accounts for
+the 63 remaining shared failures. It grants no exceptions to the test runner.
+The replay includes separate shell and terminal results, the supported
+source forms, and the [work required to deliver D through Grease](qualification/semantic-replay.md#delivery-through-grease).
+
+Native D implements default arguments and bound methods, triple-quoted
+strings, Unicode slices, shell arrays and variables, prompts, `bind`, `fc`
+and `kill`. Interactive bindings require GNU Readline at runtime.
+`read --raw-line --j8` and two static parameter operations go beyond the
+Python reference. Coverage remains partial.
+
+The active `ysh-object` case 9 requires a type error for bracket assignment
+on a plain object, while Python currently accepts it. D retains this check.
+Use dot assignment for plain objects. For indexable objects D checks for
+`__index__` and writes the object's own slot without calling the getter.
+
 The December 10 [hosted full-suite run](https://github.com/dilapidated-shed/oils/actions/runs/48587603654)
 tested source `1db9fcb078de017c73e4bbf2b6d0abbdd7c08c22` on all 84 active YSH
 fixtures. Native D passed 1,097 of 1,163 assertions, including all 1,087 that
@@ -172,16 +190,23 @@ name candidates. It preserves action order and duplicate matches. Directory
 fallbacks and extra directory matches follow the original completion rules.
 
 The native `--tool tokens` command reports source bytes and offsets for simple
-commands, pipelines, logical lists and ordinary redirects. `--tool ysh-ify`
-rewrites supported shell syntax without executing the input. Both commands
+commands, pipelines, logical lists, ordinary redirects, parameter operations,
+typed arguments, closures, nested extended globs, procedure and function
+signatures, shell functions, shell and YSH `case` arms, word arrays, multiline
+commands, ordinary loops, timed and negated pipelines, selected blocks and
+conditionals. OSH arithmetic subscripts and slices use the arithmetic lexer.
+`--tool ysh-ify` rewrites supported shell syntax, including environment
+bindings and adjacent here-documents, without executing the input. See the
+[inspection replay](qualification/semantic-replay.md#inspection-without-execution)
+for reference quirks and outstanding limits. Both commands
 return status 2 before writing a partial report when they encounter a form
 outside their translated grammar. `--ast-format abbrev-text -n` prints
 abbreviated trees for supported commands and expressions, including redirects,
 nested substitutions, arithmetic, `if` branches, plain shell assignments,
 command environment bindings, tilde prefixes, procedures, and functions. It
 also prints retained shell function bodies, control-flow commands, legacy and
-expression `case` arms, common Eggex patterns, typed command arguments and
-closures, and shell parameter expansions in words and expressions. Additional
+expression `case` arms, common Eggex patterns, typed command arguments,
+ordinary Places, closures, and shell parameter expansions in words and expressions. Additional
 covered forms include literal command blocks, retained conditionals, extended
 globs, and single retained assignments with indexing, append, or an unkeyed
 array initializer. The source tree qualification compares exact CLI output

@@ -28,6 +28,25 @@ version (unittest) {
         return result;
     }
 
+    unittest {
+        import yshd.program : Errexit;
+        import std.string : indexOf;
+        auto mem = memory();
+        mem.options.set("ysh:all", true);
+        bool caught;
+        try {
+            executeProgram("func ident(x) {\n  return (x)\n}\neval (ident(ident(42)))\n", mem);
+        } catch (Errexit failure) {
+            caught = true;
+            assert(failure.status == 2);
+            assert(failure.location.line == 4 && failure.location.column == 0);
+            assert(failure.location.lineText == "eval (ident(ident(42)))");
+        }
+        auto diagnostic = contents(mem.errorFile);
+        assert(caught && diagnostic.indexOf("eval (ident(ident(42)))\n       ^") >= 0, diagnostic);
+        assert(diagnostic.indexOf("'eval' got unexpected typed args") >= 0);
+    }
+
     private string directory() {
         static size_t sequence;
         auto path = buildPath(tempDir(), "ysh-d-invocation-order-" ~
@@ -35,6 +54,37 @@ version (unittest) {
         assert(!exists(path), "invocation test directory already exists");
         mkdir(path);
         return path;
+    }
+
+    unittest {
+        foreach (strict; [false, true]) {
+            auto mem = memory();
+            mem.options.set("ysh:all", strict);
+            executeProgram("echo ] first] ]last\necho $(echo ])", mem);
+            assert(contents(mem.outputFile) == "] first] ]last\n]\n");
+            assert(mem.lastStatus == 0 && contents(mem.errorFile) == "");
+        }
+    }
+
+    unittest {
+        auto path = directory();
+        scope (exit) rmdirRecurse(path);
+        auto mem = memory();
+        mem.options.set("ysh:all", true);
+        mem.setGlobal("directory", Value.str(path));
+        executeProgram(`
+            call &out->setValue(42)
+            assert [out === 42]
+            call 1 & 3
+            call 1 | 2
+            cd "$directory" {
+                var limit = 2
+                call 3 > limit
+                call 1 < limit
+            }
+        `, mem);
+        assert(!exists(buildPath(path, "limit")), "call interpreted comparison as redirection");
+        assert(mem.lastStatus == 0 && contents(mem.errorFile) == "");
     }
 
     // These command sources and outcomes are checked against the actual
