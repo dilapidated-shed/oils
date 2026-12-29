@@ -2102,7 +2102,6 @@ class ProgramParser {
             arguments = source_[opening .. end];
             if (sourceTokenTape_ !is null) sourceTokenTape_.expressionSpan(arguments);
         }
-        if (sourceTokenTape_ !is null) sourceTokenTape_.typedArguments(arguments);
         return .parseTypedArguments(arguments, true, parserOptions_, &spliceSyntax_, null, syntax,
             syntax !is null ? &syntaxCapture : null, captureBoundaries_);
     }
