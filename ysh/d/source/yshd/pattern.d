@@ -103,7 +103,7 @@ struct ShellWord {
         return result;
     }
 
-    private bool hasGlob(bool literalOnly = false) const {
+    package bool hasGlob(bool literalOnly = false) const {
         bool leftBracket;
         foreach (fragment; fragments) {
             if (fragment.pathStar) return true;

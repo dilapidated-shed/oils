@@ -482,6 +482,10 @@ int main(string[] args) {
     // while libc's regex/character-width operations use LC_CTYPE from ENV.
     if (setlocale(LC_CTYPE, "") is null) stderr.writeln("ysh-d: setlocale(LC_CTYPE) failed");
     auto applet = baseName(args[0]);
+    if (args.length > 1 && args[1] == "--edit") {
+        import yshd.command_editor : runEditor;
+        return runEditor(args[2 .. $], stdin, stdout, stderr);
+    }
     if ((applet == "osh" || applet == "osh-d") && setlocale(LC_COLLATE, "") is null)
         stderr.writeln("ysh-d: setlocale(LC_COLLATE) failed");
     try {

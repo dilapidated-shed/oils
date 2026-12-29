@@ -58,6 +58,14 @@ jobs:
         run: |
           soil/worker.sh JOB-dev-setup-debian
           soil/host-shim.sh did-all-succeed dev-setup-debian
+      - name: Show the R library install failure before the missing Python links
+        if: failure()
+        run: |
+          for log in _build/wedge/logs/R-libs-*.log.txt; do
+            if test -f "$log"; then
+              tail -n 120 "$log" | sed 's/^/R-libs | /'
+            fi
+          done
 
   dummy:
     runs-on: ubuntu-22.04

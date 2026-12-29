@@ -393,6 +393,7 @@ package final class SourceTokenTape {
         case "->": return "Expr_RArrow";
         case "=>": return "Expr_RDArrow";
         case "=": return "Arith_Equal";
+        case "↦": return "Expr_NamedBind";
         case "<": return "Arith_Less";
         case ">": return "Arith_Great";
         case "<=": return "Arith_LessEqual";
