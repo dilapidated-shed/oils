@@ -1,0 +1,3 @@
+PASS forwarded block sees the caller variable
+PASS live binding and original closure
+PASS encoded U+10FFFF accepted and U+110000 rejected

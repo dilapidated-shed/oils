@@ -1,0 +1,3 @@
+echo ] first] ]last
+echo $[len([1])] ]
+echo $(echo ])

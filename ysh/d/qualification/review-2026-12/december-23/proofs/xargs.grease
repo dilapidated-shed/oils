@@ -1,0 +1,1 @@
+printf '%s\n' one two | xargs -I {} echo value {}

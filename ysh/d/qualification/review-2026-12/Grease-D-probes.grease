@@ -1,0 +1,137 @@
+#!/usr/bin/env grease
+# Run this driver with Linux Grease D. Arguments are the YSH-mode interpreter
+# to test and the Oils checkout containing stdlib/ysh/args-test.ysh.
+# Use a fresh process for each probe. The output directory retains the inputs,
+# exact stdout, stderr, status and any branch witness. No fixture is edited.
+set -eu -o pipefail
+if (len(ARGV) !== 2) {
+  echo 'Usage: grease Grease-D-probes.grease INTERPRETER OILS_CHECKOUT' >&2
+  exit 2
+}
+var runtime = $(realpath -- "$[ARGV[0]]")
+var tree = $(realpath -- "$[ARGV[1]]")
+var args_test = "$tree/stdlib/ysh/args-test.ysh"
+test -x "$runtime"
+test -f "$args_test"
+var dir = $(mktemp -d /tmp/grease-audit.XXXXXXXX)
+echo "Results in $dir"
+cd "$dir"
+sha256sum "$runtime" "$args_test" > inputs.sha256
+git -C "$tree" rev-parse HEAD > source-revision.txt
+var failures = 0
+var informative = 0
+var total = 0
+var line = u'\n'
+var enabled = :| +o no_exported +o no_osh_builtins |
+var probe_env = 'echo "${BYO_COMMAND:-missing} $[ENV.BYO_COMMAND]"'
+var probe_init = :| +o no_init_globals |
+var args_names = '''
+test-2
+test-basic
+test-default-values
+test-duplicate-names-are-errors
+test-escaped-args
+test-more-errors
+test-multi-value-flags
+test-multiple-argv-arrays
+test-print-spec
+test-vs-python3-argparse
+'''
+var type_pair = u'(Str)   "Float"\n(Str)   "Float"\n'
+printf 'case\tresult\texpected_status\tactual_status\n' > results.tsv
+
+proc probe (name, expected_status, expected_text, program; ; flags=null, marker=false, note=false, error_text='', mode='list-tests') {
+  var options = []
+  if (flags !== null) { setvar options = flags }
+  mkdir "$name"
+  cd "$name"
+  printf '%s' "$expected_text" > expected
+  printf '%s' "$program" > program
+  printf '%s\n' @options > flags
+  printf '%s\n' "$mode" > byo-command
+  if (name === 'module-infinity') {
+    printf '%s\n' "var __provide__ = ['show']" 'proc show { pp test_ (type(INFINITY)) }' > values.ysh
+  }
+  if (name === 'module-constants') {
+    printf '%s\n' "var __provide__ = ['show']" 'proc show { pp test_ (type(NAN)); pp test_ (type(INFINITY)) }' > values.ysh
+  }
+  var command = :| -c "$program" |
+  if (program === '') { setvar command = [args_test] }
+  var status = 0
+  if env BYO_COMMAND="$mode" BYO_ARG=test-absent "$runtime" @options @command > stdout 2> stderr {
+    setvar status = 0
+  } else { setvar status = $? }
+  printf '%s\n' "$status" > status
+  var correct = true
+  if test "$status" -eq "$expected_status" {} else { setvar correct = false }
+  if cmp -s stdout expected {} else { setvar correct = false }
+  if (error_text !== '') {
+    if grep -Fq -- "$error_text" stderr {} else { setvar correct = false }
+  } else {
+    if test -s stderr { setvar correct = false }
+  }
+  if (error_text === 'ShAssignment') {
+    if grep -Fq 'OILS-ERR-300' stderr {} else { setvar correct = false }
+  }
+  if (marker) {
+    printf 'reached\n' > expected-file
+    if cmp -s expected-file witness {} else { setvar correct = false }
+  } else {
+    if test -e witness { setvar correct = false }
+  }
+  cd "$dir"
+  setglobal total += 1
+  var label = 'PASS'
+  if (not correct) {
+    if (note) {
+      setvar label = 'DIFF'
+      setglobal informative += 1
+    } else {
+      setvar label = 'FAIL'
+      setglobal failures += 1
+    }
+  }
+  printf '%s\t%s\t%s\t%s\n' "$name" "$label" "$expected_status" "$status" >> results.tsv
+}
+
+# Check all four startup combinations. ENV remains visible in every case.
+probe env-default 0 "missing list-tests$line" "$probe_env"
+probe env-import 0 "list-tests list-tests$line" "$probe_env" (flags=:| +o no_exported |)
+probe env-init-only 0 "missing list-tests$line" "$probe_env" (flags=probe_init)
+probe env-both 0 "list-tests list-tests$line" "$probe_env" (flags=:| +o no_exported +o no_init_globals |)
+# These are the exact options from stdlib/TEST.sh. A bogus test must fail.
+probe args-detect 66 "list-tests${line}run-test$line" '' (flags=enabled, mode='detect')
+probe args-discovery 0 "$args_names" '' (flags=enabled)
+probe args-missing 127 '' '' (flags=enabled, mode='run-test', error_text='test-absent')
+
+# A standalone assignment has a different status contract from an environment
+# binding attached to a command. Incorrect dispatch creates a real file.
+probe and-assignment 1 '' 'x=ok && write -- reached > witness' (error_text='ShAssignment')
+probe if-assignment 1 '' 'if x=ok; then write -- reached > witness; fi' (error_text='ShAssignment')
+probe prefix-binding 0 '' 'x=ok true && write -- reached > witness' (marker=true)
+probe strict-off 0 '' 'shopt --unset strict_errexit; x=ok && write -- reached > witness' (marker=true)
+probe errexit-off 0 '' 'set +e; x=ok && write -- reached > witness' (marker=true)
+
+probe colon 1 '' ':; echo yes' (error_text='no_osh_builtins')
+probe chdir 1 '' 'chdir .; echo yes' (error_text='no_osh_builtins')
+probe declare 1 '' 'declare x=ok; echo $x' (error_text='no_osh_builtins')
+probe typeset 1 '' 'typeset x=ok; echo $x' (error_text='no_osh_builtins')
+probe local 1 '' 'f() { local x=ok; echo $x; }; f' (error_text='no_osh_builtins')
+probe readonly 1 '' 'readonly x=ok; echo $x' (error_text='no_osh_builtins')
+probe builtins-enabled 0 "ok$line" 'shopt --unset no_osh_builtins; :; chdir .; declare x=ok; typeset y=ok; f() { local z=ok; echo $z; }; f'
+probe top-constants 0 "$type_pair" 'pp test_ (type(NAN)); pp test_ (type(INFINITY))'
+probe reflected-constants 0 "$type_pair" 'pp test_ (type(get(__builtins__, "NAN"))); pp test_ (type(get(__builtins__, "INFINITY")))'
+probe module-constants 0 "$type_pair" 'use ./values.ysh; values show'
+probe module-infinity 0 u'(Str)   "Float"\n' 'use ./values.ysh; values show'
+probe shared-storage 0 "(List)   [2,2,true]$line" 'var d = {x:1}; var o = Obj.new(d, null); var a = first(o); var link = a; setvar a.x = 2; pp test_ ([d.x, o.x, a is link])'
+
+# These compare to Python. View identity and write policy need a language
+# decision, so each divergence is reported separately from a failed contract.
+probe view-id 0 "(List)   [false,false,false]$line" 'var d = {x:1}; var o = Obj.new(d, null); var a = first(o); pp test_ ([a is d, a is first(o), vm.id(a) === vm.id(d)])' (note=true)
+probe hay-id 0 "(List)   [false,false,true]$line" 'var a = _hay(); var b = _hay(); pp test_ ([a is b, vm.id(a) === vm.id(b), a.children is b.children])' (note=true)
+probe builtin-view 0 "(Int)   42$line(Int)   42$line" 'var b = first(__builtins__); setvar b.audit_name = 42; pp test_ (__builtins__.audit_name); pp test_ (audit_name)' (note=true)
+
+cat results.tsv
+echo "$total probes, $failures failed contracts, $informative other differences"
+if (total !== 27) { exit 2 }
+if (failures > 0) { exit 1 }

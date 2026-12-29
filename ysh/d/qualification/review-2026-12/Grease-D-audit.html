@@ -1,0 +1,1005 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>Grease D • Porting gaps</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#faf9f6;color:#172b32;font:16px/1.55 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:30px 32px 90px}h1,h2,h3{font-weight:660;letter-spacing:-.034em;line-height:1.17}h1{font-size:clamp(34px,5vw,56px);margin:12px 0 18px}h2{font-size:29px;margin:44px 0 14px;padding-top:22px;border-top:2px solid #173f43}h3{font-size:20px;margin:16px 0 10px}a{color:#006858;text-underline-offset:3px}a:hover{color:#923b15}
+p{max-width:87ch;margin:9px 0 15px}.cap,.hint,nav,.meta,small{color:#526066;font-size:14px}.cap{font:600 13px ui-monospace,monospace;letter-spacing:.08em;color:#126556}nav{display:flex;gap:8px 24px;flex-wrap:wrap;margin:24px 0}nav a{font-weight:600}.intro{font-size:19px;max-width:78ch}.stats{display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid #b6c7c5;margin:20px 0}.stats div{padding:15px 8px;color:#415758;font-size:14px}.stats strong{display:block;font-size:30px;line-height:1.2;color:#124b48;font-variant-numeric:tabular-nums}code,pre,.key{font: .9em/1.5 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}code{background:#e7eeec;border-radius:3px;padding:1px 3px}pre{white-space:pre-wrap;background:#eff2ef;margin:4px 0 12px;padding:12px;font-size:13px}details{border-bottom:1px solid #c9d2cf}summary{cursor:pointer;font-weight:600;padding:12px 0}summary:hover{color:#00705c}summary::marker{color:#237166}.scroll{overflow:auto}table{border-collapse:collapse;text-align:left;width:100%;font-size:14px;line-height:1.45}th,td{border-bottom:1px solid #cdd5d3;vertical-align:top;padding:10px}td:first-child{font-weight:600}th{background:#e8eeeb}td{min-width:70px}tr:hover td{background:#f0f4f0}
+article{scroll-margin-top:92px}td details summary{padding:0}td details{border:none}td details pre{min-width:170px}.item{padding:12px 0 14px;border-top:1px solid #b3c2c1}.item details{border:0}.item summary{font-size:14px;color:#126556;padding:5px 0}.item h3{margin:6px 0 7px;font-size:18px}.item p{margin:6px 0}.meta{display:flex;gap:6px 13px;align-items:center;flex-wrap:wrap}.key{font-size:14px;font-weight:700}.pill{display:inline-block;padding:2px 7px;border-radius:3px;background:#e7ecec;color:#43535a;font-size:13px;font-weight:600}.Identity,.Diagnostic,.FAIL{color:#902b15;background:#f9e3d8}.Design,.DIFF,.Reference{color:#785216;background:#f7ebce}.PASS,.Improvement{color:#075b4f;background:#deefe7}.files{margin:6px 0;font-size:13px;display:flex;flex-wrap:wrap;gap:4px 14px}.filters{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 0;background:#faf9f6;position:sticky;top:0;z-index:2}input,select,button{background:white;color:#142b32;padding:8px;border:1px solid #94a7a4;border-radius:4px;font:inherit;font-size:14px;max-width:100%}input{flex:auto;min-width:170px}button{cursor:pointer}#count{font-weight:600;font-size:14px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.cols>div{min-width:0}.call{border-left:4px solid #a25226;padding:6px 15px;background:#fbf0e3;margin:15px 0}.call p{margin:6px 0}b{font-weight:650}
+@media(max-width:690px){main{padding:20px 15px 50px}.stats{grid-template-columns:1fr 1fr}h2{font-size:24px}td,th{padding:7px}.cols{display:block}.filters{position:static}.item p{font-size:15px}.intro{font-size:17px}nav{gap:8px 12px}table{font-size:13px}}
+@media print{.filters,nav{display:none}.item,tr{break-inside:avoid}main{padding:0}.scroll{overflow:visible}}
+</style><main id="top">
+<div class=cap>GREASE &nbsp; / &nbsp; LINUX x86-64 &nbsp; / &nbsp; 27 DEC 2026</div>
+<h1>What remains in the D port?</h1>
+<p class=intro>Both D builds pass every active YSH case that Python passes. Direct execution exposed four compatibility problems outside that score. The first stops the standard-library test runner before it can run a single test.</p>
+<div class=stats><div><strong>1,087</strong>Both pass</div><div><strong>13</strong>D alone passes</div><div><strong>0</strong>Python alone passes</div><div><strong>63</strong>Both fail</div></div>
+<nav><a href="#gaps">Four repairs</a><a href="#probes">27 probes</a><a href="#real">Consumer scripts</a><a href="#audit">All 63 failures</a><a href="#scope">Reproduction and scope</a></nav>
+<h2 id="gaps">Four Linux repairs, in order</h2>
+<p>These are reproducible differences from the inherited Python implementation. The order reflects observable effects and how much other testing each repair unlocks. No expectation, allowance or runtime was changed.</p><h3>1. Import exported variables under the right option</h3><p>The args test server should receive BYO_COMMAND. With the repository flags it returns 0 for detection, lists no names, and even returns 0 when asked to run a nonexistent test. The official driver catches the bad handshake and exits 1.</p><p>Memory.initializeShellEnvironment reads no_init_globals. Python’s CopyVarsFromEnv uses no_exported. Keep the private working directory and shell defaults under their own option. Preserve ENV and the existing protections on system-generated IDs.</p><p><b>Acceptance</b> &nbsp;With the original flags require detection status 66, ten exact test names, status 127 for a bogus name and all ten real tests passing. Exercise all four option combinations.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L907">state.d:907</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/sh_init.py#L185">sh_init.py:185</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/TEST.sh#L15">TEST.sh:15</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/devtools/byo.sh#L29">byo.sh:29</a></div><h3>2. Reject standalone assignments in strict conditionals</h3><p>Both D builds write eight bytes to witness for x=ok &amp;&amp; write -- reached &gt; witness and for the equivalent if. Python raises OILS-ERR-300 before any write. This changes what the program does.</p><p>The strict status classifier tests completeCommandWord before checking assignment syntax. A name immediately followed by = misses that branch. Recognize a standalone assignment while preserving a binding attached to an actual command.</p><p><b>Acceptance</b> &nbsp;Require status 1, the ShAssignment diagnostic and no file in strict mode. Require exact file contents for x=ok true, disabled strict_errexit and set +e.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d#L2620">program.d:2620</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_eval.py#L145">cmd_eval.py:145</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_eval.py#L1336">cmd_eval.py:1336</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/error-catalog.md#L545">error-catalog.md:545</a></div><h3>3. Enforce no_osh_builtins consistently</h3><p>Both engines show the option enabled. D still executes :, chdir, declare, typeset and local. Python rejects each with status 1. Both reject readonly.</p><p>Apply the option at dispatch, including the declaration and builtin paths. Check any existing consumers that use these commands under default YSH semantics before tightening the rule.</p><p><b>Acceptance</b> &nbsp;Reject each prohibited command under the default. Keep ordinary cd and allowed declarations working. The same five commands succeed after explicitly disabling the restriction.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L254">vm.py:254</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_eval.py#L536">cmd_eval.py:536</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d#L6201">program.d:6201</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/assignment_builtins.d#L40">assignment_builtins.d:40</a></div><h3>4. Make numeric constants visible in modules</h3><p>NAN and INFINITY are Floats at top level in both engines. D reports Null through __builtins__ and fails direct lookups inside an imported module. Python returns Float in each case.</p><p>D adds both cells to the initial global frame. Register the constants with the builtins before building the reflected object. Each module must keep its own local and global bindings.</p><p><b>Acceptance</b> &nbsp;Check both constants in modules, via reflection and at top level. Shadowing a name in the caller must leave the module’s builtin unchanged.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L876">state.d:876</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/sh_init.py#L323">sh_init.py:323</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/module_ysh.d#L143">module_ysh.d:143</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/ref/chap-special-var.md#L104">chap-special-var.md:104</a></div><h3>Two decisions and one diagnostic</h3>
+<p><b>View identity.</b> Both engines share changes through <code>first(obj)</code>. D uses backing storage as the identity. Python gives a fresh view its own identity. This also affects <code>_hay()</code>. Preserve shared writes and same-variable identity whichever policy is chosen.</p>
+<p><b>Reflected builtins.</b> Writing a fresh entry through <code>first(__builtins__)</code> updates ordinary lookup in Python. In D the reflected object changes but lookup still fails. Decide whether this view should be live or read-only. Silently accepting a write to a detached copy is misleading.</p>
+<p><b>Diagnostic location.</b> In <a href="#case61">user-feedback 10</a> both shells reject a loop mutation on the correct line. D points past the statement. Python points to the variable. Correcting the span should leave the error intact.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/value.d#L512">value.d:512</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L1866">expr.d:1866</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/hay.d#L59">hay.d:59</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L887">state.d:887</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L1653">state.d:1653</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/state.py#L1374">state.py:1374</a></div><h2 id="probes">27 focused probes</h2>
+<p>The same Grease driver ran each subject in a fresh child process. Python met all 27 expectations. Each D build had 9 matches, 15 failed checks across the four repairs and 3 advisory differences. A failed check can have the correct exit code and the wrong output or file effect.</p>
+<details><summary>Show each probe and its result</summary><div class=scroll><table><thead><tr><th>Probe</th><th>D verdict</th><th>Both D builds</th><th>Python</th></tr></thead><tbody><tr><td><details><summary><code>env-default</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>echo &quot;${BYO_COMMAND:-missing} $[ENV.BYO_COMMAND]&quot;</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>missing list-tests</code></td><td>Exit 0
+ · <code>missing list-tests</code></td></tr><tr><td><details><summary><code>env-import</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent +o no_exported</small><pre>echo &quot;${BYO_COMMAND:-missing} $[ENV.BYO_COMMAND]&quot;</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>missing list-tests</code></td><td>Exit 0
+ · <code>list-tests list-tests</code></td></tr><tr><td><details><summary><code>env-init-only</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent +o no_init_globals</small><pre>echo &quot;${BYO_COMMAND:-missing} $[ENV.BYO_COMMAND]&quot;</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>list-tests list-tests</code></td><td>Exit 0
+ · <code>missing list-tests</code></td></tr><tr><td><details><summary><code>env-both</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent +o no_exported +o no_init_globals</small><pre>echo &quot;${BYO_COMMAND:-missing} $[ENV.BYO_COMMAND]&quot;</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>list-tests list-tests</code></td><td>Exit 0
+ · <code>list-tests list-tests</code></td></tr><tr><td><details><summary><code>args-detect</code></summary><small>BYO_COMMAND=detect BYO_ARG=test-absent +o no_exported +o no_osh_builtins</small><pre>stdlib/ysh/args-test.ysh</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>∅</code></td><td>Exit 66
+ · <code>list-tests
+run-test</code></td></tr><tr><td><details><summary><code>args-discovery</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent +o no_exported +o no_osh_builtins</small><pre>stdlib/ysh/args-test.ysh</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>∅</code></td><td>Exit 0
+ · <code>test-2
+test-basic
+test-default-values
+test-duplicate-names-are-errors
+test-escaped-args
+test-more-errors
+test-multi-value-flags
+test-multiple-argv-arrays
+test-print-spec
+test-vs-python3-argparse</code></td></tr><tr><td><details><summary><code>args-missing</code></summary><small>BYO_COMMAND=run-test BYO_ARG=test-absent +o no_exported +o no_osh_builtins</small><pre>stdlib/ysh/args-test.ysh</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>∅</code></td><td>Exit 127
+ · <code>∅</code></td></tr><tr><td><details><summary><code>and-assignment</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>x=ok &amp;&amp; write -- reached &gt; witness</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>∅</code> · wrote witness</td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>if-assignment</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>if x=ok; then write -- reached &gt; witness; fi</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>∅</code> · wrote witness</td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>prefix-binding</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>x=ok true &amp;&amp; write -- reached &gt; witness</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>∅</code> · wrote witness</td><td>Exit 0
+ · <code>∅</code> · wrote witness</td></tr><tr><td><details><summary><code>strict-off</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>shopt --unset strict_errexit; x=ok &amp;&amp; write -- reached &gt; witness</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>∅</code> · wrote witness</td><td>Exit 0
+ · <code>∅</code> · wrote witness</td></tr><tr><td><details><summary><code>errexit-off</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>set +e; x=ok &amp;&amp; write -- reached &gt; witness</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>∅</code> · wrote witness</td><td>Exit 0
+ · <code>∅</code> · wrote witness</td></tr><tr><td><details><summary><code>colon</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>:; echo yes</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>yes</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>chdir</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>chdir .; echo yes</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>yes</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>declare</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>declare x=ok; echo $x</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>ok</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>typeset</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>typeset x=ok; echo $x</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>ok</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>local</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>f() { local x=ok; echo $x; }; f</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>ok</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>readonly</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>readonly x=ok; echo $x</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 1
+ · <code>∅</code></td><td>Exit 1
+ · <code>∅</code></td></tr><tr><td><details><summary><code>builtins-enabled</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>shopt --unset no_osh_builtins; :; chdir .; declare x=ok; typeset y=ok; f() { local z=ok; echo $z; }; f</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>ok</code></td><td>Exit 0
+ · <code>ok</code></td></tr><tr><td><details><summary><code>top-constants</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>pp test_ (type(NAN)); pp test_ (type(INFINITY))</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>(Str)   &quot;Float&quot;
+(Str)   &quot;Float&quot;</code></td><td>Exit 0
+ · <code>(Str)   &quot;Float&quot;
+(Str)   &quot;Float&quot;</code></td></tr><tr><td><details><summary><code>reflected-constants</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>pp test_ (type(get(__builtins__, &quot;NAN&quot;))); pp test_ (type(get(__builtins__, &quot;INFINITY&quot;)))</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 0
+ · <code>(Str)   &quot;Null&quot;
+(Str)   &quot;Null&quot;</code></td><td>Exit 0
+ · <code>(Str)   &quot;Float&quot;
+(Str)   &quot;Float&quot;</code></td></tr><tr><td><details><summary><code>module-constants</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>use ./values.ysh; values show</pre><small>values.ysh</small><pre>var __provide__ = [&#x27;show&#x27;]
+proc show { pp test_ (type(NAN)); pp test_ (type(INFINITY)) }
+</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 1
+ · <code>∅</code></td><td>Exit 0
+ · <code>(Str)   &quot;Float&quot;
+(Str)   &quot;Float&quot;</code></td></tr><tr><td><details><summary><code>module-infinity</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>use ./values.ysh; values show</pre><small>values.ysh</small><pre>var __provide__ = [&#x27;show&#x27;]
+proc show { pp test_ (type(INFINITY)) }
+</pre></details></td><td><span class="pill FAIL">FAIL</span></td><td>Exit 1
+ · <code>∅</code></td><td>Exit 0
+ · <code>(Str)   &quot;Float&quot;</code></td></tr><tr><td><details><summary><code>shared-storage</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>var d = {x:1}; var o = Obj.new(d, null); var a = first(o); var link = a; setvar a.x = 2; pp test_ ([d.x, o.x, a is link])</pre></details></td><td><span class="pill PASS">PASS</span></td><td>Exit 0
+ · <code>(List)   [2,2,true]</code></td><td>Exit 0
+ · <code>(List)   [2,2,true]</code></td></tr><tr><td><details><summary><code>view-id</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>var d = {x:1}; var o = Obj.new(d, null); var a = first(o); pp test_ ([a is d, a is first(o), vm.id(a) === vm.id(d)])</pre></details></td><td><span class="pill DIFF">DIFF</span></td><td>Exit 0
+ · <code>(List)   [true,true,true]</code></td><td>Exit 0
+ · <code>(List)   [false,false,false]</code></td></tr><tr><td><details><summary><code>hay-id</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>var a = _hay(); var b = _hay(); pp test_ ([a is b, vm.id(a) === vm.id(b), a.children is b.children])</pre></details></td><td><span class="pill DIFF">DIFF</span></td><td>Exit 0
+ · <code>(List)   [true,true,true]</code></td><td>Exit 0
+ · <code>(List)   [false,false,true]</code></td></tr><tr><td><details><summary><code>builtin-view</code></summary><small>BYO_COMMAND=list-tests BYO_ARG=test-absent </small><pre>var b = first(__builtins__); setvar b.audit_name = 42; pp test_ (__builtins__.audit_name); pp test_ (audit_name)</pre></details></td><td><span class="pill DIFF">DIFF</span></td><td>Exit 1
+ · <code>(Int)   42</code></td><td>Exit 0
+ · <code>(Int)   42
+(Int)   42</code></td></tr></tbody></table></div><p class=hint>Expand a probe name for the input. ∅ means empty stdout. DIFF identifies a policy question. The executable checks full bytes, including final newlines, and tests file effects and selected stderr diagnostics. This table trims trailing whitespace for display.</p></details>
+<p>Run the accompanying Grease-D-probes.grease with Linux Grease D. Supply the absolute path of the YSH-mode subject executable followed by the absolute Oils checkout path. The Python subject needs its built reference environment. The driver prints its private results directory, retains per-case evidence and exits 1 on a failed contract. Identity and mutation policy differences are reported separately.</p><h2 id="real">What ran outside the score</h2>
+<h3>Standard library</h3>
+<p>The official BYO runner checks for exit 66 before listing tests. Both D builds fail that check on args-test.ysh. Python runs all ten tests. Adding <code>+o no_init_globals</code> to the usual <code>+o no_exported +o no_osh_builtins</code> makes the runner execute all ten successfully in both D builds. This is a diagnostic control. The unchanged invocation remains broken.</p><div class=scroll><table><thead><tr><th>YSH startup switches</th><th>D sees $BYO_COMMAND</th><th>Python sees $BYO_COMMAND</th></tr></thead><tbody><tr><td><code>defaults</code></td><td><code>missing</code></td><td><code>missing</code></td></tr><tr><td><code>+o no_exported</code></td><td><code>missing</code></td><td><code>list-tests</code></td></tr><tr><td><code>+o no_init_globals</code></td><td><code>list-tests</code></td><td><code>missing</code></td></tr><tr><td><code>both disabled</code></td><td><code>list-tests</code></td><td><code>list-tests</code></td></tr></tbody></table></div><p>The ENV object contained the value in all four cases. I also invoked the ten script files below directly with the test protocol. With the additional switch, all three subjects list the same 43 names. Of those, 39 invocations exit 0, including placeholders. Two quote tests require Ninja and two URL tests require the nodejs command, both absent from the test PATH. This count measures invocation, with no credit added to the inherited scores.</p>
+<details><summary>Inspect discovery for all ten programs</summary><div class=scroll><table><thead><tr><th>Script</th><th>Python names</th><th>Package D with original flags</th><th>D names with extra switch</th></tr></thead><tbody><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/args-test.ysh">args-test.ysh</a></td><td>10</td><td>No names, exit 0</td><td>10</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/def-test.ysh">def-test.ysh</a></td><td>2</td><td>No names, exit 0</td><td>2</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/list-test.ysh">list-test.ysh</a></td><td>6</td><td>No names, exit 0</td><td>6</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/math-test.ysh">math-test.ysh</a></td><td>5</td><td>No names, exit 0</td><td>5</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/quote-test.ysh">quote-test.ysh</a></td><td>8</td><td>No names, exit 0</td><td>8</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/demo/rich-history.ysh">rich-history.ysh</a></td><td>1</td><td>Exit 1</td><td>1</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/stream.ysh">stream.ysh</a></td><td>6</td><td>No names, exit 0</td><td>6</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/table.ysh">table.ysh</a></td><td>1</td><td>No names, exit 0</td><td>1</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/demo/url-search-params.ysh">url-search-params.ysh</a></td><td>2</td><td>Exit 1</td><td>2</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/yblocks-test.ysh">yblocks-test.ysh</a></td><td>2</td><td>Exit 1</td><td>2</td></tr></tbody></table></div></details><h3>Downstream execution</h3>
+<p>Five unmodified suites produced identical stdout, empty stderr and status 0 across both D builds and Python. The two ai-ci failures below also occur in Python at the failing command. Those scripts need separate attention to run under strict mode. The tests used isolated directories and simulated transfers.</p><div class=scroll><table><thead><tr><th>Program</th><th>D exit</th><th>Python exit</th><th>Observed scope</th></tr></thead><tbody><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/package-closure/self-test.grease">ai-ci / self-test.grease</a></td><td>0</td><td>0</td><td>Package closure, including 12 mutations</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/charcoal/qualify-mode-parser.grease">ai-ci / qualify-mode-parser.grease</a></td><td>0</td><td>0</td><td>Charcoal mode parsing using synthetic inputs</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/ib-source/reader/test-example-index.grease">ai-ci / test-example-index.grease</a></td><td>0</td><td>0</td><td>IB example index with four corrupt inputs</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/flexible-pipes/blob/8b118202422ed449aecda718ea335dac50c36396/tests/holomorphic-inline-grease.grease">flexible-pipes / holomorphic-inline-grease.grease</a></td><td>0</td><td>0</td><td>Eight workflow blocks parsed, two executed</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/flexible-pipes/blob/8b118202422ed449aecda718ea335dac50c36396/tests/github-repository-organization-transfer-display.grease">flexible-pipes / github-repository-organization-transfer-display.grease</a></td><td>0</td><td>0</td><td>Public transfer display and two rejections</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/tests/storage-fixture.grease">ai-ci / storage-fixture.grease</a></td><td>1</td><td>1</td><td>Line 3 fails under strict error handling. The nested dirname substitution is on the left of &&.</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/tests/transfer-handoff.grease">ai-ci / transfer-handoff.grease</a></td><td>1</td><td>—</td><td>Both D builds stop at the verifier. The complete Python wrapper was not run.</td></tr><tr><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/ai-ci/blob/1231e751431a924376be8873466dd3685ee0f9a5/transfer-handoff/verify.grease">ai-ci / verify.grease</a></td><td>1</td><td>1</td><td>The envelope assignment uses command substitution before ||. Both D builds and Python reject it.</td></tr></tbody></table></div><p class=hint>Using <a target="_blank" rel="noopener noreferrer" href="https://github.com/isomorphisms/kitchen/blob/fb00be81e47093076c0015c77910be82ed9bbcad/README.md">Kitchen fb00be8</a> for the consumer checks. These are local runs on the specified runtimes. The transfer verifier is one part of the handoff suite.</p><p>The newer Linux package also passed its <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/grease/blob/4e5376393ac85d0175a154e79d644efc611e4a59/host/qualify.grease">relocation and example checks</a> for allocation without growth, mapped index bytes, accelerometer input and a missing-field rejection. This exercised fixture data on Linux.</p><h2 id="audit">The 63 shared failures</h2>
+<p>Both implementations failed the same assertions. In 51 cases stdout bytes and exit status matched exactly. Two more had process IDs or procedure addresses in the output. Ten had other visible differences. Stderr was inspected separately, which matters for the JSON traceback and error locations.</p>
+<p>Each row has one primary diagnosis. These are judgments about the evidence in that fixture. An empty test can hide a real missing feature, as the two module import flags demonstrate.</p><div class=scroll><table><thead><tr><th>Primary finding</th><th>Cases</th><th>How to read it</th></tr></thead><tbody><tr><td>Test or setup problem</td><td>44</td><td>17 expectations, 13 setup or mode errors, 12 placeholders and 2 disabled checks.</td></tr><tr><td>Shared design question</td><td>7</td><td>Typed Hay conditions, option tables, container Places, argument help, tuple ordering, leading-dot substitution and implicit escaping.</td></tr><tr><td>D improvement</td><td>7</td><td>Captured frames, rebinding, two pure-mode restrictions, case mapping and two Unicode boundary checks.</td></tr><tr><td>Python stub or defect</td><td>3</td><td>GC statistics, the bytecode experiment and a recursion traceback.</td></tr><tr><td>Compatibility detail</td><td>2</td><td>Object-view identity and an inaccurate diagnostic caret.</td></tr></tbody></table></div><p class=hint>Cases use zero-based numbering within each linked fixture. Each disclosure contains the original executable input, expected result and fresh D and Python captures. Output uses escaped string notation. Long tracebacks are shortened and local checkout paths are abbreviated.</p>
+<div class=filters><input id=term type=search placeholder="Find a fixture or behavior" aria-label="Find a fixture or behavior"><select id=group aria-label="Primary diagnosis"><option value="">All diagnoses</option><option value="Design">Design (7)</option><option value="Diagnostic">Diagnostic (1)</option><option value="Disabled">Disabled (2)</option><option value="Expectation">Expectation (17)</option><option value="Identity">Identity (1)</option><option value="Improvement">Improvement (7)</option><option value="Placeholder">Placeholder (12)</option><option value="Reference">Reference (3)</option><option value="Setup">Setup (13)</option></select><select id=diff aria-label="Comparison"><option value="">All comparisons</option><option value="different">Different (10)</option><option value="volatile">Variable output (2)</option><option value="same">Same (51)</option></select><button type=button id=clear>Reset</button><span id=count>63 / 63</span></div><section id=entries><article class=item data-group="Design" data-diff="same" id=case1><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/hay.test.sh#L689">hay · 21</a></span><span class="pill Design">Design</span><span>OSH &nbsp; D 3 / Python 3</span><span>Same output and exit</span></div><h3>Typed conditions on Hay nodes</h3><p>Both readers accept the literal block but reject the extra typed condition. The block alone produces the node. A condition needs defined evaluation and scope rules.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/hay.d#L61">hay.d:61</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/hay_ysh.py#L349">hay_ysh.py:349</a></div><details><summary>Input and captured results</summary><b>Typed Args to Hay Node</b><pre>shopt --set ysh:all
+
+hay define when
+
+
+when NAME [x &gt; 0] { 
+  const version = &#x27;1.0&#x27;
+  const other = &#x27;str&#x27;
+}
+
+= _hay()
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 3</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Expected only a Hay block argument
+</pre></div><div><b>Python · exit 3</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  when NAME [x &gt; 0] {
+             ^
+[ stdin ]:6: fatal: Expected 0 typed args, but got 1
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case2><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/hay.test.sh#L723">hay · 23</a></span><span class="pill Expectation">Expectation</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>INSTALL code is already serialized</h3><p>The actual Dict contains code_str, the location and the nested cd. Check the node and code bytes. Empty stdout contradicts the final print.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/hay.d">hay.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/hay_ysh.py">hay_ysh.py</a></div><details><summary>Input and captured results</summary><b>CODE node provides code_str, serialized code - issue #2050</b><pre>shopt --set ysh:all
+
+hay define Package
+hay define Package/INSTALL
+
+Package {
+  name = &quot;osh&quot;
+  INSTALL {
+
+    cd dist {
+      ./install
+    }
+  }
+}
+
+= _hay()
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&quot;(Dict)\n{\n    source: null,\n    children: [\n        {\n            type: &#x27;Package&#x27;,\n            args: [],\n            children: [\n                {\n                    type: &#x27;INSTALL&#x27;,\n                    args: [],\n                    location_str: &#x27;[ stdin ]&#x27;,\n                    location_start_line: 8,\n                    code_str: b&#x27;           \\n\\n    cd dist {\\n      ./install\\n    }\\n  &#x27;\n                }\n            ],\n            attrs: {name: &#x27;osh&#x27;}\n        }\n    ]\n}\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&quot;(Dict)\n{\n    source: null,\n    children: [\n        {\n            type: &#x27;Package&#x27;,\n            args: [],\n            children: [\n                {\n                    type: &#x27;INSTALL&#x27;,\n                    args: [],\n                    location_str: &#x27;[ stdin ]&#x27;,\n                    location_start_line: 8,\n                    code_str: b&#x27;           \\n\\n    cd dist {\\n      ./install\\n    }\\n  &#x27;\n                }\n            ],\n            attrs: {name: &#x27;osh&#x27;}\n        }\n    ]\n}\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Setup" data-diff="volatile" id=case3><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/hay.test.sh#L746">hay · 24</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 2 / Python 2</span><span>Variable output</span></div><h3>The closure reaches make</h3><p>Both procs see version 3.11. An empty directory has no Makefile. Supply a deterministic target and check its effect. Python’s Proc dump also includes addresses.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/hay.d">hay.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/hay_ysh.py">hay_ysh.py</a></div><details><summary>Input and captured results</summary><b>Proc within Hay node</b><pre>shopt --set ysh:all
+
+hay define Package
+
+Package cpython {
+  version = &#x27;3.11&#x27;
+
+  proc build {
+    echo &quot;version=$version&quot;
+    make
+  }
+}
+
+= _hay()
+
+var build_proc = _hay().children[0].attrs.build
+
+= build_proc
+
+build_proc
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre>&quot;(Dict)\n{\n    source: null,\n    children: [\n        {\n            type: &#x27;Package&#x27;,\n            args: [&#x27;cpython&#x27;],\n            children: [],\n            attrs: {version: &#x27;3.11&#x27;, build: &lt;Proc&gt;}\n        }\n    ]\n}\n&lt;Proc&gt;\nversion=3.11\n&quot;</pre><small>stderr</small><pre>make: *** No targets specified and no makefile found.  Stop.
+      make
+      ^~~~
+[ stdin ]:10: errexit PID 29: Command failed with status 2
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre>&quot;(Dict)\n{\n    source: null,\n    children: [\n        {\n            type: &#x27;Package&#x27;,\n            args: [&#x27;cpython&#x27;],\n            children: [],\n            attrs: {version: &#x27;3.11&#x27;, build: &lt;Proc 0x7f8f98dce628&gt;}\n        }\n    ]\n}\n&lt;Proc 0x7f8f98dce628&gt;\nversion=3.11\n&quot;</pre><small>stderr</small><pre>make: *** No targets specified and no makefile found.  Stop.
+      make
+      ^~~~
+[ stdin ]:10: errexit PID 39: Command failed with status 2
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case4><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-TODO-deprecate.test.sh#L169">ysh-TODO-deprecate · 12</a></span><span class="pill Expectation">Expectation</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The deprecation has not happened</h3><p>Both still implement glob and list foo. This checks a suggested retirement by demanding silence after an explicit print.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/glob.d">glob.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/func_misc.py">func_misc.py</a></div><details><summary>Input and captured results</summary><b>glob() function should be retired in favor of io.glob()</b><pre>touch -- foo
+pp test_ (glob(&#x27;*&#x27;))
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(List)   [&quot;foo&quot;]\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(List)   [&quot;foo&quot;]\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case5><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-assign.test.sh#L317">ysh-assign · 18</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The cycle renders in current Dict syntax</h3><p>Both retain the cycle and show {...}. The assertion still uses OrderedDict and its old delimiters. Preserve all four mutation checks.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pretty.d">pretty.d</a></div><details><summary>Input and captured results</summary><b>circular dict - TODO 2023-06 REGRESS</b><pre>var d = {name: &#x27;foo&#x27;}
+pp test_ (d)
+
+setvar d[&#x27;name&#x27;] = 123
+pp test_ (d)
+
+setvar d[&#x27;name&#x27;] = &#x27;mystr&#x27;
+pp test_ (d)
+
+setvar d[&#x27;name&#x27;] = d
+pp test_ (d)
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&quot;(OrderedDict)   &lt;&#x27;name&#x27;: &#x27;foo&#x27;&gt;\n(OrderedDict)   &lt;&#x27;name&#x27;: 123&gt;\n(OrderedDict)   &lt;&#x27;name&#x27;: &#x27;mystr&#x27;&gt;\n(OrderedDict)   &lt;&#x27;name&#x27;: ...&gt;\n&quot;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(Dict)   {&quot;name&quot;:&quot;foo&quot;}\n(Dict)   {&quot;name&quot;:123}\n(Dict)   {&quot;name&quot;:&quot;mystr&quot;}\n(Dict)   {&quot;name&quot;:{...}}\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(Dict)   {&quot;name&quot;:&quot;foo&quot;}\n(Dict)   {&quot;name&quot;:123}\n(Dict)   {&quot;name&quot;:&quot;mystr&quot;}\n(Dict)   {&quot;name&quot;:{...}}\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case6><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-assign.test.sh#L339">ysh-assign · 19</a></span><span class="pill Setup">Setup</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The test comments out its own mutation</h3><p>Only the initial list is printed. Running the omitted assignment and print separately produces [[...], 2, 3] in both. Check the current printer spacing too.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pretty.d">pretty.d</a></div><details><summary>Input and captured results</summary><b>circular list - TODO 2023-06 REGRESS</b><pre>var L = [1,2,3]
+= L
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;(List)   [1, 2, 3]\n(List)   [[...], 2, 3]\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(List)  [1, 2, 3]\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(List)  [1, 2, 3]\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case7><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-blocks.test.sh#L63">ysh-blocks · 3</a></span><span class="pill Improvement">Improvement</span><span>OSH &nbsp; D 0 / Python 1</span><span>Different output or exit</span></div><h3>A forwarded block sees its caller</h3><p>D prints i = 42 from the captured frame. Python loses the variable. The empty assertion rejects the documented successful behavior.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/ref/chap-cmd-lang.md#L582">chap-cmd-lang.md:582</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/directory_scope_test.d">directory_scope_test.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/dirs_osh.py#L164">dirs_osh.py:164</a></div><details><summary>Input and captured results</summary><b>cd passed a block defined in a different scope</b><pre>shopt --set ysh:upgrade
+
+proc my-cd (; b) {
+  cd /tmp ( ; ; b)
+}
+
+proc p {
+  var i = 42
+  var b = ^(echo &quot;i = $i&quot;)
+
+  my-cd (b)
+}
+
+p
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;i = 42\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    var b = ^(echo &quot;i = $i&quot;)
+                        ^~
+[ stdin ]:9: fatal: Undefined variable &#x27;i&#x27;
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case8><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-bugs.test.sh#L102">ysh-bugs · 6</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>Short-circuit behavior is visible</h3><p>Both produce [42], 42, 42. The false branch skips the second append. Assert the list and both return values.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a></div><details><summary>Input and captured results</summary><b>Do &amp;&amp; || with YSH constructs make sense/</b><pre>var x = []
+true &amp;&amp; call x-&gt;append(42)
+false &amp;&amp; call x-&gt;append(43)
+pp test_ (x)
+
+func amp() {
+  true &amp;&amp; return (42)
+}
+
+func pipe() {
+  false || return (42)
+}
+
+pp test_ (amp())
+pp test_ (pipe())
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(List)   [42]\n(Int)   42\n(Int)   42\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(List)   [42]\n(Int)   42\n(Int)   42\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="volatile" id=case9><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-bugs.test.sh#L188">ysh-bugs · 10</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 0 / Python 0</span><span>Variable output</span></div><h3>Blame already points to eval</h3><p>The caret identifies the typed argument on line 11 in both. The program sends a diagnostic with a PID to stdout. Check the location, token and status separately.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a></div><details><summary>Input and captured results</summary><b>func call inside proc call - error message attribution</b><pre>try 2&gt; foo {
+  $[ENV.SH] -c &#x27;
+func ident(x) {
+  return (x)
+}
+
+proc p (; x) {
+  echo $x
+}
+
+
+eval (ident([1,2,3]))
+&#x27;
+}
+
+cat foo
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&quot;  eval (ident([1,2,3]))\n       ^\n[ -c flag ]:11: &#x27;eval&#x27; got unexpected typed args\n  eval (ident([1,2,3]))\n  ^~~~\n[ -c flag ]:11: errexit PID 114: Command failed with status 2\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&quot;  eval (ident([1,2,3]))\n       ^\n[ -c flag ]:11: &#x27;eval&#x27; got unexpected typed args\n  eval (ident([1,2,3]))\n  ^~~~\n[ -c flag ]:11: errexit PID 194: Command failed with status 2\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case10><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-bugs.test.sh#L367">ysh-bugs · 18</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>The invalid Boolean is a usage error</h3><p>Four false values print plain text and four true values print JSON. Talse exits 2. The assertion expects 1 and discards the preceding output.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/io_ysh.py#L226">io_ysh.py:226</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/io_ysh.d">io_ysh.d</a></div><details><summary>Input and captured results</summary><b>Long boolean flags can&#x27;t have attached values</b><pre>write --json=0 hi
+write --json=F hi
+write --json=False hi
+write --json=false hi
+echo
+
+write --json=1 hi
+write --json=T hi
+write --json=True hi
+write --json=true hi
+
+write --json=Talse hi
+
+</pre><small>Expected exit 1 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre>&#x27;hi\nhi\nhi\nhi\n\n&quot;hi&quot;\n&quot;hi&quot;\n&quot;hi&quot;\n&quot;hi&quot;\n&#x27;</pre><small>stderr</small><pre>ysh-d: got invalid argument to boolean flag: &#x27;Talse&#x27;
+  write --json=Talse hi
+  ^~~~~
+[ stdin ]:12: errexit PID 134: Command failed with status 2
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre>&#x27;hi\nhi\nhi\nhi\n\n&quot;hi&quot;\n&quot;hi&quot;\n&quot;hi&quot;\n&quot;hi&quot;\n&#x27;</pre><small>stderr</small><pre>  write --json=Talse hi
+  ^~~~~
+[ stdin ]:12: &#x27;write&#x27; got invalid argument to boolean flag: &#x27;Talse&#x27;
+  write --json=Talse hi
+  ^~~~~
+[ stdin ]:12: errexit PID 135: Command failed with status 2
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case11><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-eval.test.sh#L794">ysh-builtin-eval · 29</a></span><span class="pill Setup">Setup</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>A duplicate declaration masks a proposed API</h3><p>The second d is rejected before execution. Separate that error from the hypothetical with-pure syntax. This case never exercises the real pure evaluator.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/var_check.d#L25">var_check.d:25</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_parse.py#L478">cmd_parse.py:478</a></div><details><summary>Input and captured results</summary><b>eval should have a sandboxed mode</b><pre>proc p (;;; block) {
+  var this = 42
+
+  with-pure {
+    call io-&gt;eval(block)
+  }
+
+  call eval(cmd)
+  var d = eval(cmd, to_dict=true)
+
+  eval-pure --dump d {
+    var d = {}
+  }
+}
+
+p {
+  echo $this
+}
+
+</pre><small>Expected exit 1 · expected stdout</small><pre>&#x27;TODO\n&#x27;</pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      var d = {}
+          ^
+[ stdin ]:12: Variable was already declared: d
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      var d = {}
+          ^
+[ stdin ]:12: &#x27;d&#x27; was already declared
+</pre></div></div></details></article><article class=item data-group="Reference" data-diff="different" id=case12><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-meta.test.sh#L210">ysh-builtin-meta · 7</a></span><span class="pill Reference">Reference</span><span>OSH &nbsp; D 2 / Python 0</span><span>Different output or exit</span></div><h3>GC statistics are a stub</h3><p>Python prints TODO and succeeds. D rejects gc-stats_ with 2. Neither provides measurements. A real interface would need fields and units.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/io_ysh.py#L184">io_ysh.py:184</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d#L9064">program.d:9064</a></div><details><summary>Input and captured results</summary><b>pp gc-stats_</b><pre>pp gc-stats_
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: pp: invalid action gc-stats_
+</pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case13><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-module.test.sh#L457">ysh-builtin-module · 24</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>No module cache is inspected</h3><p>The script only prints a question. A separate use followed by __modules__ fails lookup in both. A public cache view would be a new API.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/module_ysh.d">module_ysh.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/meta_oils.py">meta_oils.py</a></div><details><summary>Input and captured results</summary><b>user can inspect __modules__ cache</b><pre>echo &#x27;TODO: Dict view of realpath() string -&gt; Obj instance&#x27;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;TODO: Dict view of realpath() string -&gt; Obj instance\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;TODO: Dict view of realpath() string -&gt; Obj instance\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case14><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-module.test.sh#L487">ysh-builtin-module · 27</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>All provided names</h3><p>The fixture only echoes TODO. A real use with --all-provided prints an unimplemented notice on both and leaves the imported proc unavailable.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/module_ysh.d#L101">module_ysh.d:101</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/meta_oils.py#L401">meta_oils.py:401</a></div><details><summary>Input and captured results</summary><b>use foo.ysh --all-provided</b><pre>echo TODO
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case15><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-module.test.sh#L495">ysh-builtin-module · 28</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>All names for testing</h3><p>The fixture never calls use. Both flag handlers print a TODO. The same unqualified call fails with 127 after a real import.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/module_ysh.d#L101">module_ysh.d:101</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/meta_oils.py#L406">meta_oils.py:406</a></div><details><summary>Input and captured results</summary><b>use foo.ysh --all-for-testing</b><pre>echo TODO
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case16><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-private.test.sh#L573">ysh-builtin-private · 21</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>No readlink is invoked</h3><p>The case echoes TODO. A direct builtin readlink request fails on both. An external command would exercise a different path.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/private_ysh.py">private_ysh.py</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/command_lookup.d">command_lookup.d</a></div><details><summary>Input and captured results</summary><b>builtin readlink</b><pre>case $SH in bash) exit ;; esac
+
+echo TODO
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;TODO\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case17><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtin-shopt.test.sh#L165">ysh-builtin-shopt · 8</a></span><span class="pill Design">Design</span><span>OSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>An option table has no agreed schema</h3><p>Both reject --table as an unknown flag. The fixture speculates about columns and encoding and expects no table output.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/frontend/flag_def.py#L83">flag_def.py:83</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a></div><details><summary>Input and captured results</summary><b>TODO: all options as a table</b><pre>shopt --table
+
+
+
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: shopt: invalid flag --table
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  shopt --table
+        ^~~~~~~
+[ stdin ]:1: &#x27;shopt&#x27; got invalid flag &#x27;--table&#x27;
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case18><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtins.test.sh#L288">ysh-builtins · 21</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>OSH prints the splice literally</h3><p>Both print @nums. In YSH, D reads all three lines and emits exactly 1 2 3 plus newline. Python rejects --all-lines with 2. Keep the OSH result separate.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/read_builtin.d#L163">read_builtin.d:163</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/frontend/flag_def.py#L135">flag_def.py:135</a></div><details><summary>Input and captured results</summary><b>read --all-lines</b><pre>seq 3 | read --all-lines :nums
+write --sep &#x27; &#x27; -- @nums
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;1 2 3\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;@nums\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;@nums\n&#x27;</pre><small>stderr</small><pre>  seq 3 | read --all-lines :nums
+               ^~~~~~~~~~~
+[ stdin ]:1: &#x27;read&#x27; got invalid flag &#x27;--all-lines&#x27;
+Broken pipe (core dumped)
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case19><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-builtins.test.sh#L295">ysh-builtins · 22</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>Preserved line endings plus a final newline</h3><p>OSH prints @nums. In YSH the D reader keeps all three newlines. write adds a fourth, so changing mode alone still misses the expected bytes. Python rejects --all-lines.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/read_builtin.d#L163">read_builtin.d:163</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/read_builtin_test.d#L99">read_builtin_test.d:99</a></div><details><summary>Input and captured results</summary><b>read --all-lines --with-eol</b><pre>seq 3 | read --all-lines --with-eol :nums
+write --sep &#x27;&#x27; -- @nums
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;1\n2\n3\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;@nums\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;@nums\n&#x27;</pre><small>stderr</small><pre>  seq 3 | read --all-lines --with-eol :nums
+               ^~~~~~~~~~~
+[ stdin ]:1: &#x27;read&#x27; got invalid flag &#x27;--all-lines&#x27;
+Broken pipe (core dumped)
+</pre></div></div></details></article><article class=item data-group="Reference" data-diff="different" id=case20><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-bytecode.test.sh#L4">ysh-bytecode · 0</a></span><span class="pill Reference">Reference</span><span>YSH &nbsp; D 0 / Python 1</span><span>Different output or exit</span></div><h3>The bytecode experiment never runs</h3><p>Python explicitly raises for __b__ names. D evaluates the normal function and prints 87. Neither result proves a bytecode backend.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/func_proc.py#L586">func_proc.py:586</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/func_proc.d">func_proc.d</a></div><details><summary>Input and captured results</summary><b>bytecode</b><pre>func __b__hi(n) {
+  var x = n + 1
+  var y = n + 2
+
+  setvar y = x + y
+
+  = y
+}
+
+call __b__hi(42)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(Int)   87\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>Traceback (most recent call last):
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 263, in &lt;module&gt;
+    sys.exit(main(sys.argv))
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 232, in main
+    return AppBundleMain(argv)
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 186, in AppBundleMain
+    return shell.Main(lang, arg_r, environ, login_shell, loader, readline)
+  File &quot;$OILS/core/shell.py&quot;, line 1313, in Main
+    cmd_flags=cmd_eval.IsMainProgram)
+  File &quot;$OILS/core/main_loop.py&quot;, line 336, in Batch
+    was_parsed, status = Batch2(cmd_ev, c_parser, errfmt, cmd_flags=cmd_flags)
+  File &quot;$OILS/core/main_loop.py&quot;, line 401, in Batch2
+    is_return, is_fatal = cmd_ev.ExecuteAndCatch(node, cmd_flags)
+  File &quot;$OILS/osh/cmd_eval.py&quot;, line 2366, in ExecuteAndCatch
+    status = self._Execute(node)
+  File &quot;$OILS/osh/cmd_eval.py&quot;, line 2164, in _Execute
+    status = self._Dispatch(node, cmd_st)
+  File &quot;$OILS/osh/cmd_eval.py&quot;, line 1975, in _Dispatch
+    status = self._DoExpr(node)
+  File &quot;$OILS/osh/cmd_eval.py&quot;, line 1285, in _DoExpr
+    val = self.expr_ev.EvalExpr(node.e, loc.Missing)
+  File &quot;$OILS/ysh/expr_eval.py&quot;, line 399, in EvalExpr
+    val = self._EvalExpr(node)
+  File &quot;$OILS/ysh/expr_eval.py&quot;, line 1415, in _EvalExpr
+    return self._EvalFuncCall(node)
+  File &quot;$OILS/ysh/expr_eval.py&quot;, line 950, in _EvalFuncCall
+    return self._CallFunc(to_call, rd)
+  File &quot;$OILS/ysh/expr_eval.py&quot;, line 907, in _CallFunc
+    self.cmd_ev)
+  File &quot;$OILS/ysh/func_proc.py&quot;, line 587, in CallUserFunc
+    raise AssertionError()
+AssertionError
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case21><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-cmd-lang.test.sh#L41">ysh-cmd-lang · 1</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>Redirecting to a directory stops execution</h3><p>Opening / for output fails before either echo. Under errexit both shells exit 1. A test for recoverability needs a separate caught redirect.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_eval.py">cmd_eval.py</a></div><details><summary>Input and captured results</summary><b>Redirect failure is either fatal or can be checked</b><pre>{ echo 1; echo 2 } &gt; /
+
+echo status=$?
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Cannot open file `/&#x27; in mode `w&#x27; (Is a directory)
+  { echo 1; echo 2 } &gt; /
+  ^
+[ stdin ]:1: errexit PID 271: Command failed with status 1
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  { echo 1; echo 2 } &gt; /
+                     ^
+[ stdin ]:1: Can&#x27;t open &#x27;/&#x27;: Is a directory
+[ stdin ]:1: I/O error applying redirect: Is a directory
+[ stdin ]:1: errexit PID 280: Redirect failed with status 1
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case22><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L66">ysh-completion · 5</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The candidate was quoted twice</h3><p>The helper applies %q twice. The apostrophe candidate no longer begins with c. A direct literal candidate completes. The extra echo also adds a blank line.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/testdata/completion/quoting.bash#L185">quoting.bash:185</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion.d">completion.d</a></div><details><summary>Input and captured results</summary><b>complete -W quoting</b><pre>. $REPO_ROOT/testdata/completion/quoting.bash
+
+compexport -c &#x27;q2-argv c&#x27;
+echo
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;&quot;q2-argv can\\\\\&#x27;t &quot;\n&quot;q2-argv checkout &quot;\n&quot;q2-argv cherry &quot;\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;q2-argv checkout &quot;\n&quot;q2-argv cherry &quot;\n\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;q2-argv checkout &quot;\n&quot;q2-argv cherry &quot;\n\n&#x27;</pre><small>stderr</small><pre>osh warning: complete -C not implemented
+</pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case23><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L79">ysh-completion · 6</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>File order is an unanswered question</h3><p>Both emit quoted bar and baz candidates. The expectation includes prose about ordering. Assert membership and escaping, and test order only if specified.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion_files.d">completion_files.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/completion.py">completion.py</a></div><details><summary>Input and captured results</summary><b>filenames are completed</b><pre>touch foo bar baz
+
+compexport -c $&#x27;echo ba&#x27;
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;\nTODO: Is the order reversed?  I guess this is file system order, which is\nnondeterministic.  YSH can sort them\n\necho baz \necho bar \n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;echo bar &quot;\n&quot;echo baz &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;echo bar &quot;\n&quot;echo baz &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case24><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L95">ysh-completion · 7</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>Combined completion already emits four items</h3><p>Both emit bean, ale, dill and corn. The asserted output is commentary. Test both sources of candidates and duplicates explicitly.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion.d">completion.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/completion.py">completion.py</a></div><details><summary>Input and captured results</summary><b>complete both -W and -F: words and functions</b><pre>__git() {
+  COMPREPLY=(corn dill)
+}
+complete -W &#x27;ale $(echo bean)&#x27; -F __git GIT
+
+compexport -c &#x27;GIT &#x27;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;Hm they are kinda reversed, I want to fix that.  This is true even in Python\nthough, weird.\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;GIT bean &quot;\n&quot;GIT ale &quot;\n&quot;GIT dill &quot;\n&quot;GIT corn &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;GIT bean &quot;\n&quot;GIT ale &quot;\n&quot;GIT dill &quot;\n&quot;GIT corn &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case25><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L110">ysh-completion · 8</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>Fallback is never checked by the assertion</h3><p>Both show the function results while available and return to file1 and file2 when the function produces nothing. The oracle only says TODO and git.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion.d">completion.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/completion.py">completion.py</a></div><details><summary>Input and captured results</summary><b>-o default is an &quot;else action&quot;, when zero are shown</b><pre>touch file1 file2
+
+echo &#x27;-- nothing registered&#x27;
+compexport -c &#x27;GIT &#x27;
+
+__git() {
+  COMPREPLY=(foo bar)
+}
+
+complete -F __git GIT
+
+echo &#x27;-- func&#x27;
+compexport -c &#x27;GIT &#x27;
+
+complete -F __git -o default GIT
+echo &#x27;-- func default&#x27;
+compexport -c &#x27;GIT &#x27;
+
+__git() {
+  true
+}
+
+complete -F __git -o default GIT
+
+echo &#x27;-- empty func default&#x27;
+compexport -c &#x27;GIT &#x27;
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;TODO\ngit\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;-- nothing registered\n&quot;GIT file1 &quot;\n&quot;GIT file2 &quot;\n-- func\n&quot;GIT bar &quot;\n&quot;GIT foo &quot;\n-- func default\n&quot;GIT bar &quot;\n&quot;GIT foo &quot;\n-- empty func default\n&quot;GIT file1 &quot;\n&quot;GIT file2 &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;-- nothing registered\n&quot;GIT file1 &quot;\n&quot;GIT file2 &quot;\n-- func\n&quot;GIT bar &quot;\n&quot;GIT foo &quot;\n-- func default\n&quot;GIT bar &quot;\n&quot;GIT foo &quot;\n-- empty func default\n&quot;GIT file1 &quot;\n&quot;GIT file2 &quot;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case26><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L185">ysh-completion · 10</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>A filename contains byte FF</h3><p>Both list hello and the byte-escaped name. Replace the TODO with a byte-level check of the candidates and quoting.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion_files.d">completion_files.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/completion.py">completion.py</a></div><details><summary>Input and captured results</summary><b>Complete Filenames with bad characters</b><pre>touch hello
+touch $&#x27;hi\xffthere&#x27;
+
+compexport -c &#x27;echo h&#x27;
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;TODO\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;echo hello &quot;\nb\&#x27;echo hi\\yffthere \&#x27;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&quot;echo hello &quot;\nb\&#x27;echo hi\\yffthere \&#x27;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case27><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-completion.test.sh#L195">ysh-completion · 11</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The command line contains byte FF</h3><p>Both retain the escaped prefix and offer foo and fooz. The TODO fails independently of that behavior.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/completion.d">completion.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/completion.py">completion.py</a></div><details><summary>Input and captured results</summary><b>Complete Command with bad characters</b><pre>touch foo fooz
+
+compexport -c $&#x27;echo &quot;bad \xff byte&quot; f&#x27;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;TODO\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;b\&#x27;echo &quot;bad \\yff byte&quot; foo \&#x27;\nb\&#x27;echo &quot;bad \\yff byte&quot; fooz \&#x27;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;b\&#x27;echo &quot;bad \\yff byte&quot; foo \&#x27;\nb\&#x27;echo &quot;bad \\yff byte&quot; fooz \&#x27;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case28><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-expr-compare.test.sh#L272">ysh-expr-compare · 9</a></span><span class="pill Expectation">Expectation</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The comparison error is caught</h3><p>The first try captures code 3. The numeric string 123_4 is valid, so the next comparison is true and the last echo returns 0. Assert both internal statuses.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/expr_eval.py#L780">expr_eval.py:780</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L2399">expr.d:2399</a></div><details><summary>Input and captured results</summary><b>Invalid String is an error</b><pre>shopt -s ysh:upgrade
+
+try {
+  = &#x27;3&#x27; &lt; &#x27;bar&#x27;
+}
+echo code=$[_error.code]
+
+try {
+  = &#x27;3&#x27; &lt; &#x27;123_4&#x27;
+}
+echo code=$[_error.code]
+
+</pre><small>Expected exit 3 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;code=3\n(Bool)  true\ncode=0\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;code=3\n(Bool)  true\ncode=0\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case29><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-func-builtin.test.sh#L162">ysh-func-builtin · 9</a></span><span class="pill Improvement">Improvement</span><span>YSH &nbsp; D 0 / Python 0</span><span>Different output or exit</span></div><h3>Unicode case mapping follows the manual</h3><p>The assertion stops at the inputs. D converts ÀÈ to àè and áé to ÁÉ. Python leaves these accented letters unchanged. This checks these characters only.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/ref/chap-type-method.md#L330">chap-type-method.md:330</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d">expr.d</a></div><details><summary>Input and captured results</summary><b>Unicode upper() lower()</b><pre>var x = u&#x27;\u{C0}\u{C8}&#x27;  # upper grave
+var y = u&#x27;\u{E1}\u{E9}&#x27;  # lower acute
+
+echo $x
+echo $y
+echo
+
+echo $[x =&gt; upper()]
+echo $[x =&gt; lower()]
+echo $[y =&gt; upper()]
+echo $[y =&gt; lower()]
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;ÀÈ\náé\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;ÀÈ\náé\n\nÀÈ\nàè\nÁÉ\náé\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;ÀÈ\náé\n\nÀÈ\nÀÈ\náé\náé\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case30><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-funcs-external.test.sh#L4">ysh-funcs-external · 0</a></span><span class="pill Placeholder">Placeholder</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The JSON pipeline returns 3</h3><p>Both print result = 3. TODO occurs only in the expected output. The experiment about external functions is a different API question.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/io_ysh.d">io_ysh.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/io_ysh.py">io_ysh.py</a></div><details><summary>Input and captured results</summary><b>JSON func on top of proc</b><pre>proc myadd {
+  json read (&amp;args)
+
+  redir &gt;&amp;2 {
+    = args
+  }
+
+  json write (args[0] + args[1])
+}
+
+echo &#x27;[1, 2]&#x27; | myadd | json read (&amp;result)
+
+
+echo &quot;result = $result&quot;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;TODO\nresult = 3\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;result = 3\n&#x27;</pre><small>stderr</small><pre>(List)  [1, 2]
+</pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;result = 3\n&#x27;</pre><small>stderr</small><pre>(List)  [1, 2]
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case31><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-funcs-external.test.sh#L36">ysh-funcs-external · 1</a></span><span class="pill Setup">Setup</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>QTT never receives a row</h3><p>const inside a proc is illegal and stops the parser. A row-reader test also needs a working qtt command and specified schema. Neither is exercised.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/var_check.d#L25">var_check.d:25</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_parse.py#L478">cmd_parse.py:478</a></div><details><summary>Input and captured results</summary><b>QTT func on top of proc</b><pre>proc myadd {
+
+  qtt read-rows {
+    if (_index === 0) {
+      write --sep $TAB -- $_schema_str &#x27;result:Int&#x27;
+
+    }
+
+    const result = _row-&gt;x + _row-&gt;y
+    write --sep $TAB -- $_row_str $result
+  }
+}
+
+qtt tabify &#x27;&#x27;&#x27;
+x:Int y:Int
+1     2
+3     4
+&#x27;&#x27;&#x27; | myadd | qtt read-cols result
+
+echo &quot;result = $result&quot;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      const result = _row-&gt;x + _row-&gt;y
+            ^
+[ stdin ]:9: const cannot be inside proc or func; use var
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      const result = _row-&gt;x + _row-&gt;y
+      ^~~~~
+[ stdin ]:9: const can&#x27;t be inside proc or func.  Use var instead.
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case32><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-funcs-external.test.sh#L66">ysh-funcs-external · 2</a></span><span class="pill Setup">Setup</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>The quoted suffix stops parsing</h3><p>OILS-ERR-17 is raised at the unseparated suffix after $_schema_str. No wok command runs. A working driver and row contract would still be required.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/error-catalog.md">error-catalog.md</a></div><details><summary>Input and captured results</summary><b>QTT func on top of wok</b><pre>wok foo {
+  BEGIN {
+    write --sep $TAB -- $_schema_str&#x27; result:Int&#x27;
+  }
+
+  when {
+    const result = _row-&gt;x + _row-&gt;y
+    write --sep $TAB -- $_row_str $result
+  }
+}
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      write --sep $TAB -- $_schema_str&#x27; result:Int&#x27;
+                                      ^
+[ stdin ]:3: Invalid quoted word part in YSH (OILS-ERR-17)
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      write --sep $TAB -- $_schema_str&#x27; result:Int&#x27;
+                                      ^
+[ stdin ]:3: Invalid quoted word part in YSH (OILS-ERR-17)
+</pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case33><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-introspect.test.sh#L57">ysh-introspect · 1</a></span><span class="pill Improvement">Improvement</span><span>YSH &nbsp; D 0 / Python 0</span><span>Different output or exit</span></div><h3>bindFrame returns an executable Command</h3><p>D returns a second Command and the rebound execution sees the selected value while the original keeps its frame. Python returns Null. The fixture wrongly expects silence.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L948">expr.d:948</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/func_reflect.py#L103">func_reflect.py:103</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/reflection_test.d">reflection_test.d</a></div><details><summary>Input and captured results</summary><b>bindFrame()</b><pre>var frag = ^(echo $i)
+
+pp test_ (frag)
+
+var cmd = bindFrame(frag, vm.getFrame(0))
+
+pp test_ (cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;&lt;Command&gt;\n&lt;Command&gt;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&lt;Command&gt;\n(Null)   null\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Reference" data-diff="same" id=case34><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-json.test.sh#L1196">ysh-json · 60</a></span><span class="pill Reference">Reference</span><span>OSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>The same status hides a Python traceback</h3><p>Both exit 1 without stdout. D enforces a nesting limit then sees an undefined _reply. Python hits its recursion limit. Split the array and object trials and assert a controlled error on each.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/data_decode.d#L322">data_decode.d:322</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/data_lang/j8.py">j8.py</a></div><details><summary>Input and captured results</summary><b>Too many opening [[[ - blocking stack</b><pre>python2 -c &#x27;print(&quot;[&quot; * 10000)&#x27; | json read
+pp test_ (_reply)
+
+python2 -c &#x27;print(&quot;{&quot; * 10000)&#x27; | json read
+pp test_ (_reply)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>json read: JSON/J8 nesting limit exceeded
+ysh-d: Undefined variable &#x27;_reply&#x27;
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>Traceback (most recent call last):
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 263, in &lt;module&gt;
+    sys.exit(main(sys.argv))
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 232, in main
+    return AppBundleMain(argv)
+  File &quot;$OILS/bin/oils_for_unix.py&quot;, line 198, in AppBundleMain
+    bash_compat=(applet == &#x27;bash&#x27;))
+  File &quot;$OILS/core/shell.py&quot;, line 1313, in Main
+    cmd_flags=cmd_eval.IsMainProgram)
+  File &quot;$OILS/core/main_loop.py&quot;, line 336, in Batch
+    was_parsed, status = Batch2(cmd_ev, c_parser, errfmt, cmd_flags=cmd_flags)
+  File &quot;$OILS/core/mai
+… traceback shortened …
+ist()
+  File &quot;$OILS/data_lang/j8.py&quot;, line 943, in _ParseList
+    items.append(self._ParseValue())
+  File &quot;$OILS/data_lang/j8.py&quot;, line 959, in _ParseValue
+    return self._ParseList()
+  File &quot;$OILS/data_lang/j8.py&quot;, line 938, in _ParseList
+    self._Next()
+  File &quot;$OILS/data_lang/j8.py&quot;, line 842, in _Next
+    self.tok_id, self.end_pos, self.decoded = self.lexer.Next()
+  File &quot;$OILS/data_lang/j8.py&quot;, line 658, in Next
+    tok_id, end_pos = match.MatchJ8Token(self.s, self.pos)
+  File &quot;$OILS/frontend/match.py&quot;, line 95, in __call__
+    return _LongestMatch(self.pat_list, line, start_pos)
+  File &quot;$OILS/frontend/match.py&quot;, line 36, in _LongestMatch
+    if line[start_pos] == &#x27;\0&#x27;:
+RuntimeError: maximum recursion depth exceeded in cmp
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case35><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-method-other.test.sh#L124">ysh-method-other · 3</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>Nested source capture produces output</h3><p>Both print three captured strings and execute both outer calls plus the nested one. Exact text and execution order belong in separate checks.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L1451">expr.d:1451</a></div><details><summary>Input and captured results</summary><b>Command.sourceCode() works in nested blocks</b><pre>shopt --unset no_osh_builtins  # allow alias builtin
+
+proc p ( ; ; ; block) {
+  var src = block.sourceCode()
+
+  pp test_ (src.code_str)
+
+  call io-&gt;eval(block)
+}
+
+
+shopt --unset no_parse_backticks
+shopt --unset no_parse_sh_arith
+shopt --set expand_aliases
+
+p { 
+  echo foo
+}
+
+p { 
+  echo foo
+  p { 
+    echo inner
+  }
+}
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(Str)   &quot;    \\n  echo foo\\n&quot;\nfoo\n(Str)   &quot;    \\n  echo foo\\n  p { \\n    echo inner\\n  }\\n&quot;\nfoo\n(Str)   &quot;      \\n    echo inner\\n  &quot;\ninner\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(Str)   &quot;    \\n  echo foo\\n&quot;\nfoo\n(Str)   &quot;    \\n  echo foo\\n  p { \\n    echo inner\\n  }\\n&quot;\nfoo\n(Str)   &quot;      \\n    echo inner\\n  &quot;\ninner\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case36><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-namespaces.test.sh#L41">ysh-namespaces · 2</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>IFS and PWD have different startup rules</h3><p>IFS is initialized. YSH keeps the working directory private and the PWD read fails. This is separate from the incorrect environment import option isolated above.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/sh_init.py#L163">sh_init.py:163</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L872">state.d:872</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L975">state.d:975</a></div><details><summary>Input and captured results</summary><b>global frame doesn&#x27;t have PWD, IFS</b><pre>echo &quot;IFS=[$IFS]&quot;
+echo &quot;PWD=[$PWD]&quot;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre>&#x27;IFS=[ \t\n]\n&#x27;</pre><small>stderr</small><pre>ysh-d: Undefined variable &#x27;PWD&#x27;
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre>&#x27;IFS=[ \t\n]\n&#x27;</pre><small>stderr</small><pre>  echo &quot;PWD=[$PWD]&quot;
+             ^~~~
+[ stdin ]:2: fatal: Undefined variable &#x27;PWD&#x27;
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case37><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-namespaces.test.sh#L49">ysh-namespaces · 3</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The program prints the type and the Dict</h3><p>The assertion covers the type only. Both also emit {} with this PATH. Use a controlled environment to check default PATH behavior separately.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/sh_init.py#L213">sh_init.py:213</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L975">state.d:975</a></div><details><summary>Input and captured results</summary><b>__defaults__ is a Dict, showing default PATH, PS1</b><pre>pp test_ (type(__defaults__))
+
+pp test_ (__defaults__)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;(Str)   &quot;Dict&quot;\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;(Str)   &quot;Dict&quot;\n(Dict)   {}\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;(Str)   &quot;Dict&quot;\n(Dict)   {}\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Identity" data-diff="different" id=case38><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-object.test.sh#L298">ysh-object · 14</a></span><span class="pill Identity">Identity</span><span>YSH &nbsp; D 3 / Python 3</span><span>Different output or exit</span></div><h3>Storage sharing and wrapper identity differ</h3><p>Both reach x = 198 and reject keys(obj) with 3. The proposed freeze is undefined. D identifies first(obj) with attrs. Python creates a new view. Both propagate writes. Compare is and vm.id within one process.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/ref/chap-builtin-func.md#L270">chap-builtin-func.md:270</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L932">expr.d:932</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/value.d#L512">value.d:512</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/builtin/func_misc.py#L124">func_misc.py:124</a></div><details><summary>Input and captured results</summary><b>__readonly__ in prototype makes objects readonly</b><pre>var methods = Obj.new({__readonly__: 3}, null)
+setvar methods.__readonly__ = true
+
+= methods
+
+var attrs = {x: 42}
+var obj = Obj.new(attrs, methods)
+= vm.id(attrs)
+= vm.id(obj)
+
+setvar obj.x = 99
+
+setvar obj.x += 99
+
+= obj
+
+var alias = first(obj)
+= vm.id(alias)
+
+= get(obj, &#x27;x&#x27;)
+
+= keys(obj)
+= values(obj)
+
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 3</b><br><small>stdout</small><pre>&#x27;(Obj)   (__readonly__: true)\n(Int)   140076199733984\n(Int)   140076199796288\n(Obj)   (x: 198) --&gt; (__readonly__: true)\n(Int)   140076199733984\n(Int)   198\n&#x27;</pre><small>stderr</small><pre>ysh-d: keys() expects one Dict
+</pre></div><div><b>Python · exit 3</b><br><small>stdout</small><pre>&#x27;(Obj)   (__readonly__: true)\n(Int)   140033942531824\n(Int)   140033943497856\n(Obj)   (x: 198) --&gt; (__readonly__: true)\n(Int)   140033942225768\n(Int)   198\n&#x27;</pre><small>stderr</small><pre>  = keys(obj)
+         ^~~
+[ stdin ]:22: fatal: Arg 1 should be a Dict, got Obj
+</pre></div></div></details></article><article class=item data-group="Disabled" data-diff="same" id=case39><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-options.test.sh#L80">ysh-options · 4</a></span><span class="pill Disabled">Disabled</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The parse-option restriction is disabled</h3><p>Both allow parse_at here. The fixture labels the old top-level-only rule disabled. Reinstating it would change shared behavior.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/state.py#L480">state.py:480</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/options.d">options.d</a></div><details><summary>Input and captured results</summary><b>DISABLED: parse_at can&#x27;t be used outside top level</b><pre>f() {
+  shopt -s parse_at
+  echo status=$?
+}
+f
+echo &#x27;should not get here&#x27;
+</pre><small>Expected exit 1 · expected stdout</small><pre>&quot;&quot;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;status=0\nshould not get here\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;status=0\nshould not get here\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Disabled" data-diff="same" id=case40><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-place.test.sh#L93">ysh-place · 2</a></span><span class="pill Disabled">Disabled</span><span>YSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>A returned Place retains its frame</h3><p>The disabled test expects a dangling reference. Both can still write through it and print done. The old lifetime restriction conflicts with retained frames.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/state.py#L1921">state.py:1921</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L147">state.d:147</a></div><details><summary>Input and captured results</summary><b>[DISABLED] Places can&#x27;t dangle; they should passed UP the stack only</b><pre>func f() {
+  var f_local = null
+  return (&amp;f_local)
+}
+
+func g() {
+  var place = f()
+
+  echo zzz | read --all (place)
+
+
+}
+
+call g()
+
+echo done
+
+</pre><small>Expected exit 1 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;done\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;done\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case41><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-place.test.sh#L121">ysh-place · 3</a></span><span class="pill Design">Design</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>A Place can name a variable only</h3><p>Both reject &amp;d.key and &amp;xs[0] with 2. Current syntax-tree checks explicitly require rejection. Supporting a container requires defining key creation, index errors and when the destination is evaluated. The fixture also omits both echoes.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/qualification/qualify-source-trees.grease#L62">qualify-source-trees.grease:62</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/expr_to_ast.py#L407">expr_to_ast.py:407</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L2964">expr.d:2964</a></div><details><summary>Input and captured results</summary><b>Container Place (Dict)</b><pre>var d = {key: &#x27;hi&#x27;}
+
+echo zzz | read --all (&amp;d.key)
+
+echo newkey | read --all (&amp;d.newkey)
+
+echo key=$[d.key]
+echo key=$[d.newkey]
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  echo zzz | read --all (&amp;d.key)
+                           ^
+[ stdin ]:3: Places in containers not implemented yet
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  echo zzz | read --all (&amp;d.key)
+                           ^
+[ stdin ]:3: Places in containers not implemented yet
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case42><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-proc-meta.test.sh#L28">ysh-proc-meta · 1</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>Direct assignment never tests alias mutation</h3><p>Both print sh-func then reject the local target with 1. Python lacks the reflected table. In D a separate alias rejects the integer with 3 and preserves the original procedure.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/ref/chap-special-var.md#L111">chap-special-var.md:111</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L102">state.d:102</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/state.py#L2761">state.py:2761</a></div><details><summary>Input and captured results</summary><b>Mutate __sh_function__</b><pre>f() { echo sh-func; }
+f
+
+setvar __sh_function__.f = 42
+
+f
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;sh-func\n&#x27;</pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre>&#x27;sh-func\n&#x27;</pre><small>stderr</small><pre>ysh-d: Undefined local variable &#x27;__sh_function__&#x27;
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre>&#x27;sh-func\n&#x27;</pre><small>stderr</small><pre>  setvar __sh_function__.f = 42
+         ^~~~~~~~~~~~~~~
+[ stdin ]:4: fatal: Undefined variable &#x27;__sh_function__&#x27;
+</pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case43><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L56">ysh-purity · 2</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The error handler is a question</h3><p>Only an echo runs. A useful test would evaluate a specified forbidden action and inspect the caught code and resulting state.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a></div><details><summary>Input and captured results</summary><b>Idiom to handle purity errors from untrusted config files</b><pre>echo &quot;TODO: what&#x27;s the idiom?&quot;
+
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&quot;TODO: what&#x27;s the idiom?\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&quot;TODO: what&#x27;s the idiom?\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Placeholder" data-diff="same" id=case44><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L232">ysh-purity · 9</a></span><span class="pill Placeholder">Placeholder</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The second redirect has no assertion</h3><p>Both report the deletion of the ordinary file. A separate check finds no recreated file and status 0 under pure evaluation. Check file absence separately from the policy on reporting an error.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/executor.py#L348">executor.py:348</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a></div><details><summary>Input and captured results</summary><b>Redirects</b><pre>shopt --set ysh:upgrade
+
+hay define Package
+var cmd = ^( Package foo &gt; out.txt )
+call io-&gt;eval(cmd)
+rm -v out.txt
+
+try {
+  call eval(cmd)
+}
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;TODO\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&quot;removed &#x27;out.txt&#x27;\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&quot;removed &#x27;out.txt&#x27;\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case45><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L250">ysh-purity · 10</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>Ordinary evaluation terminates first</h3><p>builtin false stops io-&gt;eval at 1 after all three expected lines. No pure call runs. Isolated pure true and builtin true are rejected with 127.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a></div><details><summary>Input and captured results</summary><b>Are any builtins allowed?  true, false</b><pre>shopt --set ysh:upgrade
+
+
+
+var cmd = ^(
+  true
+  echo true
+  builtin true
+  echo builtin true
+  command true
+  echo command true
+
+  builtin false
+  echo builtin false
+)
+
+call io-&gt;eval(cmd)
+call eval(cmd)
+echo
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;true\nbuiltin true\ncommand true\n&#x27;</pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre>&#x27;true\nbuiltin true\ncommand true\n&#x27;</pre><small>stderr</small><pre>    builtin false
+    ^~~~~~~
+[ stdin ]:13: errexit PID 592: Command failed with status 1
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre>&#x27;true\nbuiltin true\ncommand true\n&#x27;</pre><small>stderr</small><pre>    builtin false
+    ^~~~~~~
+[ stdin ]:13: errexit PID 601: Command failed with status 1
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case46><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L293">ysh-purity · 11</a></span><span class="pill Expectation">Expectation</span><span>OSH &nbsp; D 127 / Python 127</span><span>Same output and exit</span></div><h3>Pure source is rejected before use</h3><p>The first forbidden command exits 127. The assertion defaults to 0. Isolated use also exits 127 in both engines.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a></div><details><summary>Input and captured results</summary><b>Are source or use builtins allowed?</b><pre>shopt --set ysh:upgrade
+
+
+var cmd = ^(
+  source foo.ysh
+  use foo.ysh
+)
+
+call eval (cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;source&#x27; not found in pure mode (OILS-ERR-102)
+    source foo.ysh
+    ^~~~~~
+[ stdin ]:5: errexit PID 604: Command failed with status 127
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    source foo.ysh
+    ^~~~~~
+[ stdin ]:5: Command &#x27;source&#x27; not found in pure mode (OILS-ERR-102)
+[ stdin ]:5: errexit PID 613: Command failed with status 127
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case47><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L316">ysh-purity · 12</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 127 / Python 127</span><span>Same output and exit</span></div><h3>There is no ordinary log command</h3><p>io-&gt;eval fails with 127 before pure evaluation. Supplying a logging proc or testing a specified stderr mechanism would exercise the intended question.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/command_lookup.d">command_lookup.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a></div><details><summary>Input and captured results</summary><b>Can log to stderr in pure mode</b><pre>shopt --set ysh:upgrade
+
+var cmd = ^(
+  var name = &#x27;world&#x27;
+
+
+  log &quot;hi $name&quot;
+)
+
+call io-&gt;eval(cmd)
+call eval (cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;log&#x27; not found (OILS-ERR-100)
+    log &quot;hi $name&quot;
+    ^~~
+[ stdin ]:7: errexit PID 616: Command failed with status 127
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    log &quot;hi $name&quot;
+    ^~~
+[ stdin ]:7: Command &#x27;log&#x27; not found (OILS-ERR-100)
+[ stdin ]:7: errexit PID 625: Command failed with status 127
+</pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case48><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L337">ysh-purity · 13</a></span><span class="pill Improvement">Improvement</span><span>OSH &nbsp; D 5 / Python 0</span><span>Different output or exit</span></div><h3>Pure VM inspection is blocked in D</h3><p>Ordinary evaluation succeeds. D raises OILS-ERR-204 on the first pure VM call. Python exposes the frame, identity and stream. Test each operation independently.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L1844">expr.d:1844</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L371">state.d:371</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/error-catalog.md#L521">error-catalog.md:521</a></div><details><summary>Input and captured results</summary><b>io and vm are not allowed</b><pre>var cmd = ^(
+  = vm.getFrame(-1)
+  = vm.id({})
+
+  = io.stdin
+)
+
+call io-&gt;eval(cmd)
+call eval (cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 5</b><br><small>stdout</small><pre>&#x27;&lt;Frame&gt;\n(Int)   140406039800448\n&lt;Stdin&gt;\n&#x27;</pre><small>stderr</small><pre>ysh-d: VM inspection operations aren&#x27;t allowed in pure mode (OILS-ERR-204)
+</pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&lt;Frame 0x7f77aec74518&gt;\n(Int)   140152010130712\n&lt;Stdin&gt;\n&lt;Frame 0x7f77aec745a8&gt;\n(Int)   140152010130856\n&lt;Stdin&gt;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case49><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L352">ysh-purity · 14</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>The alias is called outside pure evaluation</h3><p>The program simply invokes io-&gt;eval via f and prints hi. Under an actual pure call the echo is rejected with 127 by both. That only demonstrates denial of the echo.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a></div><details><summary>Input and captured results</summary><b>Can&#x27;t make an alias of io-&gt;eval and call it, etc.</b><pre>shopt --set ysh:upgrade
+
+
+var f = io-&gt;eval
+
+var cmd = ^(echo hi)
+
+call f(cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;hi\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;hi\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case50><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L367">ysh-purity · 15</a></span><span class="pill Improvement">Improvement</span><span>OSH &nbsp; D 5 / Python 127</span><span>Different output or exit</span></div><h3>Pure globbing really differs</h3><p>D rejects the glob with 5. Python rejects echo with 127. Removing echo and evaluating glob alone still gives D 5 while Python lists marker.txt. This exceeds an error-order difference.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/glob.d#L13">glob.d:13</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/state.d#L371">state.d:371</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/error-catalog.md#L521">error-catalog.md:521</a></div><details><summary>Input and captured results</summary><b>Globbing not allowed</b><pre>var cmd = ^(
+  echo *.txt
+)
+
+call io-&gt;eval(cmd)
+call eval(cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 5</b><br><small>stdout</small><pre>&#x27;*.txt\n&#x27;</pre><small>stderr</small><pre>ysh-d: File globs aren&#x27;t allowed in pure mode (OILS-ERR-204)
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre>&#x27;*.txt\n&#x27;</pre><small>stderr</small><pre>    echo *.txt
+    ^~~~
+[ stdin ]:2: Command &#x27;echo&#x27; not found in pure mode (OILS-ERR-102)
+</pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case51><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L381">ysh-purity · 16</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>RANDOM masks the clock check</h3><p>Ordinary evaluation dies on an undefined RANDOM. Neither reaches the following line. An isolated read of SECONDS in pure mode succeeds in both. Clock access remains a separate policy issue.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/special_vars_test.d">special_vars_test.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a></div><details><summary>Input and captured results</summary><b>$RANDOM $SECONDS</b><pre>shopt --set ysh:upgrade
+
+var cmd = ^(
+  echo not-implemented=$RANDOM
+  echo $SECONDS
+)
+
+call io-&gt;eval(cmd)
+call eval(cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Undefined variable &#x27;RANDOM&#x27;
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    echo not-implemented=$RANDOM
+                         ^~~~~~~
+[ stdin ]:4: fatal: Undefined variable &#x27;RANDOM&#x27;
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case52><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-purity.test.sh#L395">ysh-purity · 17</a></span><span class="pill Expectation">Expectation</span><span>OSH &nbsp; D 127 / Python 127</span><span>Same output and exit</span></div><h3>The requested trap denial already occurs</h3><p>Both deny trap in pure evaluation with status 127. The assertion defaults to success. Check the rejection and absence of a later handler separately.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/traps.d">traps.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a></div><details><summary>Input and captured results</summary><b>Purely-evaluated code can&#x27;t set traps for later</b><pre>var cmd = ^(
+  trap &#x27;echo INT&#x27; INT
+)
+
+call io-&gt;eval(cmd)
+call eval(cmd)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;trap&#x27; not found in pure mode (OILS-ERR-102)
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    trap &#x27;echo INT&#x27; INT
+    ^~~~
+[ stdin ]:2: Command &#x27;trap&#x27; not found in pure mode (OILS-ERR-102)
+</pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case53><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-regex-bytes-chars.test.sh#L268">ysh-regex-bytes-chars · 14</a></span><span class="pill Improvement">Improvement</span><span>OSH &nbsp; D 2 / Python 0</span><span>Different output or exit</span></div><h3>The regex case prints Eggex values</h3><p>D accepts U+10FFFF and rejects U+110000 with 2. Python constructs both. The fixture expects four Boolean results without running any matching expression.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/lexer.d">lexer.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-regex-bytes-chars.test.sh#L268">ysh-regex-bytes-chars.test.sh:268</a></div><details><summary>Input and captured results</summary><b>Max code point is disallowed at parse time</b><pre>pp test_ (/ [\u{10ffff}] /)
+pp test_ (/ [\u{110000}] /)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;(Bool)   false\n(Bool)   true\n\n(Bool)   false\n(Bool)   true\n&#x27;</pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre>&#x27;&lt;Eggex&gt;\n&#x27;</pre><small>stderr</small><pre>  pp test_ (/ [\u{110000}] /)
+  ^
+[ stdin ]:2: invalid Unicode scalar in string literal
+</pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;&lt;Eggex&gt;\n&lt;Eggex&gt;\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Setup" data-diff="same" id=case54><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-slice-range.test.sh#L243">ysh-slice-range · 12</a></span><span class="pill Setup">Setup</span><span>OSH &nbsp; D 1 / Python 1</span><span>Same output and exit</span></div><h3>There is no table to slice</h3><p>qtt is missing and mytable remains undefined. A List control accepts a one-dimensional slice and rejects a multidimensional one with 3 in both. That does not define table behavior.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d">expr.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/table.ysh#L56">table.ysh:56</a></div><details><summary>Input and captured results</summary><b>Slices with Multiple Dimensions (for TSV8?)</b><pre>qtt pretty :mytable &lt;&lt;&lt; &#x27;&#x27;&#x27;
+name  age:Int
+alice 42
+bob   31
+carol 20
+&#x27;&#x27;&#x27;
+
+var t1 = mytable[2:, :]
+= t1
+
+var t2 = mytable[:2, 3:4]
+= t2
+
+var t3 = mytable[:2, %(name age)]
+= t3
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&quot;(Str)   &#x27;TODO: Table Slicing&#x27;\n(Str)   &#x27;TODO: Table Slicing&#x27;\n&quot;</pre><div class=cols><div><b>D · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;qtt&#x27; not found (OILS-ERR-100)
+ysh-d: Undefined variable &#x27;mytable&#x27;
+</pre></div><div><b>Python · exit 1</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  qtt pretty :mytable &lt;&lt;&lt; &#x27;&#x27;&#x27;
+  ^~~
+[ stdin ]:1: Command &#x27;qtt&#x27; not found (OILS-ERR-100)
+  var t1 = mytable[2:, :]
+           ^~~~~~~
+[ stdin ]:8: fatal: Undefined variable &#x27;mytable&#x27;
+</pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case55><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-stdlib-args.test.sh#L4">ysh-stdlib-args · 0</a></span><span class="pill Design">Design</span><span>YSH &nbsp; D 127 / Python 127</span><span>Same output and exit</span></div><h3>Argument help is a shared library proposal</h3><p>Both stop at description with 127. prog is absent too. The option requires flag in place of arg. With that fixed, ordinary -v src dst parses but -h fails with 2. Help formatting belongs to the shared library.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/args.ysh#L51">args.ysh:51</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/args.ysh#L99">args.ysh:99</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/stdlib/ysh/args.ysh#L180">args.ysh:180</a></div><details><summary>Input and captured results</summary><b>Basic help message</b><pre>source $LIB_YSH/args.ysh
+
+parser (&amp;spec) {
+  description &#x27;&#x27;&#x27;
+     Reference Implementation
+  &#x27;&#x27;&#x27;
+  prog &quot;program-name&quot;
+
+  arg -v --verbose (Bool, help = &quot;Verbose&quot;)
+  arg src
+  arg dst
+}
+var argv = [&#x27;-h&#x27;, &#x27;src&#x27;, &#x27;dst&#x27;]
+
+var args = parseArgs(spec, argv)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;usage: program-name [-h] [-v] src dst\n\nReference Implementation\n\npositional arguments:\n src\n dst\n\noptions:\n -h, --help           show this help message and exit\n -v, --verbose        Verbose\n&#x27;</pre><div class=cols><div><b>D · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;description&#x27; not found (OILS-ERR-100)
+    description &#x27;&#x27;&#x27;
+    ^~~~~~~~~~~
+[ stdin ]:4: errexit PID 713: Command failed with status 127
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>    description &#x27;&#x27;&#x27;
+    ^~~~~~~~~~~
+[ stdin ]:4: Command &#x27;description&#x27; not found (OILS-ERR-100)
+[ stdin ]:4: errexit PID 722: Command failed with status 127
+</pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case56><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-tuple.test.sh#L4">ysh-tuple · 0</a></span><span class="pill Design">Design</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>The tuple parses after separating parentheses</h3><p>Both reject adjacent (( with 2. Spacing resolves the conflict, then &lt; rejects two Lists with 3. (0,0) === [0,0] succeeds. Ordering Lists is a separate language decision.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/doc/error-catalog.md#L149">error-catalog.md:149</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/expr_eval.py#L780">expr_eval.py:780</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/expr.d#L2399">expr.d:2399</a></div><details><summary>Input and captured results</summary><b>tuple literal and (( conflict</b><pre>if ((0,0) &lt; (0,1)) { echo yes }
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;yes\n&#x27;</pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  if ((0,0) &lt; (0,1)) { echo yes }
+     ^~
+[ stdin ]:1: Bash (( not allowed in YSH (no_parse_dparen, see OILS-ERR-14 for wart)
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  if ((0,0) &lt; (0,1)) { echo yes }
+     ^~
+[ stdin ]:1: Bash (( not allowed in YSH (no_parse_dparen, see OILS-ERR-14 for wart)
+</pre></div></div></details></article><article class=item data-group="Improvement" data-diff="different" id=case57><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-unicode.test.sh#L100">ysh-unicode · 4</a></span><span class="pill Improvement">Improvement</span><span>OSH &nbsp; D 0 / Python 0</span><span>Different output or exit</span></div><h3>Encoded out-of-range Unicode is rejected</h3><p>D accepts the maximum scalar and rejects the next with child status 2. Python accepts both. The last echo makes the outer status 0. Assert the two child statuses.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/lexer.d">lexer.d</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-unicode.test.sh#L100">ysh-unicode.test.sh:100</a></div><details><summary>Input and captured results</summary><b>Parsing source code - YSH source code rejects encoded string</b><pre>max=$(bash &lt;&lt;&#x27;EOF&#x27;
+echo $&#x27;\U0010ffff&#x27;
+EOF
+)
+
+too_big=$(bash &lt;&lt;&#x27;EOF&#x27;
+echo $&#x27;\U00110000&#x27;
+EOF
+)
+
+echo &quot;var x = u&#x27;&quot;$max&quot;&#x27;; = x&quot; | $SH
+echo status=$?
+
+echo &quot;var x = u&#x27;&quot;$too_big&quot;&#x27;; = x&quot; | $SH
+echo status=$?
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&quot;(Str)   &#x27;\U0010ffff&#x27;\nstatus=0\nstatus=2\n&quot;</pre><small>stderr</small><pre>  var x = u&#x27;\xf4\x90\x80\x80&#x27;; = x
+                 ^
+[ stdin ]:1: Invalid UTF-8 in Unicode literal at byte 2
+</pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&quot;(Str)   &#x27;\U0010ffff&#x27;\nstatus=0\n(Str)   b&#x27;\\yf4\\y90\\y80\\y80&#x27;\nstatus=0\n&quot;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case58><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-usage.test.sh#L68">ysh-usage · 3</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 127 / Python 127</span><span>Same output and exit</span></div><h3>The child reports a command lookup failure</h3><p>Both reject the proc’s echo in --eval-pure with 127 and OILS-ERR-102. The expected status is 1.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/core/vm.py#L436">vm.py:436</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/pure_eval_test.d">pure_eval_test.d</a></div><details><summary>Input and captured results</summary><b>ysh --eval-pure can&#x27;t run impure</b><pre>echo &gt;pure.ysh &#x27;
+proc my-proc { echo &quot;my-proc&quot; }
+func myFunc() { return (&quot;myFunc&quot;) }
+&#x27;
+
+echo &gt;impure.ysh &#x27;my-proc; echo $[myFunc()]&#x27;
+
+
+$[ENV.SH] --eval-pure pure.ysh --eval-pure impure.ysh -c &#x27;&#x27;
+
+</pre><small>Expected exit 1 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>ysh-d: Command &#x27;echo&#x27; not found in pure mode (OILS-ERR-102)
+  $[ENV.SH] --eval-pure pure.ysh --eval-pure impure.ysh -c &#x27;&#x27;
+  ^~
+[ stdin ]:9: errexit PID 773: Command failed with status 127
+</pre></div><div><b>Python · exit 127</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  proc my-proc { echo &quot;my-proc&quot; }
+                 ^~~~
+pure.ysh:2: Command &#x27;echo&#x27; not found in pure mode (OILS-ERR-102)
+pure.ysh:2: errexit PID 808: Command failed with status 127
+  $[ENV.SH] --eval-pure pure.ysh --eval-pure impure.ysh -c &#x27;&#x27;
+  ^~
+[ stdin ]:9: errexit PID 791: Command failed with status 127
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case59><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-user-feedback.test.sh#L146">ysh-user-feedback · 8</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>A duplicate tmp stops the definition</h3><p>The parameter named var now parses. Both reject the second declaration in a single procedure scope. A parameter test needs one declaration or two assignments.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/var_check.d#L25">var_check.d:25</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_parse.py#L478">cmd_parse.py:478</a></div><details><summary>Input and captured results</summary><b>var in both branches of if (Julian)</b><pre>proc scopetest(; var) {
+  if (var === 2) {
+    var tmp = &quot;hello&quot;
+    write $tmp
+  } else {
+    var tmp = &quot;world&quot;
+    write $tmp
+  }
+}
+
+scopetest (1)
+scopetest (2)
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      var tmp = &quot;world&quot;
+          ^
+[ stdin ]:6: Variable was already declared: tmp
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      var tmp = &quot;world&quot;
+          ^~~
+[ stdin ]:6: &#x27;tmp&#x27; was already declared
+</pre></div></div></details></article><article class=item data-group="Expectation" data-diff="same" id=case60><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-user-feedback.test.sh#L166">ysh-user-feedback · 9</a></span><span class="pill Expectation">Expectation</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>Top level and procedure scopes differ</h3><p>The top-level case prints name=one. The procedure repeats name in two arms and fails at definition with 2. Check each scope separately.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/var_check.d#L25">var_check.d:25</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_parse.py#L478">cmd_parse.py:478</a></div><details><summary>Input and captured results</summary><b>var in branches of case (Aidan)</b><pre>shopt -s ysh:all
+
+case (1) {
+  (1) { var name = &quot;one&quot; }
+  (2) { var name = &quot;two&quot; }
+}
+echo name=$name
+
+proc my-proc {
+  case (1) {
+    (1) { var name = &quot;one&quot; }
+    (2) { var name = &quot;two&quot; }
+  }
+}
+
+</pre><small>Expected exit 0 · expected stdout</small><pre><i>empty</i></pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre>&#x27;name=one\n&#x27;</pre><small>stderr</small><pre>      (2) { var name = &quot;two&quot; }
+                ^
+[ stdin ]:12: Variable was already declared: name
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre>&#x27;name=one\n&#x27;</pre><small>stderr</small><pre>      (2) { var name = &quot;two&quot; }
+                ^~~~
+[ stdin ]:12: &#x27;name&#x27; was already declared
+</pre></div></div></details></article><article class=item data-group="Diagnostic" data-diff="same" id=case61><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-user-feedback.test.sh#L186">ysh-user-feedback · 10</a></span><span class="pill Diagnostic">Diagnostic</span><span>YSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>The mutation error points past its target</h3><p>Both reject do-setvar while defining it. The earlier do-var alone prints the expected lines. Both report line 12, but D places the caret after the statement and Python points to x. Keep rejection and fix the diagnostic span.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/var_check.d#L36">var_check.d:36</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/cmd_parse.py#L478">cmd_parse.py:478</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a></div><details><summary>Input and captured results</summary><b>Modify for loop variable with var or setvar? (Machine Stops)</b><pre>proc do-var {
+  for x in a b {
+    echo $x
+    var x = &#x27;zz&#x27;
+    echo $x
+  }
+}
+
+proc do-setvar {
+  for x in a b {
+    echo $x
+    setvar x = &#x27;zz&#x27;
+    echo $x
+  }
+}
+
+do-var
+echo
+do-setvar
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;a\nzz\nb\nzz\n&#x27;</pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      setvar x = &#x27;zz&#x27;
+                     ^
+[ stdin ]:12: setvar could not find matching var x (OILS-ERR-10)
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>      setvar x = &#x27;zz&#x27;
+             ^
+[ stdin ]:12: setvar couldn&#x27;t find matching &#x27;var x&#x27; (OILS-ERR-10)
+</pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case62><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-var-sub.test.sh#L19">ysh-var-sub · 2</a></span><span class="pill Design">Design</span><span>OSH &nbsp; D 2 / Python 2</span><span>Same output and exit</span></div><h3>Leading-dot substitution is absent</h3><p>The OSH fixture first fails at proc. Replaying in YSH exposes the second issue. Python marks the expansion TODO and D rejects the braced parameter. Changing shell mode cannot supply this feature.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/osh/word_parse.py#L690">word_parse.py:690</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d#L10773">program.d:10773</a></div><details><summary>Input and captured results</summary><b>${.myproc builtin sub}</b><pre>proc myproc() {
+  echo &quot;$@&quot;
+}
+
+echo ${.myproc builtin sub}
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;builtin sub\n&#x27;</pre><div class=cols><div><b>D · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  proc myproc() {
+  ^
+[ stdin ]:1: proc is a YSH keyword, but this is OSH.
+</pre></div><div><b>Python · exit 2</b><br><small>stdout</small><pre><i>empty</i></pre><small>stderr</small><pre>  proc myproc() {
+  ^~~~
+[ stdin ]:1: proc is a YSH keyword, but this is OSH.
+</pre></div></div></details></article><article class=item data-group="Design" data-diff="same" id=case63><div class=meta><span class=key><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-var-sub.test.sh#L30">ysh-var-sub · 3</a></span><span class="pill Design">Design</span><span>OSH &nbsp; D 0 / Python 0</span><span>Same output and exit</span></div><h3>No automatic escaping policy is applied</h3><p>Both print raw text inside and outside shvar. D’s explicit HTML operation works separately. A rule for implicit escaping and absent policy would change the language.</p><div class=files><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/spec/ysh-var-sub.test.sh#L30">ysh-var-sub.test.sh:30</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/source/yshd/program.d">program.d</a></div><details><summary>Input and captured results</summary><b>$[x] with _ESCAPER</b><pre>shopt --set oil:upgrade
+
+x=&#x27;echo hi 2&gt;&amp;1&#x27;
+
+shvar _ESCAPER=html {
+  echo &quot;code $[x]&quot;
+}
+
+echo &quot;code $[x]&quot;
+
+</pre><small>Expected exit 0 · expected stdout</small><pre>&#x27;code echo hi 2&amp;gt;&amp;amp;1\n&#x27;</pre><div class=cols><div><b>D · exit 0</b><br><small>stdout</small><pre>&#x27;code echo hi 2&gt;&amp;1\ncode echo hi 2&gt;&amp;1\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div><div><b>Python · exit 0</b><br><small>stdout</small><pre>&#x27;code echo hi 2&gt;&amp;1\ncode echo hi 2&gt;&amp;1\n&#x27;</pre><small>stderr</small><pre><i>empty</i></pre></div></div></details></article></section><h2 id="scope">Reproduction and scope</h2>
+<p>I used the unmodified inherited harness on two clean tracked source trees, with existing x86-64 D binaries and the Python 2.7 reference. Both full runs covered 84 active fixtures, returned zero reference-only passes and recorded zero regressions against both historical checkpoints, with no timeouts. The 1,119-case checkpoint overlaps this 1,163-case suite.</p><div class=scroll><table><thead><tr><th>Build</th><th>Source and evidence</th></tr></thead><tbody><tr><td>Merged pin</td><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/grease/blob/7ed58747384b1be45fb6f26fc57985ee88bf30a2/README.md">Grease 7ed5874</a> pins <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/055efb95ebd34ef1e4a9b716f5dfbffb2dabafb8/ysh/d/README.md">Oils 055efb9</a>. The retained executable was built at 82379c8, which has the identical Git tree <code>2190295d7a31018c393194c88c96e389dc49a021</code>.</td></tr><tr><td>Newer candidate</td><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/grease/blob/4e5376393ac85d0175a154e79d644efc611e4a59/README.md">Grease 4e53763</a> pins <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/qualification/osh-and-ysh.md">Oils 5e10388</a>. The runtime digest matches the saved package receipt and prior case table. This is a separate candidate.</td></tr><tr><td>D runtime SHA-256</td><td>Merged tree &nbsp;<code>bef732d9a5ae3a6d74177acc8d4aef18e251c58862ccc64ba23bbfada27f31df</code><br>Candidate &nbsp;<code>bf6a645888e7d87bd5f280cb254c5f6d33beb0d4c781f230cc60f77c0590e4a4</code></td></tr><tr><td>Paired result SHA-256</td><td><code>2adc8e125248abf566717268cca842d73d0ecafec7bd51fcef1993673a554059</code><br>Identical on both runs. The 63 failing keys matched the <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/055efb95ebd34ef1e4a9b716f5dfbffb2dabafb8/ysh/d/qualification/active-shared-failures.tsv">original ledger</a> in order.</td></tr><tr><td>Audit procedure</td><td>Run <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/qualification/run-inherited-spec.py">run-inherited-spec.py</a> with <code>--require-reference-parity</code>. Verify the paired table by fixture, case and mode. I verified all 126 input and 174 result hashes per run. The Python 2 interpreter digest was <code>05c324ce4229c868f661ff1ba48a43084b8496ebaf3b2d1ad6c88b4b1d3b6088</code>. For the individual displays I parsed each original case with <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/test/sh_spec.py#L350">sh_spec.py:350</a> and replayed its input in a clean directory with the candidate and reference.</td></tr><tr><td>Separate OSH suite</td><td><a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/qualification/osh-and-ysh.md">Recorded candidate results</a> include 2,502 strict passes, 92 accepted alternatives, 141 failures and 25 N-I entries out of 2,760. I checked the saved table separately. I did not rerun that entire suite.</td></tr></tbody></table></div><h3>Android is a separate replacement decision</h3><p>The <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/grease/blob/4e5376393ac85d0175a154e79d644efc611e4a59/.github/workflows/phone-armv7-runtime.yml">ARMv7 phone workflow</a> and <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/grease/blob/4e5376393ac85d0175a154e79d644efc611e4a59/.github/workflows/tablet-aarch64-runtime.yml">AArch64 tablet workflow</a> still build the C++ implementation. Each needs a D runtime built for its own ABI, package and dependency verification, installation and a real run on the corresponding device. No Android D build or device execution was tested here.</p><p>Before switching Linux defaults, fix the four gaps and rerun both the inherited suites and the consumer tests. Resolve the policy questions and independently verify the package and its dependencies. Python agreement alone does not establish parity with the deployed C++ runtime. See the <a target="_blank" rel="noopener noreferrer" href="https://github.com/dilapidated-shed/oils/blob/5e10388d1c80494ec368115d864aa738f450353d/ysh/d/qualification/translation-ledger.tsv">coverage inventory</a>.</p><a href="#top">Back to summary</a></main>
+<script>
+const $=s=>document.getElementById(s),items=Array.from(document.querySelectorAll('.item'));
+function apply(){let q=$('term').value.toLowerCase().trim(),g=$('group').value,d=$('diff').value,n=0;for(const a of items){a.hidden=!((!g||a.dataset.group===g)&&(!d||a.dataset.diff===d)&&(!q||a.textContent.toLowerCase().includes(q)));if(!a.hidden)n++}$('count').textContent=n+' / 63'}
+for(const id of ['term','group','diff'])$(id).addEventListener('input',apply);
+$('clear').onclick=()=>{for(const id of ['term','group','diff'])$(id).value='';apply()};
+window.addEventListener('hashchange',()=>{const a=$(location.hash.slice(1));if(a&&a.hidden){$('clear').click();a.scrollIntoView()}})
+</script></html>

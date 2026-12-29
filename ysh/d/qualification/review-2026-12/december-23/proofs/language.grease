@@ -1,0 +1,38 @@
+#!/usr/bin/env grease
+# Pass the absolute path of this same Grease executable as the first argument.
+set -eu -o pipefail
+assert [len(ARGV) === 1]
+var interpreter = ARGV[0]
+proc my-cd (; b) {
+  cd /tmp ( ; ; b)
+}
+proc forward {
+  var i = 42
+  var block = ^(assert [i === 42])
+  my-cd (block)
+}
+forward
+echo 'PASS forwarded block sees the caller variable'
+
+var amount = 9
+var saved = null
+proc remember {
+  var amount = 41
+  setglobal saved = vm.getFrame(-1)
+}
+remember
+var original = ^(var result = amount)
+var bound = bindFrame(original, saved)
+call io->eval(bindFrame(^(setvar amount += 1), saved))
+assert [io->evalToDict(bound) === {result: 42}]
+assert [io->evalToDict(original) === {result: 9}]
+assert [dict(saved).amount === 42]
+echo 'PASS live binding and original closure'
+
+# Send literal bytes in source via stdin, avoiding a Unicode escape parser in the parent.
+/usr/bin/printf '%s%b%s\n' "var x = u'" '\0364\0217\0277\0277' "'; assert [len(x) === 4]" | "$interpreter"
+try {
+  /usr/bin/printf '%s%b%s\n' "var x = u'" '\0364\0220\0200\0200' "'; assert [len(x) === 4]" | "$interpreter"
+}
+assert [_error.code === 2]
+echo 'PASS encoded U+10FFFF accepted and U+110000 rejected'

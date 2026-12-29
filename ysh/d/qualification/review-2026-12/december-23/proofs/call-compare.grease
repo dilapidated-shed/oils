@@ -1,0 +1,4 @@
+var limit = 2
+call 3 > limit
+call 1 < limit
+echo compared

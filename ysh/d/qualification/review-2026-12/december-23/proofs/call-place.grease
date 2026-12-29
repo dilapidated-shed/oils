@@ -1,0 +1,2 @@
+call &out->setValue(42)
+echo "$out"

@@ -1,0 +1,41 @@
+#!/usr/bin/env grease
+# Arguments are Python bin/ysh, previous Grease, new Grease and a fresh results directory.
+set -eu -o pipefail
+assert [len(ARGV) === 4]
+var here = $(realpath "$(dirname "$0")")
+var reference = $(realpath "$1")
+var previous = $(realpath "$2")
+var current = $(realpath "$3")
+mkdir "$4"
+var destination = $(realpath "$4")
+cd "$destination"
+printf 'case\tengine\tstatus\tlimit_file_created\n' > results.tsv
+proc probe (name, engine, binary) {
+  var dir = "$name-$engine"
+  mkdir "$dir"
+  var status = 0
+  cd "$dir" {
+    if timeout 10 "$binary" "$here/$name.grease" >stdout 2>stderr {
+      setvar status = 0
+    } else {
+      setvar status = $?
+    }
+    var created = 'no'
+    if test -e limit { setvar created = 'yes' }
+    printf '%s\t%s\t%d\t%s\n' "$name" "$engine" "$status" "$created" >> "$destination/results.tsv"
+    if (engine !== 'previous') {
+      assert [status === 0 and created === 'no']
+      test ! -s stderr
+    }
+    if (engine === 'current') {
+      cmp stdout "$destination/$name-reference/stdout"
+      cmp stderr "$destination/$name-reference/stderr"
+    }
+  }
+}
+for name in (['call-compare', 'call-place', 'call-bitwise', 'literal-bracket']) {
+  probe "$name" reference "$reference"
+  probe "$name" previous "$previous"
+  probe "$name" current "$current"
+}
+cat results.tsv
