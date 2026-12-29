@@ -48,8 +48,15 @@ wedge-install() {
 
   # Also consider adding ggplot.
   if true; then
-    INSTALL_DEST=$install_dir Rscript -e \
-      'install.packages(c("rlang", "dplyr", "tidyr", "stringr", "RUnit", "ggplot2"), lib=Sys.getenv("INSTALL_DEST"), repos="https://cloud.r-project.org")'
+    # The cloud mirror advertised generics but returned 404 for its tarball.
+    # Resolve this prerequisite from the primary CRAN index before dplyr.
+    INSTALL_DEST=$install_dir R_LIBS_USER=$install_dir Rscript -e '
+      dest <- Sys.getenv("INSTALL_DEST")
+      install.packages("generics", lib=dest, repos="https://cran.r-project.org")
+      stopifnot("generics" %in% rownames(installed.packages(lib.loc=dest)))
+      install.packages(c("rlang", "dplyr", "tidyr", "stringr", "RUnit", "ggplot2"),
+                       lib=dest, repos="https://cloud.r-project.org")
+    '
   fi
 }
 
