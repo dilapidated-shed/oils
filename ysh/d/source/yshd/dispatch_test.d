@@ -15,6 +15,46 @@ version (unittest) {
     }
 
     unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram("f() { return -2; }; f; echo === $? !== ~==", mem);
+        assert(contents(mem.outputFile) == "=== 254 !== ~==\n");
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            shopt -s expand_aliases
+            alias say='echo say ' a='A ' b='B'
+            say say a b a
+            say "a" b
+            say a \
+                a b a
+            show() { echo "$arg"; }
+            alias call_show=show
+            arg=outer
+            arg='inner value' call_show
+            echo "$arg"
+        `, mem);
+        auto output = contents(mem.outputFile);
+        assert(output == "say echo say A B a\nsay a b\nsay A A B a\ninner value\nouter\n", output);
+        assert(!mem.aliasExpansionStack.length);
+        import yshd.expr : ParseError;
+        import std.exception : assertThrown;
+        assertThrown!ParseError(executeProgram("alias bad=';; echo wrong'\nbad", mem));
+        assert(!mem.aliasExpansionStack.length);
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        executeProgram("type -t exit break return continue {", mem);
+        assert(mem.lastStatus == 0 && contents(mem.outputFile) ==
+            "keyword\nkeyword\nkeyword\nkeyword\nkeyword\n");
+        mem.outputFile = File.tmpfile();
+        executeProgram("{ echo group; }; echo {", mem);
+        assert(contents(mem.outputFile) == "group\n{\n");
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
         executeProgram(`
             echo() { builtin echo function "$@"; }
@@ -135,6 +175,27 @@ version (unittest) {
         try { executeProgram("DPORT_ALLEXPORT_BAD=(one)", mem); }
         catch (YshError error) { rejected = error.status == 1; }
         assert(rejected);
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            set -- 'a b' '' 'c:d'
+            IFS=''
+            printf '<%s>\n' L$@R L$*R
+            IFS=:
+            printf '[%s]\n' $@ $* "$@" "$*"
+            for item in $@; do printf '(%s)\n' "$item"; done
+            set -- '' '' ''
+            printf '<%s>\n' L$@R L$*R
+            IFS=ç:
+            set -- a b
+            printf '<%s>\n' "$*" "${*}"
+        `, mem);
+        auto actual = contents(mem.outputFile);
+        assert(actual == "<La b>\n<c:dR>\n<La b>\n<c:dR>\n" ~
+            "[a b]\n[c]\n[d]\n[a b]\n[c]\n[d]\n[a b]\n[]\n[c:d]\n[a b::c:d]\n" ~
+            "(a b)\n(c)\n(d)\n<L>\n<R>\n<L>\n<R>\n<açb>\n<açb>\n", actual);
     }
 
     unittest {

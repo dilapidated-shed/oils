@@ -17,6 +17,41 @@ version (unittest) {
 
     unittest {
         auto mem = emptyEnvironment();
+        executeProgram("shopt -p -o errexit invalid nounset", mem);
+        assert(mem.lastStatus == 2);
+        mem.outputFile.rewind();
+        assert(mem.outputFile.readln() == "set +o errexit\n");
+        assert(!mem.outputFile.readln().length);
+        executeProgram("declare -i x=2+3", mem);
+        assert(mem.lastStatus == 2 && mem.getCell("x") is null);
+        executeProgram("declare +a x=invalid", mem);
+        assert(mem.lastStatus == 2 && mem.getCell("x") is null);
+        executeProgram("shopt -s ignore_flags_not_impl; declare -i x=2+3", mem);
+        assert(mem.lastStatus == 0 && mem.get("x").stringValue == "2+3");
+        executeProgram("readonly +", mem);
+        assert(mem.lastStatus == 0);
+    }
+
+    unittest {
+        import yshd.expr : ParseError;
+        auto mem = emptyEnvironment();
+        executeProgram(`
+            function array#size { echo "${#a[@]}"; }
+            a=(first second)
+            array#size
+            shopt -s strict_array strict_argv strict_parse_slice
+        `, mem);
+        mem.outputFile.rewind();
+        assert(mem.outputFile.readln() == "2\n");
+        assertThrown!FatalRuntimeError(executeProgram("empty=''; $empty", mem));
+        assertThrown!FatalRuntimeError(executeProgram(`[[ "${a[@]}" == "${a[@]}" ]]`, mem));
+        assertThrown!ParseError(executeProgram(`echo "${a[@]::}"`, mem));
+        executeProgram(`echo "${a[@]:1}"`, mem);
+        assert(mem.lastStatus == 0);
+    }
+
+    unittest {
+        auto mem = emptyEnvironment();
         mem.baseEnvironment.set("_", Value.str("inherited"));
         mem.initializeShellEnvironment();
         assert(mem.wordVariable("_") == "");

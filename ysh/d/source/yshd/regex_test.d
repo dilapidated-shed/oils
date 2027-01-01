@@ -7,6 +7,23 @@ version (unittest) {
     import yshd.value : Value, YshError, ValueKind;
 
     unittest {
+        import std.exception : assertThrown;
+        import yshd.expr : ParseError;
+        auto output = File.tmpfile();
+        auto mem = new Memory(output, File.tmpfile());
+        executeProgram("[[ { =~ \"{\" ]] && echo brace\n" ~
+            "[[ '<&>' =~ (<&>) ]] && echo group\n" ~
+            "[[ xyz =~ (x)(yz) ]]\n" ~
+            "echo ${BASH_REMATCH[0]} ${BASH_REMATCH[1]-none} ${BASH_REMATCH[-1]}\n", mem);
+        output.rewind();
+        assert(output.readln() == "brace\n");
+        assert(output.readln() == "group\n");
+        assert(output.readln() == "xyz x yz\n");
+        assertThrown!ParseError(parseProgram("[[ '&' =~ & ]]"));
+        assertThrown!ParseError(parseProgram("[[ '<>' =~ <> ]]"));
+    }
+
+    unittest {
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         executeProgram(`
             var part = 'ab'

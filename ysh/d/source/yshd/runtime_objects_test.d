@@ -64,8 +64,8 @@ version (unittest) {
         auto mem = new Memory(output, File.tmpfile());
         executeProgram(`
             declare -A table=([name]='somebody' [age]=40)
-            table[name]+=else
-            echo ${table[name]} ${table[age]}
+            table['name']+=else
+            echo ${table['name']} ${table['age']}
             array=(one 'two words')
             array[4]=last
             append final (array)

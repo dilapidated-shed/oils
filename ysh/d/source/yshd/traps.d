@@ -23,6 +23,10 @@ private __gshared sig_atomic_t pendingCount;
 private __gshared sig_atomic_t lastSignal;
 private __gshared sig_atomic_t pendingOverflow;
 
+// Let a builtin report EFBIG. A caught disposition resets on exec, so
+// external commands still receive the kernel's default SIGXFSZ action.
+private extern(C) void fileSizeExceeded(int number) nothrow @nogc {}
+
 private extern(C) void recordSignal(int number) nothrow @nogc {
     lastSignal = number;
     auto count = pendingCount;
@@ -140,6 +144,12 @@ class TrapState {
         sigaction_t previous;
         if (sigaction(SIGINT, null, &previous) == 0 && previous.sa_handler != SIG_IGN)
             install(SIGINT, false);
+        if (sigaction(SIGXFSZ, null, &previous) == 0 && previous.sa_handler == SIG_DFL) {
+            sigaction_t action;
+            sigemptyset(&action.sa_mask);
+            action.sa_handler = &fileSizeExceeded;
+            if (sigaction(SIGXFSZ, &action, null) == 0) originalActions[SIGXFSZ] = previous;
+        }
     }
 
     void restore() {

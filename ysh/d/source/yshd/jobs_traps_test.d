@@ -22,6 +22,45 @@ version (Posix) version (unittest) {
         import std.exception : assertThrown;
         import yshd.value : UsageError;
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        mem.jobs.add([100], 100, true, ["visible"]);
+        mem.jobs.add([200], 200, false, ["internal"]);
+        mem.jobs = mem.jobs.forSubprogram();
+        assert(mem.jobs.jobsBuiltin(["-p"], mem) == 0);
+        assert(contents(mem.outputFile) == "100\n");
+        assert(mem.jobs.waitBuiltin(["%1"], mem) == 127);
+        assertThrown!UsageError(mem.jobs.signalTarget("%1"));
+    }
+
+    unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram(`trap 'echo debug' DEBUG
+            (echo subshell)
+            (( value = 1 ))
+            case foo in foo) echo branch ;; esac
+        `, mem);
+        auto output = contents(mem.outputFile);
+        assert(output == "subshell\ndebug\ndebug\ndebug\nbranch\n", output);
+    }
+
+    unittest {
+        import yshd.jobs : JobTable, ChildState;
+        auto table = new JobTable();
+        auto first = table.add([100], 100, true, ["first"]);
+        assert(table.signalTarget("%-") == 100);
+        first.states[0] = ChildState.stopped;
+        auto second = table.add([200], 200, true, ["second"]);
+        table.add([300], 300, true, ["third"]);
+        assert(table.signalTarget("%+") == 100);
+        assert(table.signalTarget("%-") == 300);
+        second.states[0] = ChildState.stopped;
+        assert(table.signalTarget("%+") == 200);
+        assert(table.signalTarget("%-") == 100);
+    }
+
+    unittest {
+        import std.exception : assertThrown;
+        import yshd.value : UsageError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
         foreach (spec; ["%", "%%", "%+", "%-", "%1", "%nonexistent", "%99999999999999999"])
             assert(mem.jobs.waitBuiltin([spec], mem) == 127, spec);
         assertThrown!UsageError(mem.jobs.waitBuiltin(["not-a-pid"], mem));

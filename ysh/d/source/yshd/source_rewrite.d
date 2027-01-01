@@ -28,20 +28,26 @@ package final class SourceRewrite {
     private struct Edit {
         size_t start, end;
         string text;
+        // A redirect can rewind PrintUntil. The bytes after the last
+        // operator are not printed until the next visit, so an environment
+        // quote at this position comes before them.
+        string deferred;
+    }
+
+    private struct Mask {
+        string source;
+        size_t start;
     }
 
     private string original;
     private Edit[] edits;
+    private Mask[] masks;
     private bool clipToCursor;
     private size_t[] visits;
 
     this(string original, bool clipToCursor = false) {
         this.original = original;
         this.clipToCursor = clipToCursor;
-    }
-
-    bool isOriginal(string source) const {
-        return source.ptr == original.ptr && source.length == original.length;
     }
 
     void reach(string source, size_t end) {
@@ -64,24 +70,61 @@ package final class SourceRewrite {
         visits[i] = position;
     }
 
+    private size_t precedingCursor(size_t start) const {
+        foreach_reverse (position; visits) {
+            if (position <= start) return position;
+        }
+        return 0;
+    }
+
+    // Redirect removal pads out the operator and operand. Parse the
+    // resulting command words but edit only the corresponding input bytes.
+    void pushMask(string masked, string source, size_t start) {
+        if (start > source.length || masked.length > source.length - start)
+            throw new ParseError("Source rewrite lost the masked command range");
+        masks ~= Mask(masked, originalOffset(source, start));
+    }
+
+    void popMask() { masks = masks[0 .. $ - 1]; }
+
+    size_t cursorThrough(string source, size_t end) {
+        auto start = originalOffset(source, 0);
+        auto at = precedingCursor(originalOffset(source, end));
+        return at < start ? 0 : at - start;
+    }
+
+    void ordinaryRedirects(string source, size_t first, size_t last, size_t at) {
+        if (at > first) {
+            auto split = last < at ? last : at;
+            auto position = originalOffset(source, at);
+            edits ~= Edit(position, position, source[first .. split], source[split .. at]);
+        }
+        reach(source, last > at ? last : at);
+    }
+
+    // for_iter.Args writes its replacement before SkipUntil(do), dropping
+    // any unvisited bytes (including a previous command separator).
+    void implicitLoop(string source, size_t start, size_t end, string name) {
+        auto at = precedingCursor(originalOffset(source, start));
+        replace(original, at, originalOffset(source, end), "for " ~ name ~ " in @ARGV {");
+    }
+
     // _DoSimple writes the opening RHS quote before printing the bytes
     // leading up to the environment binding (even a preceding semicolon).
     private void writeBefore(string word, string text) {
         if (!text.length) return;
-        auto start = originalOffset(word, 0);
-        size_t at;
-        foreach_reverse (position; visits) {
-            if (position <= start) {
-                at = position;
-                break;
-            }
-        }
+        auto at = precedingCursor(originalOffset(word, 0));
         if (edits.length && edits[$ - 1].start == at && edits[$ - 1].end == at)
             edits[$ - 1].text ~= text;
         else edits ~= Edit(at, at, text);
     }
 
     private size_t originalOffset(string source, size_t index) {
+        if (index <= source.length) foreach_reverse (mask; masks) {
+            if (source.ptr >= mask.source.ptr &&
+                    source.ptr + source.length <= mask.source.ptr + mask.source.length)
+                return mask.start + cast(size_t)(source.ptr - mask.source.ptr) + index;
+        }
         if (index > source.length || source.ptr < original.ptr ||
                 source.ptr + source.length > original.ptr + original.length)
             throw new ParseError("Source rewrite lost the original byte range");
@@ -136,6 +179,7 @@ package final class SourceRewrite {
                 replacement = replacement[0 .. $ - suffix.length];
             }
             output.put(replacement);
+            if (!clipToCursor || edit.end < end) output.put(edit.deferred);
             start = edit.end < end ? edit.end : end;
         }
         output.put(original[start .. end]);
@@ -459,8 +503,19 @@ unittest {
     assert(rewriteShellSource("cat <<-A <<B\n\t\\\nA\n$@\\\nB\n", osh) ==
         "cat <<< \"\"\"\"\"\"\n<<< \"\"\"\n\t\\\nA\n$[join(ARGV)]\"\"\"\n");
     assertThrown!ParseError(rewriteShellSource("A=one cat <<A <<B\nfirst\nA\nunfinished\n", osh));
-    assertThrown!ParseError(rewriteShellSource("cat <<A >out <<B\nfirst\nA\nsecond\nB\n", osh));
-    assertThrown!ParseError(rewriteShellSource("echo earlier\ncat <<EOF >out\nfoo\nEOF\n", osh));
+    assert(rewriteShellSource("cat <<A >out <<B\nfirst\nA\nsecond\nB\n", osh) ==
+        "cat <<< \"\"\" >out <<B\nfirst\n\"\"\"\n>out <<< \"\"\"\nfirst\nA\nsecond\n\"\"\"\n");
+    assert(rewriteShellSource("echo earlier\ncat <<EOF >out\nfoo\nEOF\n", osh) ==
+        "echo earlier\ncat <<< \"\"\" >out\nfoo\n\"\"\"\n>out\nfoo\nEOF\n");
+    assert(rewriteShellSource("echo earlier\nfor name; do echo \"$name\"; done\n", osh) ==
+        "echo earlierfor name in @ARGV { echo $name; }\n");
+    assert(rewriteShellSource("echo >out \"$@\" plain 2>err last\n", osh) ==
+        "echo >out @ARGV plain 2>err last>out \"$@\" plain 2>err last\n");
+    assert(rewriteShellSource("cat <<E >out\nfoo\nE\nA=two echo hi\n", osh) ==
+        "cat <<< \"\"\" >out\nfoo\n\"\"\"\n'>out\nfoo\nE\nA=two' echo hi\n");
+    assert(rewriteShellSource("f() { echo \"$@\"; } >out\n", osh) ==
+        "proc f f() { echo \"$@\"; } >out\n");
+    assertThrown!ParseError(rewriteShellSource("cat <<EOF >out\nunfinished\n", osh));
 
     auto ysh = new ShellOptions(true);
     assert(rewriteShellSource("try { echo \"$@\" }; echo $\"$@\"\n", ysh) ==

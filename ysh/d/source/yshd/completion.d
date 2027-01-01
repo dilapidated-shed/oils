@@ -103,8 +103,9 @@ final class CompletionSpec {
     CompletionOptions options;
     CompletionAction[] actions;
     YshProc callback;
-    string wordSource, prefix, suffix, filter;
-    bool hasWords, hasFilter, externalAction;
+    string wordSource, prefix, suffix, filter, commandAction;
+    bool hasWords, hasFilter, hasCommand;
+    string[] registration;
 
     this() { options = new CompletionOptions; }
 
@@ -112,7 +113,7 @@ final class CompletionSpec {
         options.print(output);
         output.write("  actions: ");
         if (callback !is null) output.write("[ShellFuncAction ", callback.name, "] ");
-        if (externalAction) output.write("???CompletionAction ");
+        if (hasCommand) output.write("[CommandAction ", commandAction, "] ");
         foreach (action; actions) output.write(completionActionDescription(action));
         if (hasWords) output.write("DynamicWordsAction ");
         output.writeln();
@@ -126,6 +127,59 @@ final class CompletionSpec {
         // The reference's diagnostic prints the configured prefix on both lines.
         output.writeln("  suffix: ", prefix);
     }
+}
+
+// Keep the no-argument diagnostic separate from the reusable registrations
+// requested by complete -p. Each name may subsequently have been rebound.
+int listCompletionSpecs(Memory mem, string[] names) {
+    import yshd.trace : encodedArgv, maybeShellQuote;
+    if (names.length && names[0] == "--") names = names[1 .. $];
+    if (!names.length) {
+        names = mem.completionSpecs.keys;
+        sort(names);
+    }
+    int status;
+    foreach (name; names) {
+        auto spec = mem.completionSpecs.get(name, null);
+        if (spec is null) {
+            mem.errorFile.writeln("complete: ", name, ": no completion specification");
+            status = 1;
+            continue;
+        }
+        auto selector = name == "__fallback" ? "-D" : name == "__first" ? "-E" :
+            (name.startsWith("-") || name.startsWith("+") ? "-- " : "") ~ maybeShellQuote(name);
+        mem.outputFile.writeln("complete ", encodedArgv(spec.registration), " ", selector);
+    }
+    return status;
+}
+
+// -C supplies a command name, unlike -F which mutates COMPREPLY in this
+// interpreter. Capture newline-delimited results in a child. Neither the
+// registered name nor any bytes typed at the prompt become shell source.
+string[] completionCommandWords(string action, string command, string prefix, string previous,
+        CompletionRequest request, Memory mem) {
+    import yshd.process : captureSource;
+    import yshd.program : executeProgram;
+    import yshd.value : Value, YshDict;
+    auto capture = captureSource(`"$1" "$2" "$3" "$4"`, mem, (string source, Memory child) {
+        child.shellArguments = [action, command, prefix, previous];
+        auto point = Value.str(to!string(request.end));
+        auto line = Value.str(request.line);
+        child.setShellVar("COMP_LINE", line, true);
+        child.setShellVar("COMP_POINT", point, true);
+        if (child.options.get("env_obj")) {
+            auto bindings = new YshDict;
+            bindings.set("COMP_LINE", line);
+            bindings.set("COMP_POINT", point);
+            child.pushEnvironment(bindings);
+        }
+        executeProgram(source, child);
+        return child.lastStatus;
+    });
+    auto output = capture.stdoutText;
+    if (!output.length) return [];
+    if (output[$ - 1] == '\n') output = output[0 .. $ - 1];
+    return output.split("\n");
 }
 
 private string completionActionDescription(CompletionAction action) {
@@ -218,9 +272,11 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
         ++i;
         string argument(char ch) {
             if (i == args.length) throw new UsageError("complete: expected argument to -" ~ ch);
+            spec.registration ~= args[i];
             return args[i++];
         }
         foreach (char ch; flag[1 .. $]) {
+            if (ch != 'D' && ch != 'E') spec.registration ~= flag[0 .. 1] ~ ch;
             switch (ch) {
             case 'D': fallback = true; break;
             case 'E': first = true; break;
@@ -228,7 +284,7 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
             case 'P': spec.prefix = argument(ch); break;
             case 'S': spec.suffix = argument(ch); break;
             case 'X': spec.filter = argument(ch); spec.hasFilter = true; break;
-            case 'C': argument(ch); spec.externalAction = true; break;
+            case 'C': spec.commandAction = argument(ch); spec.hasCommand = true; break;
             case 'F': spec.callback = findCompletionFunction(argument(ch), mem, "complete"); break;
             case 'o': spec.options.set(argument(ch), flag[0] == '-', "complete"); break;
             case 'A': spec.actions ~= namedCompletionAction(argument(ch), "complete"); break;
@@ -250,7 +306,7 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
     if (fallback) commands ~= "__fallback";
     if (first) commands ~= "__first";
     if (!commands.length) throw new UsageError("complete: expected one or more commands");
-    if (!spec.actions.length && !spec.hasWords && spec.callback is null && !spec.externalAction &&
+    if (!spec.actions.length && !spec.hasWords && spec.callback is null && !spec.hasCommand &&
             !spec.options.defaultFiles && !spec.options.fallbackDirectories)
         throw new UsageError("complete: no actions defined in completion");
     return spec;
@@ -370,6 +426,74 @@ CompletionCandidate[] completionCommands(string prefix, Memory mem) {
         }
     }
     return matching;
+}
+
+version (Posix) unittest {
+    import yshd.program : completeInteractiveLine, executeProgram;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram(`
+        my_test_var=42
+        complete -W 'mycommand' -E
+        complete -W 'alpha' mycommand
+    `, mem);
+    // core/completion_test.py:RootCompleterTest. The cursor can be in the
+    // middle of a physical line. No closing delimiter or space is implied.
+    foreach (line; ["echo $my_test", "echo _${my_test", "echo ${u:-$my_test",
+            "echo \"$my_test", "echo \"${#my_test", "echo \"${u:-$my_test",
+            "echo \"$((PWD +my_test", "echo \"$(( $my_test", "echo > $my_test"]) {
+        assert(completeInteractiveLine(line ~ "later", line.length, mem) == [line ~ "_var"], line);
+    }
+    foreach (line; ["echo '$my_test", "echo \\$my_test", "echo \"\\$my_test",
+            "echo '$(mycomm", "echo # $my_test", "echo $$my_test"])
+        assert(!completeInteractiveLine(line, line.length, mem).length, line);
+    foreach (opening; ["echo $(", "echo `", "echo \"$("]) {
+        auto line = opening ~ "mycomm";
+        assert(completeInteractiveLine(line, line.length, mem) == [opening ~ "mycommand "], line);
+        line = opening ~ "mycommand a";
+        assert(completeInteractiveLine(line, line.length, mem) == [line ~ "lpha "], line);
+    }
+    output.rewind();
+    assert(output.readln() == "");
+}
+
+version (Posix) unittest {
+    import yshd.program : executeProgram;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram(`
+        state=before
+        suggest() { state=after; echo foo; echo bar; }
+        describe() { printf '%s|%s|%s|%s|%s' "$1" "$2" "$3" "$COMP_LINE" "$COMP_POINT"; }
+        compgen -C suggest b
+        echo "$state"
+        compgen -C describe 'a; echo bad'
+        complete -C describe pick
+        compexport -c 'pick red gr'
+        complete -W 'one two' pick other
+        complete -o nospace -W 'three four' other
+        complete -p pick other
+        complete -p unknown
+    `, mem);
+    assert(mem.lastStatus == 1);
+    output.rewind();
+    assert(output.readln() == "foo\n");
+    assert(output.readln() == "bar\n");
+    assert(output.readln() == "before\n");
+    assert(output.readln() == "compgen|a; echo bad|||0\n");
+    assert(output.readln() == "\"pick red pick|gr|red|pick red gr|11 \"\n");
+    auto first = output.readln();
+    auto second = output.readln();
+    assert(first == "complete -W 'one two' pick\n");
+    assert(second == "complete -o nospace -W 'three four' other\n");
+    assert(output.readln() == "");
+    auto replay = File.tmpfile();
+    auto fresh = new Memory(replay, File.tmpfile());
+    executeProgram(first ~ second ~ "compexport -c 'pick t'\ncompexport -c 'other f'\n", fresh);
+    replay.rewind();
+    assert(replay.readln() == "\"pick two \"\n");
+    assert(replay.readln() == "\"other four\"\n");
+    assert(replay.readln() == "");
 }
 
 version (Posix) unittest {

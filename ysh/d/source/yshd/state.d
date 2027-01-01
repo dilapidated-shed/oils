@@ -665,8 +665,8 @@ class Memory {
             if (ifs !is null) {
                 if (ifs.value.kind != ValueKind.stringValue)
                     throw new FatalRuntimeError("IFS should be a string");
-                auto text = ifs.value.stringValue;
-                separator = text.length ? text[0 .. 1] : "";
+                import yshd.split : firstShellCharacter;
+                separator = firstShellCharacter(ifs.value.stringValue);
             }
             return shellArguments.join(separator);
         case '-':
@@ -694,7 +694,11 @@ class Memory {
 
     // Suppress recursive re-expansion while reparsing an alias's source.
     // This permits the ordinary `alias echo='echo prefix'` pattern.
-    string[] aliasExpansionStack;
+    struct ActiveAlias {
+        string name;
+        size_t position;
+    }
+    ActiveAlias[] aliasExpansionStack;
     // builtin/pure_osh.py:GetOptsState belongs to the interpreter, not a
     // variable or positional frame. Assigning OPTIND does not reset it.
     size_t getoptsFlagPosition = 1;
@@ -888,9 +892,10 @@ class Memory {
         builtins.cells["__builtins__"] = new Cell(builtinObject);
     }
 
-    void initializeArguments(string argumentZero, string[] arguments) {
+    void initializeArguments(string argumentZero, string[] arguments, bool initYshGlobals = true) {
         this.argumentZero = argumentZero;
         shellArguments = arguments;
+        if (!initYshGlobals) return;
         Value[] values;
         foreach (argument; arguments) {
             values ~= Value.str(argument);
@@ -1506,6 +1511,8 @@ class Memory {
         }
         bool nameRef = flag == NameRefFlag.set ||
             (flag == NameRefFlag.unchanged && cell.nameRef);
+        // typeset +r clears the attribute before the accompanying assignment.
+        if (readOnly == '+') cell.readOnly = false;
         if (value !is null) assignShellCell(name, cell, *value, nameRef);
         else if (nameRef && !cell.shellUndefined && cell.value.kind != ValueKind.stringValue)
             throw new FatalRuntimeError("nameref must be a string");

@@ -3,7 +3,7 @@ module yshd.trace;
 import std.array : replicate;
 import std.conv : to;
 import std.stdio : File;
-import std.string : join;
+import std.string : indexOf, join;
 import yshd.state : Memory;
 import yshd.value : Value, ValueKind, YshError;
 import yshd.options : ShellOptions;
@@ -162,6 +162,28 @@ class TraceState {
             emit("+", encodedArgv(argv) ~ "\n", mem);
     }
 
+    /// core/dev.py:OnAssignBuiltin quotes the value, preserving NAME= and
+    /// NAME+= as syntax. A name without a value still gets a trailing '='.
+    void assignmentBuiltin(string command, string[] words, Memory mem, string[size_t] initializers = null) {
+        if (!legacy(mem)) return;
+        string[] fields = [command];
+        bool options = true;
+        foreach (index, word; words) {
+            if (options && word.length && (word[0] == '-' || word[0] == '+')) {
+                fields ~= word;
+                if (word == "--") options = false;
+                continue;
+            }
+            options = false;
+            if (auto item = index in initializers) fields ~= *item;
+            else {
+                auto equals = word.indexOf('=');
+                fields ~= equals < 0 ? word ~ "=" : word[0 .. equals + 1] ~ maybeShellQuote(word[equals + 1 .. $]);
+            }
+        }
+        emit("+", fields.join(" ") ~ "\n", mem);
+    }
+
     void builtin(string[] argv, Memory mem) {
         if (!argv.length || argv[0] == "eval" || argv[0] == "source" || argv[0] == "." ||
                 argv[0] == "use" || argv[0] == "wait" || argv[0] == "exit") return;
@@ -232,6 +254,19 @@ class TraceState {
         import yshd.pretty : prettyValue;
         auto text = value.kind == ValueKind.stringValue ? maybeShellQuote(value.stringValue) : prettyValue(value);
         emit("+", name ~ operation ~ text ~ "\n", mem);
+    }
+
+    static string initializerText(Items)(string name, bool append, Items items) {
+        string[] fields;
+        foreach (item; items) {
+            auto key = item.keyed ? "[" ~ maybeShellQuote(item.key) ~ (item.append ? "]+=" : "]=") : "";
+            fields ~= key ~ maybeShellQuote(item.value);
+        }
+        return name ~ (append ? "+=(" : "=(") ~ fields.join(" ") ~ ")";
+    }
+
+    void initializer(Items)(string name, bool append, Items items, Memory mem, string prefix = "") {
+        if (legacy(mem)) emit("+", prefix ~ initializerText(name, append, items) ~ "\n", mem);
     }
 }
 

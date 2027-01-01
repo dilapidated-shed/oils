@@ -22,13 +22,14 @@ private struct SourceToken {
     string bytes;
 }
 
+private enum SpanMode { command, expression, document, arithmetic, conditional, regex }
+
 private struct SourceSpan {
     size_t start;
     size_t end;
     BraceWordPart[] parts;
     string kind;
-    bool expression;
-    bool document;
+    SpanMode mode;
     bool quoted;
     bool stripTabs;
     string documentBody;
@@ -119,7 +120,7 @@ package final class SourceTokenTape {
         maskedSources_ = maskedSources_[0 .. $ - 1];
     }
 
-    void word(string spelling, BraceWordPart[] parts) {
+    void word(string spelling, BraceWordPart[] parts, SpanMode mode = SpanMode.command) {
         auto original = originalBytes(spelling);
         if (!original.length || !parts.length) return;
         auto start = offset(original);
@@ -131,7 +132,25 @@ package final class SourceTokenTape {
                 part.source = originalBytes(part.source);
             }
         }
-        spans_ ~= SourceSpan(start, start + original.length, parts);
+        spans_ ~= SourceSpan(start, start + original.length, parts, null, mode);
+    }
+
+    void conditionalWord(string spelling, BraceWordPart[] parts, bool regex) {
+        word(spelling, parts, regex ? SpanMode.regex : SpanMode.conditional);
+    }
+
+    // The parser has already checked the header (including empty clauses)
+    // or command. In ReadForExpression both closing bytes are arithmetic.
+    // ReadDParen switches to ShCommand before reading the final byte.
+    void arithmeticCommand(string bytes, bool forHeader) {
+        auto original = originalBytes(bytes);
+        if (original.length < 4 || original != bytes) unsupported(0);
+        auto start = offset(original);
+        token(bytes[0 .. 2], "Op_DLeftParen");
+        if (original.length > 4)
+            spans_ ~= SourceSpan(start + 2, start + original.length - 2, null, null, SpanMode.arithmetic);
+        token(bytes[$ - 2 .. $ - 1], "Arith_RParen");
+        token(bytes[$ - 1 .. $], forHeader ? "Arith_RParen" : "Op_DRightParen");
     }
 
     void token(string spelling, string kind) {
@@ -156,7 +175,7 @@ package final class SourceTokenTape {
             while (end < source_.length && " \t\r".indexOf(source_[end]) >= 0) ++end;
             if (end < source_.length && source_[end] == '\n') ++end;
         }
-        spans_ ~= SourceSpan(start, end, null, null, false, true, quoted, stripTabs, body);
+        spans_ ~= SourceSpan(start, end, null, null, SpanMode.document, quoted, stripTabs, body);
     }
 
     private void unsupported(size_t offset) {
@@ -235,10 +254,17 @@ package final class SourceTokenTape {
     // Translate the byte spans of literal shell word parts. Adjacent D name
     // and numeric parts can be one Grease Lit_Chars token. Punctuation and
     // assignment introducers have explicit IDs in ShCommand mode.
-    private void literal(ref SourceToken[] output, string bytes) {
+    private void literal(ref SourceToken[] output, string bytes, SpanMode mode) {
+        import yshd.syntax_tree : conditionalLiteralId;
         while (bytes.length) {
             size_t size = 1;
             string kind;
+            if (mode == SpanMode.conditional || mode == SpanMode.regex) {
+                kind = conditionalLiteralId(bytes, mode == SpanMode.regex, size);
+                emit(output, kind, bytes[0 .. size]);
+                bytes = bytes[size .. $];
+                continue;
+            }
             auto ch = bytes[0];
             if (literalByte(ch)) {
                 while (size < bytes.length && literalByte(bytes[size])) ++size;
@@ -328,7 +354,7 @@ package final class SourceTokenTape {
         size_t start = keyword.length;
         while (start < original.length && (original[start] == ' ' || original[start] == '\t')) ++start;
         if (start != original.length)
-            spans_ ~= SourceSpan(offset(original) + start, offset(original) + original.length, null, null, true);
+            spans_ ~= SourceSpan(offset(original) + start, offset(original) + original.length, null, null, SpanMode.expression);
         // ExprCommand reads its terminator in expression mode. When that
         // terminator is EOF the outer command lexer reads it again.
         if (offset(original) + original.length == source_.length) {
@@ -341,7 +367,7 @@ package final class SourceTokenTape {
         auto original = originalBytes(bytes);
         if (!original.length || original != bytes) unsupported(0);
         const start = offset(original);
-        spans_ ~= SourceSpan(start, start + original.length, null, null, true);
+        spans_ ~= SourceSpan(start, start + original.length, null, null, SpanMode.expression);
     }
 
     private void expressionTrivia(ref SourceToken[] output, string bytes) {
@@ -646,7 +672,7 @@ package final class SourceTokenTape {
 
     // The evaluator may treat a subscript as an associative key. Inspection
     // uses the arithmetic grammar regardless of the array's runtime type.
-    private void arithmetic(ref SourceToken[] output, string bytes, bool slice = false) {
+    private void arithmetic(ref SourceToken[] output, string bytes, bool slice = false, bool parsed = false) {
         import yshd.arith : arithmeticSpans, arithmeticLiteralId, parseShellArithmetic, parseShellArithmeticSlice;
         const first = output.length;
         arithmeticSpans(bytes, (string id, string word) {
@@ -673,6 +699,7 @@ package final class SourceTokenTape {
                 word = word[size .. $];
             }
         });
+        if (parsed) return;
         if (options_ !is null && options_.get("no_parse_sh_arith")) {
             foreach (token; output[first .. $]) {
                 if (token.kind.startsWith("Ignored_")) continue;
@@ -1087,7 +1114,7 @@ package final class SourceTokenTape {
             auto past = start + part.source.length;
             if (start < cursor || past > word.end) unsupported(cursor);
             if (start != cursor) {
-                literal(output, source_[literalStart .. cursor]);
+                literal(output, source_[literalStart .. cursor], word.mode);
                 while (cursor < start && source_[cursor .. start].startsWith("\\\n")) {
                     emit(output, "Ignored_LineCont", source_[cursor .. cursor + 2]);
                     cursor += 2;
@@ -1098,14 +1125,15 @@ package final class SourceTokenTape {
             switch (part.token.kind) {
             case TokenKind.name:
                 if (part.source == "✱") {
-                    literal(output, source_[literalStart .. start]);
+                    literal(output, source_[literalStart .. start], word.mode);
                     emit(output, "Lit_PathStar", part.source);
                     literalStart = past;
                 }
                 break;
             case TokenKind.stringValue: case TokenKind.doubleQuoted: case TokenKind.charValue:
             case TokenKind.dollar:
-                literal(output, source_[literalStart .. start]);
+                if (word.mode == SpanMode.regex && part.source == "$") break;
+                literal(output, source_[literalStart .. start], word.mode);
                 if (part.token.kind == TokenKind.stringValue ||
                         part.token.kind == TokenKind.doubleQuoted || part.source.startsWith("$\"")) {
                     if (quoteToken == size_t.max) quoteToken = output.length;
@@ -1125,29 +1153,29 @@ package final class SourceTokenTape {
                 literalStart = past;
                 break;
             case TokenKind.processSubIn: case TokenKind.processSubOut:
-                literal(output, source_[literalStart .. start]);
+                literal(output, source_[literalStart .. start], word.mode);
                 if (commandSub(output, part.source) != part.source.length) unsupported(start);
                 literalStart = past;
                 break;
             case TokenKind.extendedGlobOpen:
-                literal(output, source_[literalStart .. start]);
+                literal(output, source_[literalStart .. start], word.mode);
                 if (extendedGlob(output, part.source) != part.source.length) unsupported(start);
                 literalStart = past;
                 break;
             case TokenKind.backtickSubstitution:
-                literal(output, source_[literalStart .. start]);
+                literal(output, source_[literalStart .. start], word.mode);
                 if (backtick(output, part.source) != part.source.length) unsupported(start);
                 literalStart = past;
                 break;
             case TokenKind.at:
                 if (part.source.startsWith("@(")) {
-                    literal(output, source_[literalStart .. start]);
+                    literal(output, source_[literalStart .. start], word.mode);
                     if (commandSub(output, part.source) != part.source.length) unsupported(start);
                     literalStart = past;
                     break;
                 }
                 if (part.source.startsWith("@[")) {
-                    literal(output, source_[literalStart .. start]);
+                    literal(output, source_[literalStart .. start], word.mode);
                     expressionSub(output, part.source, false);
                     literalStart = past;
                     break;
@@ -1159,7 +1187,7 @@ package final class SourceTokenTape {
             }
             cursor = past;
         }
-        literal(output, source_[literalStart .. cursor]);
+        literal(output, source_[literalStart .. cursor], word.mode);
         while (cursor < word.end && source_[cursor .. word.end].startsWith("\\\n")) {
             emit(output, "Ignored_LineCont", source_[cursor .. cursor + 2]);
             cursor += 2;
@@ -1192,12 +1220,13 @@ package final class SourceTokenTape {
         foreach (span; spans_) {
             if (span.start < cursor) unsupported(span.start);
             gap(tokens, source_[cursor .. span.start], state);
-            if (span.document) renderDocument(tokens, span);
-            else if (span.expression) expression(tokens, source_[span.start .. span.end]);
+            if (span.mode == SpanMode.document) renderDocument(tokens, span);
+            else if (span.mode == SpanMode.expression) expression(tokens, source_[span.start .. span.end]);
+            else if (span.mode == SpanMode.arithmetic) arithmetic(tokens, source_[span.start .. span.end], false, true);
             else if (span.kind.length) emit(tokens, span.kind, source_[span.start .. span.end]);
             else renderWord(tokens, span);
             cursor = span.end;
-            state = span.document ? GapState.lineStart : GapState.afterWord;
+            state = span.mode == SpanMode.document ? GapState.lineStart : GapState.afterWord;
         }
         gap(tokens, source_[cursor .. $], state);
         if (state == GapState.operand) unsupported(source_.length);
@@ -1359,7 +1388,15 @@ unittest {
     assert(legacy.count("KW_Do ") == 1 && legacy.count("KW_Done") == 1 && legacy.count("VSub_DollarName") == 1);
     assert(tokens("for i in (1 ..= 3) { echo $i }").count("Expr_DDotEqual") == 1);
     assertThrown!ParseError(tokens("for i in (xs) { echo $i }", osh));
-    assertThrown!ParseError(tokens("for ((i=0;i<3;i++)); do echo $i; done", osh));
+    auto arithmetic = tokens("for ((i=0;i<3;i++)); do (( sum += i )); done", osh);
+    assert(arithmetic.count("Arith_Semi") == 2 && arithmetic.count("Arith_RParen") == 3);
+    assert(arithmetic.count("Op_DRightParen") == 1 && arithmetic.count("Op_DLeftParen") == 2);
+    assertThrown!ParseError(tokens("for ((i=0;i<3)); do echo $i; done", osh));
+    auto initializer = tokens("x=() x+=(one \"two words\")", osh);
+    assert(initializer.count("Right_Initializer") == 2 && initializer.count("Lit_VarLike") == 2);
+    auto test = tokens("[[ ! ( -n \"$x\" && $x =~ (one|two) ) ]]", osh);
+    assert(test.count("BoolUnary_n") == 1 && test.count("Right_BashRegexGroup") == 1);
+    assertThrown!ParseError(tokens("[[ -n $x ]]"));
     assertThrown!ParseError(tokens("echo prior\nproc x:y { echo invalid }"));
     assertThrown!ParseError(tokens("for i,x in (xs) { echo $i }"));
     assertThrown!ParseError(tokens("func f() { return ((2)) }"));

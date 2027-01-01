@@ -139,6 +139,24 @@ version (unittest) {
     }
 
     unittest {
+        // Interactive and batch shells expose a failed builtin write as
+        // status 1. The underlying kernel limit must still truncate the file.
+        isolated({
+            import std.array : replicate;
+            import yshd.program : executeProgram;
+            signal(SIGXFSZ, SIG_DFL);
+            auto output = File.tmpfile();
+            auto mem = new Memory(File.tmpfile(), output, File.tmpfile());
+            mem.traps.initializeMain();
+            scope (exit) mem.traps.restore();
+            executeProgram("ulimit -f 1; echo " ~ "X".replicate(9000), mem);
+            assert(mem.lastStatus == 1);
+            output.seek(0, 2);
+            assert(output.tell() == 512);
+        });
+    }
+
+    unittest {
         auto before = query(RLIMIT_FSIZE);
         auto output = File.tmpfile();
         auto target = File.tmpfile();

@@ -335,6 +335,7 @@ class Lexer {
     }
 
     @property size_t offset() const { return position_; }
+    @property size_t priorDocumentEnd() const { return priorDocumentEnd_; }
 
     /// A completion proposal, never part of the parsed input. Only the
     /// editor uses it, and verifies the entire proposal with parseProgram.
@@ -560,6 +561,21 @@ class Lexer {
         bool conditional = boundary.conditional || (commandStart_ && token.kind == TokenKind.leftBracket &&
             token.offset + 1 < input_.length && input_[token.offset + 1] == '[');
         bool declarationBody = declarationHeader_ && !expressionDepth_ && token.kind == TokenKind.leftBrace;
+        // Without parse_brace, an isolated opening brace in argument
+        // position can be an ordinary word. Preserve command groups and
+        // function headers, and leave possible block bodies to the parser.
+        if (token.kind == TokenKind.leftBrace && options_ !is null && !options_.get("parse_brace") &&
+                !commandStart_ && !declarationBody && previousToken_.kind != TokenKind.rightParen &&
+                !substitution && !boundary.parameter && !expressionDepth_ && shellWordMode()) {
+            auto end = token.offset + 1;
+            while (end < input_.length && " \t\r\n".indexOf(input_[end]) >= 0) ++end;
+            if (end == input_.length || ";|&".indexOf(input_[end]) >= 0) token.kind = TokenKind.name;
+        }
+        // A separately parsed shell-function body no longer includes its
+        // outer braces. Only an unmatched argument brace is literal here.
+        if (token.kind == TokenKind.rightBrace && !commandStart_ && !boundaries_.length &&
+                !expressionDepth_ && shellWordMode() && options_ !is null && !options_.get("parse_brace"))
+            token.kind = TokenKind.name;
         if ((token.kind == TokenKind.leftBrace || token.kind == TokenKind.rightBrace) &&
                 !boundary.expression && !boundary.parameter && !substitution &&
                 (retainedCasePattern || (emitNewlines_ && !expressionCommand_ &&
@@ -1303,6 +1319,8 @@ class Lexer {
         case '#':
             return Token(TokenKind.name, "#", start);
         default:
+            if ((c == '\r' || c == '\v' || c == '\f') && shellWordMode())
+                return Token(TokenKind.name, input_[start .. position_], start);
             if (cast(ubyte)c >= 0x80 && shellWordMode()) {
                 if (input_[start .. $].startsWith("✱")) checkKeySuffix(input_, start + "✱".length);
                 if (commandStart_ && input_[start .. $].startsWith("⟦")) checkKeySuffix(input_, start + "⟦".length);
@@ -1345,7 +1363,7 @@ class Lexer {
                 continue;
             }
 
-            if (c == ' ' || c == '\t' || c == '\r') {
+            if (c == ' ' || c == '\t' || (c == '\r' && !shellWordMode())) {
                 ++position_;
                 separated = true;
                 continue;
@@ -1361,7 +1379,7 @@ class Lexer {
 
             auto boundary = boundaries_.length ? boundaries_[$ - 1]
                 : Boundary(TokenKind.eof, false, !emitNewlines_ || expressionCommand_);
-            bool wordBoundary = position_ == 0 || " \t\r\n;|&()<>".indexOf(position_ ? input_[position_ - 1] : ' ') >= 0;
+            bool wordBoundary = position_ == 0 || " \t\n;|&()<>".indexOf(input_[position_ - 1]) >= 0;
             if (c == '#' && !boundary.parameter && (boundary.expression || wordBoundary)) {
                 newlineState_ = 0;
                 // Leave the LF for the command parser. Byte search also works
@@ -1610,7 +1628,10 @@ class Lexer {
                 }
                 if (!count) { text ~= '\\'; text ~= ch; }
                 else if (ch == 'x') text ~= cast(char)code;
-                else appendUtf8(text, code);
+                else if (options_ !is null && !options_.get("no_parse_backslash")) {
+                    import yshd.io_ysh : appendShellEscape;
+                    appendShellEscape(text, code);
+                } else appendUtf8(text, code);
                 break;
             default:
                 if (ch >= '0' && ch <= '7') {

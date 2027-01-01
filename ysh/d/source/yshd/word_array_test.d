@@ -26,6 +26,36 @@ version (unittest) {
     import yshd.value : YshError;
 
     unittest {
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram("set -- a\rb c\vd e\ff g\r#h i\r", mem);
+        assert(mem.shellArguments == ["a\rb", "c\vd", "e\ff", "g\r#h", "i\r"]);
+    }
+
+    unittest {
+        import yshd.value : FatalRuntimeError;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram(`
+            set -u
+            suffix=x
+            typeset v${suffix}+=one
+            typeset v${suffix}+=two
+            export e+=first
+            export e+=second
+            readonly r+=value
+            sparse=([4]=saved)
+            readonly sparse+=(tail)
+        `, mem);
+        assert(mem.get("vx").stringValue == "onetwo");
+        assert(mem.getCell("e").exported && mem.get("e").stringValue == "firstsecond");
+        assert(mem.getCell("r").readOnly && mem.get("r").stringValue == "value");
+        auto sparse = mem.getCell("sparse");
+        assert(sparse.readOnly && sparse.value.shellContainer.get("4").stringValue == "saved");
+        assert(sparse.value.shellContainer.get("5").stringValue == "tail");
+        mem.options.set("strict_array", true);
+        assertThrown!FatalRuntimeError(executeProgram("export err+=(a b)", mem));
+    }
+
+    unittest {
         import yshd.value : FatalRuntimeError;
         auto mem = new Memory(File.tmpfile(), File.tmpfile());
         enum source = "readonly first=(one 'two words') no_value second=([3]=three)\n" ~

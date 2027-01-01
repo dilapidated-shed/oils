@@ -77,6 +77,22 @@ def validate(reference, native, directory, mode):
         ("last terminator", ("-c", "cat <<E\nx\nE"), b"", 0),
         ("negated capture", ("-c", "echo first\ncat <<EOF\n${x:-$(! touch unwanted)}\nEOF\n"), b"", 0),
         ("continued time keyword", ("-c", "time\\\n touch unwanted"), b"", 0),
+        ("array in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; x=(a b))}\nEOF\n"), b"", 0),
+        ("declared array in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; declare -a x=(a b))}\nEOF\n"), b"", 0),
+        ("conditional in default", ("-c", "echo first\ncat <<EOF\n${x:-$(touch unwanted; [[ -n $x ]])}\nEOF\n"), b"", 2 if mode == "ysh" else 0),
+        ("empty and appended arrays", ("-c", 'x=() x+=(a b) x+=c'), b"", 0),
+        ("array binding rejected", ("-c", "x=(a b) echo y"), b"", 2),
+        ("array rows", ("-c", 'x=(\n foo\n # note\n "two words"\n) y=(c d)'), b"", 0),
+        ("declared arrays", ("-c", 'declare -a x=("a b" "$x" $(touch unwanted)) y=(c d)'), b"", 0),
+        ("keyed array", ("-c", 'a=([i]+=thing [3]="abc")'), b"", 2 if mode == "ysh" else 0),
+        ("redirected array", ("-c", 'x=("a" $(touch unwanted)) >unwanted'), b"", 0),
+        ("indexed assignment", ("-c", 'x[1+2]="$a" y+=b'), b"", 2 if mode == "ysh" else 0),
+        ("function fd", ("-c", 'function f { touch unwanted; } 2>unwanted'), b"", 0),
+        ("function here doc", ("-c", 'f() { touch unwanted; } <<EOF\n$@\nEOF\n'), b"", 0),
+        ("arithmetic for", ("-c", "for ((i=0;i<3;i++)); do echo $i; done"), b"", 2 if mode == "ysh" else 0),
+        ("arithmetic statement", ("-c", "(( x++ ))"), b"", 2 if mode == "ysh" else 0),
+        ("subshell", ("-c", "echo first\n(touch unwanted)"), b"", 2 if mode == "ysh" else 0),
+        ("background", ("-c", "echo first\ntouch unwanted &"), b"", 2 if mode == "ysh" else 0),
         ("joined default", ("-c", 'cat <<EOF\n${x:-"$(touch unwanted)" but more}\nEOF\n'), b"", 2 if mode == "ysh" else 0),
     ]
     if mode == "osh":
@@ -86,6 +102,13 @@ def validate(reference, native, directory, mode):
             ("nested subscripts", ("-c", "echo ${x[1 ? 2 : 3]} ${x[${y[2]}]} ${x[0]:-$(touch unwanted)}"), b"", 0),
             ("array slices", ("-c", "echo ${x[@]: -1:2} ${x[0]:$j:1}"), b"", 0),
             ("arithmetic capture", ("-c", "echo $(echo $((1 + 2))) $((v[2] + 2#11))"), b"", 0),
+            ("empty arithmetic clauses", ("-c", "for ((;;)); do break; done"), b"", 0),
+            ("arithmetic nesting", ("-c", "for ((i=0; i<$(touch unwanted); ++i)); do (( n+=i )); done"), b"", 0),
+            ("array key words", ("-c", 'declare -A x=([k]=a ["a b"]="$x" [$(touch unwanted)]=)'), b"", 0),
+            ("conditional operators", ("-c", '[[ ! ( -n $x && "$x" == a* ) || 42 -ge 1 ]]'), b"", 0),
+            ("conditional aliases", ("-c", '⟦ ¬ -n $x ∧ $x != b* ⟧'), b"", 0),
+            ("conditional regex", ("-c", '[[ $x =~ ^(a|b)[$]$ ]]'), b"", 0),
+            ("conditional capture", ("-c", '[[ -n $(touch unwanted) ]]'), b"", 0),
         ])
     if mode == "ysh":
         cases.extend([
@@ -125,6 +148,10 @@ def validate(reference, native, directory, mode):
             ("prefixed strings", ("-c", "echo r'''raw''' u'''\\u{3bc}''' b'''\\y61'''"), b"", 0),
             ("multiline expressions", ("-c", '''var x = $"""\n  foo "$a"\n  $[1 + 2]\n  """'''), b"", 0),
         ])
+    for spelling in ("f()", "function f"):
+        for redirects, bodies in (("<<E", "ok\nE\n"), ("<<E <<F", "one\nE\n$second\nF\n")):
+            text = f"echo first\n{spelling} {{ cat; }} {redirects}; touch unwanted\n{bodies}"
+            cases.append((f"deferred {spelling} {redirects}", ("-c", text), b"", 0))
     for name, args, stdin, status in cases:
         expected = observe(reference, directory, *args, stdin=stdin)
         assert expected[0] == status, (mode, name, expected)
@@ -132,20 +159,7 @@ def validate(reference, native, directory, mode):
         assert actual == expected, (mode, name, actual, expected)
         assert not (directory / "unwanted").exists(), (mode, name)
 
-    unsupported = (
-        "echo first\ncat <<EOF\n${x:-$(touch unwanted; x=(a b))}\nEOF\n",
-        "echo first\ncat <<EOF\n${x:-$(touch unwanted; [[ -n $x ]])}\nEOF\n" if mode == "osh"
-        else "echo first\ncat <<EOF\n${x:-$(touch unwanted; declare -a x=(a b))}\nEOF\n",
-    )
-    for source in unsupported:
-        expected = observe(reference, directory, "-c", source)
-        assert expected[0] == 0 and expected[1], (mode, source, expected)
-        status, stdout, stderr = observe(native, directory, "-c", source)
-        assert status == 2 and not stdout and b"Token output is not yet translated" in stderr, (
-            mode, source, status, stdout, stderr,
-        )
-        assert not (directory / "unwanted").exists(), (mode, source)
-    return len(cases) + len(unsupported)
+    return len(cases)
 
 
 def main():

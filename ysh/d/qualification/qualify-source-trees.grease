@@ -81,6 +81,8 @@ compare conditional-regex osh '[[ $name =~ ^(alpha|beta)[0-9]+$ ]]' 0 'word_part
 compare conditional-capture osh '[[ x =~ $(touch sentinel) ]] >sentinel' 0 'bool_expr.Binary'
 compare redirected-append osh 'a+=word >sentinel' 0 'assign_op.PlusEqual' (true)
 compare array-extglob osh 'arr=(,(a|b) ,(c|d))' 0 'InitializerWord.ArrayWord' (true)
+compare array-keyed osh 'a=([i]+=thing [3]="abc")' 0 'has_plus:T' (true)
+compare array-keyed-capture osh 'a=([$(touch sentinel)]=$(touch sentinel))' 0 'AssocPair' (true)
 
 var revision = $(git -C "$root" rev-parse HEAD)
 var diffDigest = $(git -C "$root" diff HEAD --binary | sha256sum | cut -d ' ' -f 1)

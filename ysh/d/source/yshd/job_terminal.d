@@ -117,9 +117,9 @@ final class JobTerminal {
         fd = -1;
     }
 
-    /// Called in a forked child. Pipeline children keep SIGTSTP ignored
-    /// because the shell runs the final stage itself under lastpipe.
-    void prepareChild(bool standalone = true) nothrow {
+    /// A pipeline ending with a shell-owned builtin must keep running
+    /// while the shell itself might be waiting for its input.
+    void prepareChild(bool allowStop = true) nothrow {
         assert(getpid() != shellPid);
         if (fd < 0) return;
         close(fd);
@@ -129,6 +129,6 @@ final class JobTerminal {
         sigemptyset(&action.sa_mask);
         action.sa_handler = SIG_DFL;
         foreach (number; signals)
-            if (standalone || number != SIGTSTP) sigaction(number, &action, null);
+            if (allowStop || number != SIGTSTP) sigaction(number, &action, null);
     }
 }

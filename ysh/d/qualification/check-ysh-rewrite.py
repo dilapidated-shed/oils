@@ -24,6 +24,29 @@ def main():
     # Several pairs are retained from tools/ysh-ify-test.sh. Include exact
     # examples of its byte formatting, even when the output is a rough rewrite.
     sources = (
+        b'echo earlier\nA=one cmd >out then-word\n',
+        b'echo earlier\ncat >out then-word\n',
+        b'echo >out "$@" plain 2>err last\n',
+        b'echo >out first "$@" >out2; echo "$1"\n',
+        b'cat 2>out "foo $@"; A=hi cmd\n',
+        b'echo >out a <<E "$1"\n$@\nE\n',
+        b'echo >out then-word <<E\nhello\nE\n',
+        b'cat <<E a 2>out\nhi $@\nE\n',
+        b'cat <<E >out\nfoo\nE\nA=two echo hi\n',
+        b'cat <<E >out 2>err\nhi\nE\nA=x cmd\n',
+        b'echo earlier\nfor name; do echo "$name"; done\n',
+        b'if true; then for name; do echo "$name"; done; fi\n',
+        b'echo f; for i; do foo "$@"; done; for x; do :; done\n',
+        b'cat <<EOF >out\nhello\nEOF\n',
+        b'cat <<A >out <<B\nfirst\nA\nsecond\nB\n',
+        b'cat <<A >out <<B <f <<C\nA\nB\nC\n',
+        b'cat <<E >out # empty\nE\n',
+        b'cat <<E >out 2>err\nfoo\nE\n',
+        b"cat <<'A' 2>out <<B 3>&1\nfirst\nA\nsecond $@\nB\n",
+        b'f() { echo "$@"; } >out\n',
+        b'function f { touch unwanted; } 2>out\n',
+        b'f() { echo "$@"; } <in >"$1"\necho "$@"\n',
+        b'f() { echo "$@"; } <<E\n$@\nE\n',
         b'cat <<EOF\nabc\\\nEOF\n',
         b'A="$@\\\n" B="\\\n$@" cmd\n',
         b'cat <<A <<B\nabc\\\nA\n\\\nB\n',
@@ -119,7 +142,7 @@ def main():
             new = observe(osh, work, source)
             assert old.returncode == new.returncode == 0, (source, old, new)
             assert old.stdout == new.stdout and old.stderr == new.stderr == b"", (source, old, new)
-            assert not Path(work, "file").exists()
+            assert not set(Path(work).iterdir()) - {osh}, source
 
         for source in ysh_sources:
             old = observe(reference, work, source, "-o", "ysh:all")
@@ -129,6 +152,10 @@ def main():
 
         script = Path(work, "program.sh")
         scripts = (
+            b'>out touch unwanted\n',
+            b'echo >out $(touch unwanted) <in "$@"\n',
+            b'cat <<E >out\n$(touch unwanted) $@\nE\necho "$@"\n',
+            b'function f { touch unwanted; } 2>out\n',
             b'A=$(touch unwanted) cmd >out\n',
             b'cat >out <<A <<B\n$(touch unwanted)\nA\n$@\nB\n',
             b'touch unwanted; echo "$(touch unwanted)"\n',
@@ -145,13 +172,13 @@ def main():
                 assert not Path(work, "unwanted").exists()
                 assert not Path(work, "out").exists()
 
-        for rejected in (b'echo earlier\nA=one cmd >out then-word\n', b'echo earlier\nfor name; do echo "$name"; done\n',
+        for rejected in (b'echo earlier\nA=one cmd >out then-word >\n',
                          b'echo `echo hi # final comment`\n',
-                         b'cat <<EOF >out\nhello\nEOF\n',
-                         b'cat <<A >out <<B\nfirst\nA\nsecond\nB\n',
+                         b'cat <<EOF >out\nunfinished\n',
+                         b'cat <<A >out <<B\nfirst\nA\nunfinished\n',
                          b'A=one cat <<A <<B\nfirst\nA\nunfinished\n',
                          b'echo "$@"\ncat 3<<EOF\nunfinished\n',
-                         b'echo earlier\ncat >out then-word\n', b'echo earlier\nif true; then\n'):
+                         b'echo earlier\ncat >out then-word <\n', b'echo earlier\nif true; then\n'):
             result = observe(osh, work, rejected)
             assert result.returncode == 2 and not result.stdout and result.stderr, (rejected, result)
             assert not Path(work, "out").exists()

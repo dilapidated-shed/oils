@@ -8,6 +8,11 @@ options without running the buffer.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
+The [December 27 comparison](qualification/osh-and-ysh.md) expands the
+shell checks to all 135 OSH fixtures. D accepts 2,594 of 2,760 cases,
+including every case accepted by the Python shell. This comparison is
+separate from the active YSH tests below.
+
 The [December 20 replay](qualification/semantic-replay.md) covers all 84
 active fixtures. D passed 1,100 of 1,163 cases, including all 1,087 Python
 passes. The [audit](qualification/active-shared-failures.tsv) accounts for

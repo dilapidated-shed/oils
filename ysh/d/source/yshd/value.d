@@ -581,6 +581,9 @@ bool toBool(Value value) {
         return value.listValue.length != 0;
     case ValueKind.dict:
         return value.dictValue.length != 0;
+    case ValueKind.bashArrayValue:
+    case ValueKind.bashAssocValue:
+        return value.shellContainer.length != 0;
     case ValueKind.sliceValue:
     case ValueKind.rangeValue:
         return true;
@@ -595,8 +598,6 @@ bool toBool(Value value) {
     case ValueKind.builtinFunctionValue:
     case ValueKind.builtinProcValue:
     case ValueKind.boundFunctionValue:
-    case ValueKind.bashArrayValue:
-    case ValueKind.bashAssocValue:
     case ValueKind.stdinValue:
     case ValueKind.frameValue:
     case ValueKind.debugFrameValue:

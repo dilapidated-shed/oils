@@ -403,6 +403,9 @@ jobs:
           --focused foreground-pipeline-terminal
           --output-dir ysh/d/.build/qualification/foreground-pipeline-terminal
 
+      - name: Suspend and resume external pipelines in a controlling terminal
+        run: python3 ysh/d/qualification/check-pipeline-stop.py ysh/d/.build/ysh-d
+
       - name: Qualify paired reporter I/O boundaries through native D
         run: ysh/d/.build/ysh-d ysh/d/qualification/qualify-reporter-io.grease
 

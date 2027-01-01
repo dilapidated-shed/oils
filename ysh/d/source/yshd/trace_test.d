@@ -14,6 +14,22 @@ version (unittest) {
     }
 
     unittest {
+        auto errors = File.tmpfile();
+        auto mem = new Memory(File.tmpfile(), errors);
+        executeProgram(`
+            set -x
+            readonly x=3
+            declare -a a=(one 'two words')
+            declare a+=(three)
+            f() { local PS4='- '; echo body; }
+            f
+            echo done
+        `, mem);
+        assert(contents(errors) == "+ readonly x=3\n+ declare -a a=(one 'two words')\n" ~
+            "+ declare a+=(three)\n+ f\n+ local PS4='- '\n- echo body\n+ echo done\n");
+    }
+
+    unittest {
         assert(maybeShellQuote("alpha-1/file") == "alpha-1/file");
         assert(maybeShellQuote("true") == "'true'");
         assert(maybeShellQuote("") == "''");
