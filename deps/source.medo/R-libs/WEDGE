@@ -48,8 +48,21 @@ wedge-install() {
 
   # Also consider adding ggplot.
   if true; then
-    INSTALL_DEST=$install_dir Rscript -e \
-      'install.packages(c("rlang", "dplyr", "tidyr", "stringr", "RUnit", "ggplot2"), lib=Sys.getenv("INSTALL_DEST"), repos="https://cloud.r-project.org")'
+    # A mirror can advertise packages whose tarballs are missing. Retry
+    # incomplete packages against a second index, including dependencies.
+    INSTALL_DEST=$install_dir R_LIBS_USER=$install_dir Rscript -e '
+      dest <- Sys.getenv("INSTALL_DEST")
+      options(timeout=max(300, getOption("timeout")), warn=1)
+      wanted <- c("rlang", "dplyr", "tidyr", "stringr", "RUnit", "ggplot2")
+      missing <- wanted
+      for (mirror in c("https://cran.r-project.org", "https://cloud.r-project.org")) {
+        tryCatch(install.packages(missing, lib=dest, repos=mirror),
+                 error=function(e) message(conditionMessage(e)))
+        missing <- setdiff(wanted, rownames(installed.packages(lib.loc=dest, noCache=TRUE)))
+        if (!length(missing)) break
+      }
+      if (length(missing)) stop("Not installed: ", paste(missing, collapse=", "))
+    '
   fi
 }
 
