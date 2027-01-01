@@ -11,6 +11,24 @@ OSH counts include shell-specific alternatives. D has 2,502 strict passes, 92 ac
 
 Python missed the timing-sensitive SIGINT test in `builtin-trap` case 27 during this run. It produced the accepted result in isolation, bringing Python's total to 2,570 if included. D accepted that case in the full run. The Python-only count is zero either way.
 
+## Changes since the December run
+
+The D interpreter now preserves escaped whitespace at the end of the last
+field and implements positive read timeouts. The [read fixture](../../../spec/builtin-read.test.sh)
+has two incompatible expectations for case 63. Its general assertion requires
+three spaces. Its `OK-4 osh` alternative requires one. The harness substitutes
+the latter whenever the executable is named `osh`, so fixing this case changes
+its labelled result from `ok-4` to `FAIL`. Case 34, a timed read at EOF, moves
+from `FAIL` to `pass`.
+
+The observer keeps both raw results in `paired.tsv`. It additionally requires
+all 64 strict D read passes using the [shared driver](run-shared-read.py),
+extracts the original case with the upstream harness and runs it directly
+under the same `osh` name. The output must contain the three spaces exactly,
+with zero status and empty stderr. Only then can the summary distinguish that
+specific label difference from an unresolved loss. The labelled acceptance
+total never counts the three-space result as an `osh` pass.
+
 ## Repeat the comparison
 
 Build both interpreters with the [workflow](../../../.github/workflows/ysh-d.yml) through the Python reference step. Ensure GNU awk runs with only PATH in its environment. The timing test invokes it after the harness clears library search paths. From the repository root run each command separately.
