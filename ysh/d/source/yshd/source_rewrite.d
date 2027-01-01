@@ -42,6 +42,8 @@ package final class SourceRewrite {
     private string original;
     private Edit[] edits;
     private Mask[] masks;
+    private Mask[] fragments;
+    private size_t pendingDocument = size_t.max;
     private bool clipToCursor;
     private size_t[] visits;
 
@@ -87,6 +89,47 @@ package final class SourceRewrite {
 
     void popMask() { masks = masks[0 .. $ - 1]; }
 
+    // A pipeline or &&/|| clause keeps only its own header and queued
+    // bodies. The fresh newline between them isn't a source byte. Record
+    // each physical piece, including pieces of an enclosing fragment.
+    void recordFragment(string copy, string source, size_t offset) {
+        auto start = originalOffset(source, offset);
+        if (copy.length > original.length - start || original[start .. start + copy.length] != copy)
+            throw new ParseError("Source rewrite lost a here-document fragment");
+        fragments ~= Mask(copy, start);
+    }
+
+    string originalSpan(string source, size_t start, size_t end) {
+        auto left = originalOffset(source, start);
+        auto right = originalOffset(source, end);
+        if (left > right) throw new ParseError("Reversed here-document source span");
+        return original[left .. right];
+    }
+
+    // DoRedirect prints the complete body before the next command on the
+    // same header. PrintUntil then moves back to that command's first
+    // visited word. Keep the emitted bytes and shorten the consumed range.
+    private void resumeHeader(size_t position) {
+        if (pendingDocument == size_t.max) return;
+        auto edit = &edits[pendingDocument];
+        if (position < edit.end && position >= edit.start) {
+            if (visits.length && visits[$ - 1] == edit.end) visits.length--;
+            edit.end = position;
+            visit(position);
+        }
+        pendingDocument = size_t.max;
+    }
+
+    void documents(string source, size_t start, size_t end, string text) {
+        auto left = originalOffset(source, start);
+        auto right = originalOffset(source, end);
+        resumeHeader(left);
+        auto through = right < left ? left : right;
+        pendingDocument = edits.length;
+        edits ~= Edit(left, through, text, original[right .. through]);
+        visit(through);
+    }
+
     size_t cursorThrough(string source, size_t end) {
         auto start = originalOffset(source, 0);
         auto at = precedingCursor(originalOffset(source, end));
@@ -94,6 +137,7 @@ package final class SourceRewrite {
     }
 
     void ordinaryRedirects(string source, size_t first, size_t last, size_t at) {
+        resumeHeader(originalOffset(source, first));
         if (at > first) {
             auto split = last < at ? last : at;
             auto position = originalOffset(source, at);
@@ -113,8 +157,14 @@ package final class SourceRewrite {
     // leading up to the environment binding (even a preceding semicolon).
     private void writeBefore(string word, string text) {
         if (!text.length) return;
-        auto at = precedingCursor(originalOffset(word, 0));
-        if (edits.length && edits[$ - 1].start == at && edits[$ - 1].end == at)
+        auto position = originalOffset(word, 0);
+        if (pendingDocument != size_t.max && position < edits[pendingDocument].end) {
+            edits[pendingDocument].text ~= text;
+            return;
+        }
+        auto at = precedingCursor(position);
+        if (edits.length && edits[$ - 1].end == at &&
+                (edits[$ - 1].start == at || edits[$ - 1].deferred.length))
             edits[$ - 1].text ~= text;
         else edits ~= Edit(at, at, text);
     }
@@ -125,6 +175,11 @@ package final class SourceRewrite {
                     source.ptr + source.length <= mask.source.ptr + mask.source.length)
                 return mask.start + cast(size_t)(source.ptr - mask.source.ptr) + index;
         }
+        if (index <= source.length) foreach_reverse (part; fragments) {
+            auto point = source.ptr + index;
+            if (point >= part.source.ptr && point <= part.source.ptr + part.source.length)
+                return part.start + cast(size_t)(point - part.source.ptr);
+        }
         if (index > source.length || source.ptr < original.ptr ||
                 source.ptr + source.length > original.ptr + original.length)
             throw new ParseError("Source rewrite lost the original byte range");
@@ -133,6 +188,7 @@ package final class SourceRewrite {
 
     void replace(string source, size_t start, size_t end, string text, bool observeEnd = true) {
         if (start > end) throw new ParseError("Source rewrite lost the original byte range");
+        if (pendingDocument != size_t.max) resumeHeader(originalOffset(source, start));
         auto position = originalOffset(source, end);
         if (observeEnd) visit(position);
         if (source[start .. end] == text) return;
@@ -193,6 +249,7 @@ package final class SourceRewrite {
         while (assignments < words.length && assignmentNameEnd(words[assignments].spelling))
             ++assignments;
         if (assignments == words.length) {
+            if (pendingDocument != size_t.max) resumeHeader(originalOffset(words[0].spelling, 0));
             foreach (index, ref word; words) {
                 const equal = assignmentNameEnd(word.spelling);
                 auto prefix = index == 0 ? "setvar " : "";
@@ -208,10 +265,11 @@ package final class SourceRewrite {
         foreach (word; words[0 .. assignments]) {
             const start = assignmentNameEnd(word.spelling) + 1;
             auto rhs = assignmentValue(word, start, "", inspectQuote, rewriteBacktick, true);
-            replace(word.spelling, start, word.spelling.length, rhs, false);
+            if (start < word.spelling.length) replace(word.spelling, start, word.spelling.length, rhs, false);
         }
         words = words[assignments .. $];
         auto first = words[0].spelling;
+        if (pendingDocument != size_t.max) resumeHeader(originalOffset(first, 0));
         // The reference's dot rewrite returns immediately, before visiting
         // any arguments to the builtin.
         if (first == ".") {
@@ -276,6 +334,7 @@ package final class SourceRewrite {
         if (tree !is null && tree.fields.length && tree.fields[$ - 1].value.label == "word_part.TildeSub")
             end = cast(size_t)rhs.lastIndexOf('~');
         if (environment) writeBefore(word.spelling, delimiter);
+        if (pendingDocument != size_t.max) resumeHeader(originalOffset(rhs, 0));
         reach(rhs, end);
         auto tail = rhs[end .. $];
         if (tail.length > output.length || output[$ - tail.length .. $] != tail)
@@ -505,6 +564,14 @@ unittest {
     assertThrown!ParseError(rewriteShellSource("A=one cat <<A <<B\nfirst\nA\nunfinished\n", osh));
     assert(rewriteShellSource("cat <<A >out <<B\nfirst\nA\nsecond\nB\n", osh) ==
         "cat <<< \"\"\" >out <<B\nfirst\n\"\"\"\n>out <<< \"\"\"\nfirst\nA\nsecond\n\"\"\"\n");
+    // The reference printer revisits the header, including the previous
+    // document's raw bytes, when it moves to the next pipeline stage.
+    assert(rewriteShellSource("cat <<A | cat <<B\nleft $@\nA\nright $#\nB\n", osh) ==
+        "cat <<< \"\"\" | cat <<B\nleft $[join(ARGV)]\n\"\"\"\n" ~
+        "cat <<< \"\"\"\nleft $@\nA\nright $Argc\n\"\"\"\n");
+    assert(rewriteShellSource("cat <<A; X=one echo \"$@\"\n$@\nA\n", osh) ==
+        "cat <<< \"\"\"; X=one echo \"$@\"\n$[join(ARGV)]\n\"\"\"\n'one' echo @ARGV\n$@\nA\n");
+    assertThrown!ParseError(rewriteShellSource("cat <<A | cat <<B\nok\nA\nmissing\n", osh));
     assert(rewriteShellSource("echo earlier\ncat <<EOF >out\nfoo\nEOF\n", osh) ==
         "echo earlier\ncat <<< \"\"\" >out\nfoo\n\"\"\"\n>out\nfoo\nEOF\n");
     assert(rewriteShellSource("echo earlier\nfor name; do echo \"$name\"; done\n", osh) ==

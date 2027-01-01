@@ -7,7 +7,7 @@ version (linux) version (unittest) {
     import core.sys.posix.sys.wait : waitpid, WIFEXITED, WEXITSTATUS;
     import core.sys.posix.termios : termios, tcgetattr, tcsetattr, TCSANOW, ECHO, ICANON;
     import core.sys.posix.poll : poll, pollfd, POLLIN;
-    import core.sys.posix.signal : kill, SIGUSR1;
+    import core.sys.posix.signal : kill, SIGUSR1, SIGALRM;
     import std.stdio : File;
     import yshd.read_builtin : runReadBuiltin;
     import yshd.state : Memory;
@@ -42,6 +42,21 @@ version (linux) version (unittest) {
         termios before, after;
         auto input = terminal(master, before);
         scope (exit) close(master);
+        auto mem = new Memory(input, File.tmpfile(), File.tmpfile());
+        assert(write(master, "ab".ptr, 2) == 2);
+        runReadBuiltin(["-sN4", "-t.05", "partial"], null, false, mem);
+        assert(mem.lastStatus == 128 + SIGALRM && mem.get("partial").stringValue == "ab");
+        assert(tcgetattr(input.fileno(), &after) == 0 && after.c_lflag == before.c_lflag);
+        assert(after.c_cc == before.c_cc && after.c_iflag == before.c_iflag);
+    }
+
+    unittest {
+        alarm(5);
+        scope (exit) alarm(0);
+        int master;
+        termios before, after;
+        auto input = terminal(master, before);
+        scope (exit) close(master);
         auto errors = File.tmpfile();
         auto mem = new Memory(input, File.tmpfile(), errors);
         auto child = fork();
@@ -66,7 +81,7 @@ version (linux) version (unittest) {
         assert(poll(&descriptor, 1, 0) == 0);
     }
 
-    unittest {
+    private void checkExitTrap(string[] arguments) {
         alarm(5);
         scope (exit) alarm(0);
         int master;
@@ -84,10 +99,15 @@ version (linux) version (unittest) {
             _exit(kill(parent, SIGUSR1) == 0 ? 0 : 94);
         }
         bool exited;
-        try { runReadBuiltin(["-s"], null, false, mem); }
+        try { runReadBuiltin(arguments, null, false, mem); }
         catch (ShellExit stopped) { exited = stopped.status == 23; }
         int status;
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         assert(exited && tcgetattr(input.fileno(), &after) == 0 && after.c_lflag == before.c_lflag);
+    }
+
+    unittest {
+        checkExitTrap(["-s"]);
+        checkExitTrap(["-s", "-t2"]);
     }
 }

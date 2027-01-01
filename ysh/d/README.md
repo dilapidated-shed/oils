@@ -8,6 +8,25 @@ options without running the buffer.
 
 This directory is an independent D translation of YSH. The translation target is the language and its tests, not the generated C++ emitted by `mycpp`.
 
+On Linux the D interpreter can resume a stopped job with `bg`, suggest
+live jobs with `compgen -j`, list signals and complete GNU Readline
+function names. The [terminal replay](qualification/check-pipeline-stop.py)
+checks that a resumed background pipeline leaves the shell in control
+of the terminal and that `wait $!` returns the last stage's status.
+
+`use ///ysh/math.ysh --all-provided` imports the names in `__provide__`.
+The module keeps its private helpers and its cached identity. Adding a
+property to the module after loading it cannot extend the export list.
+`--all-for-testing` is still a stub. For memory diagnostics, `pp gc-stats_`
+writes the D collector's used and free bytes, cumulative thread allocations
+and collection count to stderr without forcing a collection. The collector
+can update heap sizes at collection time.
+
+The [rewrite comparisons](qualification/check-ysh-rewrite.py) now exercise
+here-documents across pipelines, boolean lists, background jobs and
+semicolon-separated commands. Some combinations with negation and compound
+conditionals still differ from the reference printer.
+
 The [December 27 comparison](qualification/osh-and-ysh.md) expands the
 shell checks to all 135 OSH fixtures. D accepts 2,594 of 2,760 cases,
 including every case accepted by the Python shell. This comparison is
@@ -120,8 +139,12 @@ Scoped extra descriptors now reach native builtins and external processes with
 ordered duplication, nested restoration and closed-fd handling. Terminal read
 supports silent input, prompts and unbuffered delimiter/count input; PTY tests
 check restoration after normal input and a trapped exit. `read -t 0` follows the
-reference readiness probe. Positive timeouts remain unimplemented in both D and
-the retained reference. Native mapfile/readarray and unset shell-array expansion
+reference readiness probe. In OSH, `read -t 0.5` gives the whole read half
+a second, including retries. A timeout preserves partial input and returns
+128 plus the platform's SIGALRM number. EOF still returns 1. The
+[shared read check](qualification/run-shared-read.py) requires a strict
+D pass on all 64 original cases, including escaped trailing whitespace.
+Native mapfile/readarray and unset shell-array expansion
 complete the preceding input slice. Persistent `exec` redirections now own their
 Files beyond the command scope. Actual native exec replacement preserves PID,
 supports `--` and `-a`, and retains ignored signal dispositions. All six
@@ -236,10 +259,9 @@ persistence. The `!^`, `!$`, and `!*` selectors copy original word spelling
 from the last simple command parsed in the previous entry. A `renderPrompt(io)`
 function can supply the primary prompt, and `io.promptVal()` reads the values
 used by prompt escapes. A foreground pipeline gets its own terminal process
-group for input and Ctrl-C. The shell
-still runs the last stage so builtins can update shell state. Shell-aware
-completion and terminal job control remain partial, including suspension of
-pipelines with Ctrl-Z.
+group for input and Ctrl-C. External pipelines support Ctrl-Z, `fg` and
+`bg`. A builtin that runs in the shell as the last stage can update
+shell state. Suspension of such pipelines remains incomplete.
 
 Interactive sessions report completed background processes and pipelines before
 the next prompt, including after a blank line. An explicit `wait` still returns

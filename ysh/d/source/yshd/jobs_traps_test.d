@@ -19,6 +19,23 @@ version (Posix) version (unittest) {
     }
 
     unittest {
+        import yshd.jobs : ChildState;
+        import core.sys.posix.unistd : getpgrp;
+        auto mem = new Memory(File.tmpfile(), File.tmpfile());
+        executeProgram("bg", mem);
+        assert(mem.lastStatus == 1 && mem.lastBackgroundPid == -1);
+        mem.jobs.controlEnabled = true;
+        foreach (group; [0, 1, getpgrp()]) {
+            auto job = mem.jobs.add([getpid()], group, true, ["invalid group"]);
+            job.states[0] = ChildState.stopped;
+            assert(mem.jobs.background(["%+"], mem) == 1);
+            assert(job.states[0] == ChildState.stopped);
+        }
+        assert(mem.jobs.background(["%9999"], mem) == 1);
+        assert(mem.lastBackgroundPid == -1);
+    }
+
+    unittest {
         import std.exception : assertThrown;
         import yshd.value : UsageError;
         auto mem = new Memory(File.tmpfile(), File.tmpfile());

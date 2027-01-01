@@ -40,6 +40,15 @@ def main():
         b'cat <<EOF >out\nhello\nEOF\n',
         b'cat <<A >out <<B\nfirst\nA\nsecond\nB\n',
         b'cat <<A >out <<B <f <<C\nA\nB\nC\n',
+        b'cat <<A | cat <<B\nleft $@\nA\nright $#\nB\n',
+        b'cat <<A | cat <<B\nA\nB\n',
+        b'cat <<A; X=one echo "$@"\n$@\nA\n',
+        b'cat <<A; cat <<B; echo "$@"\n$@\nA\n$#\nB\n',
+        b'cat <<A & cat <<B\n$@\nA\n$#\nB\n',
+        b'cat <<A && cat <<B | cat <<C\nfirst $@\nA\nsecond $#\nB\nthird $*\nC\n',
+        b'cat <<A || echo "$@" | cat <<B\n$@\nA\n$#\nB\n',
+        b"cat <<'L' >out | cat 3<<-R # hi\n$@\nL\n\t$#\n\tR\n",
+        b'cat <<A 2>err 3<<B | cat <in <<C >out 3<<D\n$@\nA\n$#\nB\n$*\nC\nfour\nD\n',
         b'cat <<E >out # empty\nE\n',
         b'cat <<E >out 2>err\nfoo\nE\n',
         b"cat <<'A' 2>out <<B 3>&1\nfirst\nA\nsecond $@\nB\n",
@@ -158,6 +167,7 @@ def main():
             b'function f { touch unwanted; } 2>out\n',
             b'A=$(touch unwanted) cmd >out\n',
             b'cat >out <<A <<B\n$(touch unwanted)\nA\n$@\nB\n',
+            b'cat <<A | cat <<B >out\n$(touch unwanted)\nA\n$#\nB\necho "$@"\n',
             b'touch unwanted; echo "$(touch unwanted)"\n',
             b'cat >out 3<<EOF\n$(touch unwanted) $@\nEOF\n'
             b'echo `touch unwanted`\n',
@@ -176,12 +186,14 @@ def main():
                          b'echo `echo hi # final comment`\n',
                          b'cat <<EOF >out\nunfinished\n',
                          b'cat <<A >out <<B\nfirst\nA\nunfinished\n',
+                         b'cat <<A | cat <<B >out\n$(touch unwanted)\nA\nunfinished\n',
                          b'A=one cat <<A <<B\nfirst\nA\nunfinished\n',
                          b'echo "$@"\ncat 3<<EOF\nunfinished\n',
                          b'echo earlier\ncat >out then-word <\n', b'echo earlier\nif true; then\n'):
             result = observe(osh, work, rejected)
             assert result.returncode == 2 and not result.stdout and result.stderr, (rejected, result)
             assert not Path(work, "out").exists()
+            assert not Path(work, "unwanted").exists()
     print(f"ysh-ify matched {len(sources) + len(ysh_sources) + 2 * len(scripts)} pairs without executing the source")
 
 

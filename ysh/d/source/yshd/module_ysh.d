@@ -46,7 +46,25 @@ class ModuleInvoke : YshBuiltinProc {
 
 Value moduleInvokeValue() { return Value.builtinProc(new ModuleInvoke()); }
 
-private int bindNames(Value object, string name, string[] picked, Memory mem) {
+// propView can add properties to the cached object after import. Only
+// names provided when evaluation finished belong to --all-provided.
+private final class ModuleObject : YshObject {
+    string[] provided;
+    bool ready;
+    this(YshDict methods, YshDict properties) {
+        super(new YshObject(null, methods), properties);
+    }
+}
+
+private int bindNames(Value object, string name, string[] picked, bool allProvided, Memory mem) {
+    if (allProvided) {
+        auto exports = cast(ModuleObject)object.objectValue;
+        if (exports is null || !exports.ready) {
+            mem.errorFile.writeln("use: module exports are unavailable for '", name, "'");
+            return 1;
+        }
+        picked = exports.provided;
+    }
     mem.setGlobal(name, object);
     foreach (pick; picked) {
         auto value = object.objectValue.properties.find(pick);
@@ -92,17 +110,20 @@ int useModule(string[] words, Memory mem) {
     if (!words.length || words[0].startsWith("-")) throw new UsageError("use requires a module path");
     auto path = words[0];
     string[] picked;
+    bool allProvided;
     if (words.length > 1) {
         switch (words[1]) {
         case "--pick":
             if (words.length == 2) throw new UsageError("use --pick expects one or more names");
             picked = words[2 .. $];
             break;
-        case "--all-provided": case "--all-for-testing":
+        case "--all-provided":
             if (words.length != 2) throw new UsageError("use: unexpected argument after flag");
-            // These flags are themselves unimplemented in the reference.
-            mem.outputFile.writeln(words[1] == "--all-provided"
-                ? "TODO: --all-provided not implemented" : "TODO: --all-for testing not implemented");
+            allProvided = true;
+            break;
+        case "--all-for-testing":
+            if (words.length != 2) throw new UsageError("use: unexpected argument after flag");
+            mem.outputFile.writeln("TODO: --all-for testing not implemented");
             break;
         default: throw new UsageError("use: expected flag like --pick after module path");
         }
@@ -123,7 +144,7 @@ int useModule(string[] words, Memory mem) {
         key = to!string(resolved);
     }
     auto cached = embedded ? key in mem.embeddedModules : key in mem.diskModules;
-    if (cached !is null) return bindNames(*cached, name, picked, mem);
+    if (cached !is null) return bindNames(*cached, name, picked, allProvided, mem);
     if (embedded) {
         if (!standardLibrarySource(key, source)) {
             mem.errorFile.writeln("use: no builtin file '", key, "'");
@@ -137,13 +158,15 @@ int useModule(string[] words, Memory mem) {
     auto methods = new YshDict();
     methods.set("__invoke__", mem.get("module-invoke"));
     auto properties = new YshDict();
-    auto object = Value.object(new YshObject(new YshObject(null, methods), properties));
+    auto exports = new ModuleObject(methods, properties);
+    auto object = Value.object(exports);
     if (embedded) mem.embeddedModules[key] = object;
     else mem.diskModules[key] = object;
     auto frame = new Frame();
     foreach (sharedName; ["ENV", "PS4"])
         if (auto cell = mem.globalFrame.cells.get(sharedName)) frame.cells.set(sharedName, cell);
     int status;
+    bool valid;
     {
         auto traceScope = TraceScope(mem, "use", ["use"] ~ words);
         import yshd.debug_frame : DebugScope;
@@ -159,17 +182,15 @@ int useModule(string[] words, Memory mem) {
             mem.isMain = previousMain;
             mem.returnMode = previousMode;
             mem.setActiveGlobalFrame(previousFrame);
-            exportNames(frame, properties, mem);
+            valid = exportNames(frame, properties, mem);
         }
         mem.registerSource(source, 1, embedded ? "stdlib/" ~ key : path, true);
         try { executeProgram(source, mem); status = mem.lastStatus; }
         catch (ProcReturn returned) { status = returned.status; }
     }
     if (status) return status;
-    // Export was attempted during unwinding; missing/invalid entries fail use.
-    auto provide = frame.cells.get("__provide__");
-    if (provide is null || provide.value.kind != ValueKind.list) return 1;
-    foreach (item; provide.value.listValue.items)
-        if (item.kind != ValueKind.stringValue || frame.cells.get(item.stringValue) is null) return 1;
-    return bindNames(object, name, picked, mem);
+    if (!valid) return 1;
+    exports.provided = properties.keys();
+    exports.ready = true;
+    return bindNames(object, name, picked, allProvided, mem);
 }

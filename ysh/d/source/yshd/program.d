@@ -2881,7 +2881,9 @@ class ProgramParser {
                     sourceTokenTape_.token(source_[start + token.offset .. start + token.offset + 1], "Op_Amp");
                 if (!syntaxOnly_) mem.lastStatus = runSourceJob(stages, mem,
                     (string stage, Memory child) { executeProgram(stage, child); return child.lastStatus; }, true);
-                moveTo(start + token.offset + 1);
+                if (sourceRewrite_ !is null && scanner.documents().length)
+                    movePastFragment(start, token.offset + 1, scanner);
+                else moveTo(start + token.offset + 1);
                 return true;
             }
             if (depth == 0 && token.timingPrefix) timedStage = true;
@@ -3074,9 +3076,10 @@ class ProgramParser {
             fragment ~= source_[sourceStart + document.bodyStart .. sourceStart + document.endOffset];
         }
         if (tape is null) tape = sourceTokenTape_;
-        if (((retainSyntaxTree_ && captureBoundaries_ !is null) || tape !is null) && appended) {
+        if (((retainSyntaxTree_ && captureBoundaries_ !is null) || tape !is null || sourceRewrite_ !is null) && appended) {
             void recordSlice(string copy, string original, size_t offset) {
                 if (tape !is null) tape.recordFragment(copy, original[offset .. offset + copy.length]);
+                if (sourceRewrite_ !is null) sourceRewrite_.recordFragment(copy, original, offset);
                 if (retainSyntaxTree_ && captureBoundaries_ !is null)
                     captureBoundaries_.registerSyntaxCopy(copy, original, offset);
             }
@@ -3539,31 +3542,21 @@ class ProgramParser {
                 // emitting a document, its cursor is past the terminator.
                 // An ordinary redirect rewinds to its operator (not the
                 // preceding fd) and later visits copy those bytes again.
-                size_t i, rewind = size_t.max;
+                import std.array : appender;
+                auto output = appender!string;
+                auto start = first > at ? first : at;
+                at = start;
+                size_t i;
                 foreach (redirect; redirects) {
-                    if (!redirect.hereDocument) {
-                        if (rewind == size_t.max) rewind = redirect.operatorOffset;
-                        continue;
-                    }
-                    auto document = rewriteDocuments[i];
-                    if (i && document.bodyStart != rewriteDocuments[i - 1].endOffset)
-                        sourceRewrite_.unsupported(source_, statementStart, "nonconsecutive here-document bodies");
                     auto op = redirect.operatorOffset;
-                    auto start = i ? statementStart + document.bodyStart : (op > at ? op : at);
-                    auto prefix = "";
-                    if (rewind != size_t.max && rewind < at)
-                        prefix = source_[rewind .. (op < at ? op : at)];
-                    if (op > at && prefix.length) {
-                        sourceRewrite_.replace(source_, at, at, prefix);
-                        prefix = "";
-                    }
-                    rewriteHereDocument(statementStart, document, start, prefix);
+                    if (at < op) output.put(source_[at .. op]);
+                    at = op;
+                    if (!redirect.hereDocument) continue;
+                    auto document = rewriteDocuments[i++];
+                    output.put(rewriteHereDocument(statementStart, document));
                     at = statementStart + document.endOffset;
-                    rewind = size_t.max;
-                    ++i;
                 }
-                if (rewind != size_t.max)
-                    sourceRewrite_.ordinaryRedirects(source_, rewind, redirects[$ - 1].operatorOffset, at);
+                sourceRewrite_.documents(source_, start, at, output.data);
             } else sourceRewrite_.ordinaryRedirects(source_, first, redirects[$ - 1].operatorOffset, at);
             consumeStatement();
             return true;
@@ -3930,7 +3923,7 @@ class ProgramParser {
         ]);
     }
 
-    private void rewriteHereDocument(size_t statementStart, HereDocument document, size_t start, string prefix) {
+    private string rewriteHereDocument(size_t statementStart, HereDocument document) {
         auto documentEnd = statementStart + document.endOffset;
         auto bodyStart = statementStart + document.bodyStart;
         auto wordEnd = statementStart + document.wordEnd;
@@ -3942,22 +3935,15 @@ class ProgramParser {
         QuotedRewritePart[] parts;
         if (!document.quoted)
             evaluateDoubleQuoted(body, null, QuoteContext.hereDocument, null, &parts);
-        if (!body.length || !document.quoted && !sourceRewrite_.trimHereDocument(body, parts, document.stripTabs)) {
-            sourceRewrite_.replace(source_, start, documentEnd, prefix ~ "<<< " ~ quotes ~ quotes ~ "\n");
-            return;
-        }
-        // On subsequent redirects DoRedirect rewinds the cursor to just
-        // after the delimiter word. It copies the remaining header and all
-        // earlier bodies verbatim before rewriting this document's parts.
-        if (start > statementStart + document.operatorOffset)
-            sourceRewrite_.replace(source_, start, bodyStart, prefix ~ "<<< " ~ quotes ~ source_[wordEnd .. bodyStart]);
-        else sourceRewrite_.replace(source_, start, wordEnd, "<<< " ~ quotes);
-        if (!document.quoted) {
-            auto rewritten = sourceRewrite_.rewriteInterior(body, parts,
+        if (!body.length || !document.quoted && !sourceRewrite_.trimHereDocument(body, parts, document.stripTabs))
+            return "<<< " ~ quotes ~ quotes ~ "\n";
+        // The first visited part prints the original bytes between the
+        // delimiter word and body, even across other pipeline stages.
+        auto header = sourceRewrite_.originalSpan(source_, wordEnd, bodyStart);
+        if (!document.quoted)
+            body = sourceRewrite_.rewriteInterior(body, parts,
                 (string capture) { return rewriteShellSource(capture, parserOptions_, true); }, true);
-            sourceRewrite_.replace(source_, bodyStart, delimiter, rewritten);
-        }
-        sourceRewrite_.replace(source_, delimiter, documentEnd, quotes ~ "\n");
+        return "<<< " ~ quotes ~ header ~ body ~ quotes ~ "\n";
     }
 
     private void consumeStatement() {
@@ -6355,7 +6341,7 @@ class ProgramParser {
                         }
                         else if (commandName == "jobs") mem.lastStatus = mem.jobs.jobsBuiltin(argv[1 .. $], mem);
                         else if (commandName == "fg") mem.lastStatus = mem.jobs.foreground(argv[1 .. $], mem);
-                        else throw new UsageError("bg isn't implemented"); // Same reference boundary.
+                        else mem.lastStatus = mem.jobs.background(argv[1 .. $], mem);
                     }
                 } catch (UsageError error) { mem.errorFile.writeln("ysh-d: ", error.msg); mem.lastStatus = 2; }
                 return;
@@ -6653,7 +6639,7 @@ class ProgramParser {
             matched = true;
         }
         void emitAction(CompletionAction action, bool decorate) {
-            foreach (candidate; completionActionCandidates(action, toComplete, mem))
+            foreach (candidate; completionActionCandidates(action, toComplete, mem, prefix))
                 emit(candidate.name, decorate);
         }
         if (callback !is null) {
@@ -6886,7 +6872,7 @@ class ProgramParser {
                     argv.length > 1 ? argv[$ - 2] : "", request, mem))
                 append(CompletionCandidate(word, false, true));
         foreach (action; spec.actions)
-            foreach (candidate; completionActionCandidates(action, prefix, mem)) append(candidate);
+            foreach (candidate; completionActionCandidates(action, prefix, mem, spec.prefix)) append(candidate);
         if (spec.hasWords) foreach (word; compgenWords(spec.wordSource, mem))
             if (word.startsWith(prefix)) append(CompletionCandidate(word));
         const useFallback = !matches.length;
@@ -8127,12 +8113,16 @@ class ProgramParser {
     // the outer lexer skip the original bytes once, at the newline.
     private string retainedFragment(size_t start, size_t end, CommandScanner scanner) {
         auto fragment = commandFragment(start, 0, end, scanner);
+        movePastFragment(start, end, scanner);
+        return fragment;
+    }
+
+    private void movePastFragment(size_t start, size_t end, CommandScanner scanner) {
         HereDocument[] pending;
         foreach (offset, doc; scanner.documents())
             if (offset < end && doc.endOffset > end) pending ~= doc;
         sort!((a, b) => a.operatorOffset < b.operatorOffset)(pending);
         moveTo(start + end, shiftedDocuments(pending, start));
-        return fragment;
     }
 
     private string collectIfCondition(out bool legacy, string keyword = "then") {
@@ -9057,6 +9047,22 @@ class ProgramParser {
             return;
         }
         auto action = words[0];
+        if (action == "gc-stats_") {
+            import core.memory : GC;
+            import std.format : format;
+            if (words.length != 1 || values.positional.length ||
+                    (values.named !is null && values.named.length) || values.hasBlock)
+                throw new UsageError("pp gc-stats_ takes no arguments");
+            mem.requireImpure("Garbage collector statistics");
+            // Keep runtime diagnostics off the command's data stream. Query
+            // the current counters without forcing a collection to update them.
+            auto heap = GC.stats();
+            auto profile = GC.profileStats();
+            mem.writeDiagnostic(format("gc used_bytes=%d free_bytes=%d thread_allocated_bytes=%d collections=%d",
+                heap.usedSize, heap.freeSize, heap.allocatedInCurrentThread, profile.numCollections));
+            mem.lastStatus = 0;
+            return;
+        }
         if (action == "frame_vars_") {
             string[] names;
             foreach (name, cell; mem.currentFrame.cells) names ~= name;

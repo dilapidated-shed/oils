@@ -5,7 +5,7 @@ version (unittest) {
     import std.conv : to;
     import yshd.read_builtin : runReadBuiltin, runMapfileBuiltin;
     import yshd.state : Memory;
-    import yshd.value : Value, ValueKind, UsageError, FatalRuntimeError, shellArrayValues;
+    import yshd.value : Value, ValueKind, UsageError, shellArrayValues;
 
     private Memory inputMemory(string input) {
         auto file = File.tmpfile();
@@ -28,10 +28,8 @@ version (unittest) {
         assert(mem.errorFile.readln() == ""); // no prompt on nonterminal input
         runReadBuiltin(["-t", "nan", "line"], null, false, mem);
         assert(mem.lastStatus == 0 && mem.get("line").stringValue == "next");
-        bool unsupported;
-        try { runReadBuiltin(["-t", "0.5"], null, false, mem); }
-        catch (FatalRuntimeError error) { unsupported = true; }
-        assert(unsupported); // same unimplemented positive timeout as reference
+        runReadBuiltin(["-t", "0.5", "line"], null, false, mem);
+        assert(mem.lastStatus == 1 && mem.get("line").stringValue == ""); // EOF, not timeout
         foreach (bad; ["-1", "garbage", ""]) {
             bool rejected;
             try { runReadBuiltin(["-t", bad], null, false, mem); }
@@ -50,6 +48,44 @@ version (unittest) {
         auto mem = new Memory(input, File.tmpfile(), File.tmpfile());
         runReadBuiltin(["-t0"], null, false, mem);
         assert(mem.lastStatus == 1 && mem.getCell("REPLY") is null);
+    }
+
+    unittest {
+        import core.sys.posix.unistd : pipe, write, close, alarm;
+        import core.sys.posix.signal : SIGALRM;
+        import core.time : MonoTime, msecs;
+        alarm(5); // Catch a missing poll or an unbounded second read.
+        scope (exit) alarm(0);
+        int[2] descriptors;
+        assert(pipe(descriptors) == 0);
+        scope (exit) { close(descriptors[0]); close(descriptors[1]); }
+        auto selected = to!string(descriptors[0]);
+        auto mem = inputMemory("stdin\n");
+        mem.setShellVar("REPLY", Value.str("old"));
+        auto start = MonoTime.currTime;
+        runReadBuiltin(["-u", selected, "-t.02"], null, false, mem);
+        assert(mem.lastStatus == 128 + SIGALRM && mem.get("REPLY").stringValue == "");
+        assert(MonoTime.currTime - start >= msecs(19));
+
+        // The writer stays open. Preserve the partial record, including
+        // normal field splitting, without waiting for a newline or EOF.
+        assert(write(descriptors[1], "a b".ptr, 3) == 3);
+        runReadBuiltin(["-t", ".05", "-u", selected, "first", "last"], null, false, mem);
+        assert(mem.lastStatus == 128 + SIGALRM);
+        assert(mem.get("first").stringValue == "a" && mem.get("last").stringValue == "b");
+        assert(write(descriptors[1], "q\0".ptr, 2) == 2);
+        runReadBuiltin(["-t.05", "-N3", "-u", selected], null, false, mem);
+        assert(mem.lastStatus == 128 + SIGALRM && mem.get("REPLY").stringValue == "q\0");
+
+        // No descriptor ownership change, no buffered lookahead, and no
+        // previous timeout leaking into subsequent reads.
+        assert(write(descriptors[1], "one:two\n".ptr, 8) == 8);
+        runReadBuiltin(["-t1", "-d:", "-u", selected], null, false, mem);
+        assert(mem.lastStatus == 0 && mem.get("REPLY").stringValue == "one");
+        runReadBuiltin(["-N4", "-t1", "-u", selected], null, false, mem);
+        assert(mem.lastStatus == 0 && mem.get("REPLY").stringValue == "two\n");
+        runReadBuiltin(["-t1"], null, false, mem);
+        assert(mem.lastStatus == 0 && mem.get("REPLY").stringValue == "stdin");
     }
 
     unittest {

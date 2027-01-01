@@ -57,7 +57,7 @@ CompletionRequest parseCompletionRequest(string[] args) {
 
 enum CompletionAction {
     aliases, binding, builtins, command, directory, exported, file, helpTopic,
-    jobs, keyword, procedure, setOption, shellOption, signal, user, variable
+    jobs, keyword, procedure, setOption, shellOption, signal, stopped, user, variable
 }
 
 enum completionKeywords = "⟦ [[ ¬ ! for while until do done in case esac if fi then else elif function time " ~
@@ -194,7 +194,7 @@ private string completionActionDescription(CompletionAction action) {
     case CompletionAction.user: return "UserAction ";
     case CompletionAction.variable: return "VariablesAction ";
     case CompletionAction.binding, CompletionAction.builtins, CompletionAction.helpTopic,
-            CompletionAction.jobs, CompletionAction.keyword, CompletionAction.setOption,
+            CompletionAction.jobs, CompletionAction.stopped, CompletionAction.keyword, CompletionAction.setOption,
             CompletionAction.shellOption, CompletionAction.signal:
         return "FixedWordsAction ";
     }
@@ -234,7 +234,8 @@ CompletionAction namedCompletionAction(string name, string builtinName) {
     case "file": return CompletionAction.file;
     case "function": return CompletionAction.procedure;
     case "helptopic": return CompletionAction.helpTopic;
-    case "job", "stopped": return CompletionAction.jobs;
+    case "job": return CompletionAction.jobs;
+    case "stopped": return CompletionAction.stopped;
     case "keyword": return CompletionAction.keyword;
     case "setopt": return CompletionAction.setOption;
     case "shopt": return CompletionAction.shellOption;
@@ -312,9 +313,13 @@ CompletionSpec parseCompletionSpec(string[] args, Memory mem, out string[] comma
     return spec;
 }
 
-CompletionCandidate[] completionActionCandidates(CompletionAction action, string prefix, Memory mem) {
+CompletionCandidate[] completionActionCandidates(CompletionAction action, string prefix, Memory mem,
+        string decorator = "") {
+    import std.string : endsWith;
+    import yshd.bind : completionBindingNames;
     import yshd.help_data : canonicalTopicMetadata;
     import yshd.option_data : optionSpecs;
+    import yshd.traps : signalNames;
 
     if (action == CompletionAction.command) return completionCommands(prefix, mem);
     string[] names;
@@ -322,13 +327,22 @@ CompletionCandidate[] completionActionCandidates(CompletionAction action, string
     final switch (action) {
     case CompletionAction.command: assert(0);
     case CompletionAction.aliases: names = mem.aliases.keys; sort(names); break;
-    case CompletionAction.binding: names = ["vi-delete"]; break;
+    case CompletionAction.binding:
+        mem.requireImpure("Readline function lookups");
+        names = completionBindingNames(prefix);
+        break;
     case CompletionAction.builtins: names = completionBuiltinNames(); break;
     case CompletionAction.directory: names = completionPaths(prefix, true); path = true; break;
     case CompletionAction.exported: names = mem.completionExportNames(); break;
     case CompletionAction.file: names = completionPaths(prefix, false); path = true; break;
     case CompletionAction.helpTopic: names = canonicalTopicMetadata().keys; sort(names); break;
-    case CompletionAction.jobs: names = ["jobs-not-implemented"]; break;
+    case CompletionAction.jobs, CompletionAction.stopped:
+        // Job selectors are %N. A bare number selects a PID instead. The
+        // bundled bash_completion registrations already supply % with -P.
+        auto marker = decorator.endsWith("%") ? "" : "%";
+        foreach (id; mem.jobs.completionJobIds(action == CompletionAction.stopped))
+            names ~= marker ~ to!string(id);
+        break;
     case CompletionAction.keyword: names = completionKeywords.split(); sort(names); break;
     case CompletionAction.procedure: names = completionProcedureNames(mem); break;
     case CompletionAction.setOption, CompletionAction.shellOption:
@@ -337,7 +351,10 @@ CompletionCandidate[] completionActionCandidates(CompletionAction action, string
             if (option.builtin == builtinName) names ~= option.name;
         sort(names);
         break;
-    case CompletionAction.signal: names = ["TODO:signals"]; break;
+    case CompletionAction.signal:
+        // Same spellings and platform order as kill -l, without trap hooks.
+        foreach (item; signalNames()) names ~= "SIG" ~ item.name;
+        break;
     case CompletionAction.user: names = completionUserNames(prefix, mem); break;
     case CompletionAction.variable: names = mem.completionVariableNames(prefix); break;
     }
@@ -426,6 +443,75 @@ CompletionCandidate[] completionCommands(string prefix, Memory mem) {
         }
     }
     return matching;
+}
+
+version (Posix) unittest {
+    import yshd.jobs : ChildState;
+    import yshd.program : completeInteractiveLine, executeProgram;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram("complete -A stopped resume; complete -j choose; compgen -j", mem);
+    assert(mem.lastStatus == 1);
+    auto live = mem.jobs.add([101], 101, true, ["running"]);
+    auto pipeline = mem.jobs.add([201, 202], 201, true, ["left", "right"]);
+    pipeline.states[0] = ChildState.stopped;
+    mem.jobs.add([301], 301, false, ["private"]);
+    mem.jobs.add([401], 401, true, ["exited"]).states[0] = ChildState.done;
+    mem.jobs.add([501], 501, true, ["consumed"]).consumed = true;
+    executeProgram("compgen -A job; compgen -A stopped", mem);
+    assert(mem.lastStatus == 1); // One stage is still running.
+    pipeline.states[1] = ChildState.done;
+    executeProgram("compgen -A stopped; compgen -j -P '%' 2", mem);
+    assert(mem.lastStatus == 0);
+    assert(completeInteractiveLine("resume %", 8, mem) == ["resume %2 "]);
+    assert(completeInteractiveLine("choose %1", 9, mem) == ["choose %1 "]);
+    assert(mem.jobs.signalTarget("%1") == 101);
+    assert(mem.jobs.signalTarget("%2") == 201);
+    live.states[0] = ChildState.done;
+    assert(!completeInteractiveLine("choose %1", 9, mem).length);
+    mem.jobs = mem.jobs.forSubprogram();
+    assert(!completeInteractiveLine("resume %", 8, mem).length);
+    output.rewind();
+    assert(output.readln() == "%1\n");
+    assert(output.readln() == "%2\n");
+    assert(output.readln() == "%2\n");
+    assert(output.readln() == "%2\n");
+    assert(output.readln() == "");
+}
+
+version (Posix) unittest {
+    import yshd.program : completeInteractiveLine, executeProgram;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram(`
+        complete -A signal choose
+        compgen -A signal -X '*2' -P 'send=' SIGUSR
+        compgen -A signal SIGEXIT
+    `, mem);
+    assert(mem.lastStatus == 1);
+    assert(completeInteractiveLine("choose SIGTER", 13, mem) == ["choose SIGTERM "]);
+    output.rewind();
+    assert(output.readln() == "send=SIGUSR1\n");
+    assert(output.readln() == "");
+}
+
+version (Posix) unittest {
+    import core.sys.posix.dlfcn : dlclose;
+    import yshd.program : completeInteractiveLine, executeProgram;
+    import yshd.terminal_editor : openReadline;
+    auto output = File.tmpfile();
+    auto mem = new Memory(output, File.tmpfile());
+    executeProgram("complete -A binding key; compgen -b accept-line", mem);
+    if (auto library = openReadline()) {
+        scope (exit) dlclose(library);
+        assert(mem.lastStatus == 0);
+        assert(completeInteractiveLine("key beginning-of-l", 18, mem) == ["key beginning-of-line "]);
+        executeProgram("compgen -A binding nonexistent-readline-function", mem);
+        assert(mem.lastStatus == 1);
+        output.rewind();
+        assert(output.readln() == "accept-line\n");
+        assert(output.readln() == "");
+    } else assert(mem.lastStatus == 1);
 }
 
 version (Posix) unittest {

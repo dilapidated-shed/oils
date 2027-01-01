@@ -52,6 +52,33 @@ version (unittest) {
     }
 
     unittest {
+        import core.memory : GC;
+        import std.string : split, strip;
+        auto mem = memory();
+        ulong snapshot() {
+            executeProgram("pp gc-stats_", mem);
+            assert(mem.lastStatus == 0);
+            auto fields = contents(mem.errorFile).strip.split("\n")[$ - 1].split();
+            assert(fields.length == 5 && fields[0] == "gc");
+            ulong[] counters;
+            foreach (i, key; ["used_bytes", "free_bytes", "thread_allocated_bytes", "collections"]) {
+                auto pair = fields[i + 1].split("=");
+                assert(pair.length == 2 && pair[0] == key);
+                counters ~= to!ulong(pair[1]);
+            }
+            assert(counters[0] + counters[1] > 0);
+            assert(counters[3] <= GC.profileStats().numCollections);
+            return counters[2];
+        }
+        auto before = snapshot();
+        auto retained = new ubyte[128 * 1024];
+        auto floor = GC.stats().allocatedInCurrentThread;
+        auto after = snapshot();
+        assert(after >= floor && after >= before + retained.length);
+        assert(contents(mem.outputFile) == "");
+    }
+
+    unittest {
         isolated("strict builtin diagnostic stream", {
             auto mem = memory();
             mem.writeDiagnostic("completed");
@@ -186,7 +213,7 @@ version (unittest) {
                 assert(contents(mem.outputFile) == "status=0 error=3\n", command);
                 assert(contents(mem.errorFile) == "", command ~ ": output failure replaced an earlier typed error");
             }
-            foreach (command; ["json read <<< 'invalid'", "json8 read <<< 'invalid'", "pp cell_ absent",
+            foreach (command; ["json read <<< 'invalid'", "json8 read <<< 'invalid'", "pp cell_ absent", "pp gc-stats_",
                     "json write (1..<3)", "json8 write (1..<3)"]) {
                 auto mem = memory();
                 executeProgram("set +o errexit; try { error previous (code=17) }; try { " ~ command ~

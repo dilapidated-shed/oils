@@ -24,6 +24,7 @@ private alias GetMap = extern(C) void* function();
 private alias MapByName = extern(C) void* function(const(char)*);
 private alias SetMap = extern(C) void function(void*);
 private alias ListNames = extern(C) void function();
+private alias FunctionNames = extern(C) const(char)** function();
 private alias Dump = extern(C) void function(int);
 private alias ReadFile = extern(C) int function(const(char)*);
 private alias Parse = extern(C) int function(char*);
@@ -39,12 +40,36 @@ private T rl(T)(string name) {
     return cast(T)symbol;
 }
 
+private bool haveReadline() {
+    if (!library) library = openReadline();
+    return library !is null;
+}
+
 private void initialize() {
-    if (library !is null) return;
-    library = openReadline();
-    if (!library) throw new UsageError("bind: GNU Readline is unavailable");
+    static bool initialized;
+    if (initialized) return;
+    if (!haveReadline()) throw new UsageError("bind: GNU Readline is unavailable");
     *rl!(const(char)**)("readline_name") = "oils";
     rl!Simple("initialize")();
+    initialized = true;
+}
+
+// Enumerate the same functions as bind -l without initializing the terminal,
+// reading inputrc or switching the current keymap. Only the vector belongs
+// to the caller. Readline keeps ownership of the function names.
+package string[] completionBindingNames(string prefix) {
+    import std.string : startsWith;
+    if (!haveReadline()) return null;
+    rl!ListNames("initialize_funmap")();
+    auto names = rl!FunctionNames("funmap_names")();
+    if (!names) return null;
+    scope (exit) free(names);
+    string[] matching;
+    for (size_t i; names[i]; ++i) {
+        auto name = names[i].fromStringz();
+        if (name.startsWith(prefix)) matching ~= name.idup;
+    }
+    return matching;
 }
 
 private struct Request {
