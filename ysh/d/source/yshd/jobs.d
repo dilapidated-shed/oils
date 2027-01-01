@@ -380,6 +380,16 @@ class JobTable {
         return job.visible && !job.consumed && (!resumableOnly || !job.done());
     }
 
+    // Use the same selection rules as fg. A pipeline is stopped only when
+    // it has stopped members and no member is still running. Never wait for
+    // children here or expose inherited IDs that this shell cannot resolve.
+    package int[] completionJobIds(bool stoppedOnly) {
+        int[] ids;
+        foreach (job; jobs)
+            if (selectable(job, true) && (!stoppedOnly || !job.running())) ids ~= job.id;
+        return ids;
+    }
+
     private Job find(string word, bool resumableOnly = false) {
         if (!word.length || word[0] == '%') {
             if (!word.length || word == "%" || word == "%%" || word == "%+" || word == "%-") {
@@ -503,6 +513,43 @@ class JobTable {
                 mem.outputFile.writeln("PID ", pid, " status ", job.statuses[i]);
         }
         return 0;
+    }
+
+    /// Resume only groups created by this shell. Unlike fg, leave the
+    /// controlling terminal with the shell and retain the job for wait.
+    int background(string[] words, Memory mem) {
+        if (words.length && words[0] == "--") words = words[1 .. $];
+        if (!controlEnabled) {
+            mem.errorFile.writeln("bg: job control is disabled");
+            return 1;
+        }
+        if (!words.length) words = [""];
+        int status;
+        foreach (word; words) {
+            auto job = find(word, true);
+            // A zero group would address the shell, and -1 would address
+            // unrelated processes. Inherited jobs are never selectable.
+            if (job is null || job.group <= 1 || job.group == getpgrp()) {
+                mem.errorFile.writeln("bg: no such job", word.length ? " " ~ word : "");
+                status = 1;
+                continue;
+            }
+            bool stopped;
+            foreach (state; job.states) if (state == ChildState.stopped) stopped = true;
+            if (!stopped) continue;
+            if (kill(-job.group, SIGCONT) < 0) {
+                auto failure = errno;
+                mem.errorFile.writeln("bg: ", to!string(strerror(failure)));
+                status = 1;
+                continue;
+            }
+            foreach (ref state; job.states)
+                if (state == ChildState.stopped) state = ChildState.running;
+            mem.lastBackgroundPid = job.pidForWait();
+            if (mem.options.get("interactive"))
+                mem.errorFile.writef("[%%%d] PID %d Continued in background\n", job.id, job.group);
+        }
+        return status;
     }
 
     int foreground(string[] words, Memory mem) {

@@ -4,7 +4,7 @@ import std.stdio : File;
 import std.conv : to;
 import std.exception : ErrnoException;
 import std.string : toStringz;
-import core.stdc.errno : errno, EINTR;
+import core.stdc.errno : errno, EINTR, EAGAIN, EBADF;
 import core.stdc.string : strerror;
 import core.sys.posix.unistd : read;
 
@@ -57,6 +57,48 @@ class StreamReadError : Exception {
     this(int error) { super(to!string(strerror(error))); }
 }
 
+/// A positive OSH read timeout covers the entire record, including retries
+/// after traps. Never take over the shell's alarm or change shared fd flags.
+struct ReadDeadline {
+    import core.time : MonoTime;
+    private MonoTime start;
+    private double seconds;
+    bool timedOut;
+
+    this(double timeout) {
+        start = MonoTime.currTime;
+        seconds = timeout;
+    }
+
+    private bool waitForInput(int fd, void delegate() onInterrupt) {
+        import core.sys.posix.poll : poll, pollfd, POLLIN, POLLNVAL;
+        import std.math : ceil;
+        if (fd < 0) throw new StreamReadError(EBADF); // poll ignores negative fds
+        pollfd descriptor;
+        descriptor.fd = fd;
+        descriptor.events = POLLIN;
+        while (true) {
+            auto elapsed = (MonoTime.currTime.ticks - start.ticks) / cast(double)MonoTime.ticksPerSecond;
+            auto remaining = (seconds - elapsed) * 1000;
+            if (remaining <= 0) {
+                timedOut = true;
+                return false;
+            }
+            // Round up submillisecond waits and split very long waits.
+            int delay = remaining >= int.max ? int.max : cast(int)ceil(remaining);
+            int ready = poll(&descriptor, 1, delay);
+            if (ready < 0) {
+                if (errno != EINTR) throw new StreamReadError(errno);
+                if (onInterrupt !is null) onInterrupt();
+                continue;
+            }
+            if (!ready) continue;
+            if (descriptor.revents & POLLNVAL) throw new StreamReadError(EBADF);
+            return true; // read() distinguishes data, errors, and EOF on hangup
+        }
+    }
+}
+
 /// builtin/read_osh.py:ReadLineSlowly must leave following bytes on the
 /// descriptor for a subsequent external command. Stdio read-ahead cannot do
 /// that. Preserve arbitrary bytes and remove only the newline delimiter.
@@ -83,13 +125,16 @@ string readInputBytes(File input, long count = -1, void delegate() onInterrupt =
 }
 
 /// The caller owns fd; never make an intermediate stdio stream that can close it.
-string readInputFd(int fd, long count = -1, void delegate() onInterrupt = null) {
+string readInputFd(int fd, long count = -1, void delegate() onInterrupt = null,
+        ReadDeadline* deadline = null) {
     string result;
     char[4096] buffer;
     while (count != 0) {
         auto size = count < 0 || count > buffer.length ? buffer.length : cast(size_t)count;
+        if (deadline !is null && !deadline.waitForInput(fd, onInterrupt)) break;
         auto received = read(fd, buffer.ptr, size);
         if (received < 0) {
+            if (deadline !is null && errno == EAGAIN) continue;
             if (errno == EINTR) { if (onInterrupt !is null) onInterrupt(); continue; }
             throw new StreamReadError(errno);
         }
@@ -112,15 +157,17 @@ string readDelimited(File input, ubyte delimiter, out bool eof,
 /// Direct OSH descriptor reads preserve -u ownership and delimiter boundaries.
 string readDelimitedFd(int fd, ubyte delimiter, out bool eof,
         bool allowEscape = false, long maxCharacters = -1,
-        void delegate() onInterrupt = null) {
+        void delegate() onInterrupt = null, ReadDeadline* deadline = null) {
     eof = false;
     string result;
     bool escaped;
     long charactersRead;
     char character;
     while (maxCharacters < 0 || charactersRead < maxCharacters) {
+        if (deadline !is null && !deadline.waitForInput(fd, onInterrupt)) break;
         auto count = read(fd, &character, 1);
         if (count < 0) {
+            if (deadline !is null && errno == EAGAIN) continue;
             if (errno == EINTR) { if (onInterrupt !is null) onInterrupt(); continue; }
             throw new StreamReadError(errno);
         }

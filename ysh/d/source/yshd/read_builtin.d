@@ -7,13 +7,14 @@ import std.conv : to;
 import std.string : startsWith, strip;
 import core.stdc.errno : errno, EINTR, EBADF;
 import core.sys.posix.unistd : isatty;
-import core.sys.posix.termios : termios, tcflag_t, tcgetattr, tcsetattr, ICANON, ECHO, TCSANOW;
+import core.sys.posix.signal : SIGALRM;
+import core.sys.posix.termios : termios, tcflag_t, tcgetattr, tcsetattr, ICANON, ECHO, TCSANOW, VMIN, VTIME;
 import core.sys.posix.poll : poll, pollfd, POLLIN, POLLHUP, POLLERR, POLLNVAL;
 import yshd.expr : ParsedArguments, EvaluatedArguments;
-import yshd.io_stream : readRawLine, readInputBytes, readInputFd, readDelimitedFd, StreamReadError;
+import yshd.io_stream : readRawLine, readInputBytes, readInputFd, readDelimitedFd, StreamReadError, ReadDeadline;
 import yshd.split : IfsSplitter;
 import yshd.state : Memory, FramePlace;
-import yshd.value : Value, ValueKind, YshDict, UsageError, YshError, YshTypeError, FatalRuntimeError;
+import yshd.value : Value, ValueKind, YshDict, UsageError, YshError, YshTypeError;
 
 private Value readLines(string bytes, bool withEol) {
     Value[] lines;
@@ -222,10 +223,9 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
     if (hasTyped) throw new UsageError("read needs --all, --raw-line, or --num-bytes for typed args");
     inputFd = mem.physicalDescriptor(inputFd);
 
-    if (hasTimeout && timeout >= 0) {
-        // The retained reference only implements t=0. It polls stdin, even
+    if (hasTimeout && timeout == 0) {
+        // The retained reference polls stdin for t=0, even
         // with -u, and neither consumes input nor assigns a destination.
-        if (timeout != 0) throw new FatalRuntimeError("read -t isn't implemented (except t=0)");
         pollfd descriptor;
         descriptor.fd = mem.inputFile.fileno();
         descriptor.events = POLLIN;
@@ -239,12 +239,14 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
         return;
     }
 
+    bool timed = hasTimeout && timeout > 0;
     termios original;
     bool changedTerminal;
     scope (exit) if (changedTerminal) tcsetattr(inputFd, TCSANOW, &original);
     if (isatty(inputFd)) {
         tcflag_t disabled;
-        if (hasDelimiter || maxCharacters >= 0) disabled |= ICANON;
+        if (hasDelimiter || maxCharacters >= 0 || timed && (exactCount >= 0 || nulDelimited))
+            disabled |= ICANON;
         if (silent) disabled |= ECHO;
         if (prompt.length) { mem.errorFile.write(prompt); mem.errorFile.flush(); }
         if (disabled) {
@@ -255,6 +257,10 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
             }
             auto adjusted = original;
             adjusted.c_lflag &= ~disabled;
+            if (timed && !(adjusted.c_lflag & ICANON)) {
+                adjusted.c_cc[VMIN] = 1;
+                adjusted.c_cc[VTIME] = 0;
+            }
             if (tcsetattr(inputFd, TCSANOW, &adjusted) < 0) {
                 mem.errorFile.writeln("read: ", (new StreamReadError(errno)).msg);
                 mem.lastStatus = 1;
@@ -264,11 +270,17 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
         }
     }
 
+    // Preserve partial input on timeout. Report 128 + SIGALRM without
+    // delivering a signal or disturbing the caller's alarm and traps.
+    ReadDeadline timer;
+    if (timed) timer = ReadDeadline(timeout);
+    auto deadline = timed ? &timer : null;
+
     // builtin/read_osh.py:_Read: -N consumes exact raw bytes regardless of
     // -d and -n, writes the first name, and clears additional destinations.
     if (exactCount >= 0) {
         string contents;
-        try { contents = readInputFd(inputFd, exactCount, () { mem.traps.runPending(mem); }); }
+        try { contents = readInputFd(inputFd, exactCount, () { mem.traps.runPending(mem); }, deadline); }
         catch (StreamReadError error) {
             mem.errorFile.writeln("read: ", error.msg);
             mem.lastStatus = 1;
@@ -277,7 +289,8 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
         if (!names.length) names ~= "REPLY";
         mem.setShellVar(names[0], Value.str(contents));
         foreach (name; names[1 .. $]) mem.setShellVar(name, Value.str(""));
-        mem.lastStatus = contents.length == cast(size_t)exactCount ? 0 : 1;
+        mem.lastStatus = timer.timedOut ? 128 + SIGALRM :
+            contents.length == cast(size_t)exactCount ? 0 : 1;
         return;
     }
 
@@ -287,7 +300,7 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
     string contents;
     try {
         contents = readDelimitedFd(inputFd, endByte, eof, !raw, maxCharacters,
-            () { mem.traps.runPending(mem); });
+            () { mem.traps.runPending(mem); }, deadline);
     } catch (StreamReadError error) {
         mem.errorFile.writeln("read: ", error.msg);
         mem.lastStatus = 1;
@@ -309,7 +322,7 @@ void runReadBuiltin(string[] words, EvaluatedArguments arguments, bool hasTyped,
         // An empty input still sets the destination (including at EOF).
         mem.setShellVar(name, Value.str(index < parts.length ? parts[index] : ""));
     }
-    mem.lastStatus = eof ? 1 : 0;
+    mem.lastStatus = timer.timedOut ? 128 + SIGALRM : eof ? 1 : 0;
 }
 
 void runMapfileBuiltin(string[] words, Memory mem) {

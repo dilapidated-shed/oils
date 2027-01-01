@@ -38,7 +38,14 @@ def main():
     regressions = gate.check_regressions(fixture, expected, found)
     for entry in regressions:
         print("CURRENT CHECKPOINT REGRESSION {}:{} {} {} -> {}".format(*entry))
-    if regressions:
+    # The checkpoint predates positive timeouts and escaped trailing IFS
+    # whitespace. Neither historical failures nor reference alternatives
+    # should excuse losing a strict pass in the D interpreter.
+    missing = [case for (case, label), verdict in found.items()
+               if label == "native-osh" and verdict != "pass"]
+    if missing:
+        print("D read requires a strict pass for every case. Recheck", sorted(missing))
+    if regressions or missing:
         return 1
     session.complete()
     return 0

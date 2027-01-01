@@ -24,6 +24,7 @@ class IfsSplitter {
     private string[] fragments;
     private string characters;
     private string pendingWhitespace;
+    private size_t trailingWhitespace;
     bool allowEscape;
     bool globEscape;
     long maximumSplit = -1;
@@ -55,19 +56,26 @@ class IfsSplitter {
         if (state == State.whitespace) generateWord();
         else flushCharacters();
         fragments ~= source;
+        trailingWhitespace = 0;
         state = State.black;
     }
 
     void pushFragment(string source) {
         foreach (character; source) {
             if (state == State.escaped) {
-                // An escaped byte bypasses delimiter classification.
+                // An escaped byte is data even at the end of read's last field.
+                trailingWhitespace = 0;
             } else if (maximumSplit >= 0 && cast(long)words.length == maximumSplit + 1) {
                 if (allowEscape && character == '\\') { state = State.escaped; continue; }
-                if (whitespace.indexOf(character) >= 0 && state == State.start) {
-                    characters ~= character;
-                    continue;
-                }
+                // Count the trimmable suffix while escape information is
+                // still available. After unescaping, both kinds look alike.
+                if (whitespace.indexOf(character) >= 0) {
+                    ++trailingWhitespace;
+                    if (state == State.start) {
+                        characters ~= character;
+                        continue;
+                    }
+                } else trailingWhitespace = 0;
             } else if (allowEscape && character == '\\') {
                 if (state == State.whitespace) generateWord();
                 state = State.escaped;
@@ -96,8 +104,8 @@ class IfsSplitter {
             if (maximumSplit >= 0 && cast(long)words.length == maximumSplit + 2) {
                 auto last = words[$ - 1];
                 words.length--;
-                while (last.length && whitespace.indexOf(last[$ - 1]) >= 0) last = last[0 .. $ - 1];
-                words[$ - 1] ~= last;
+                words[$ - 1] ~= last[0 .. $ - trailingWhitespace];
+                trailingWhitespace = 0;
             }
             state = State.start;
         }
@@ -128,4 +136,23 @@ unittest {
     limited.maximumSplit = 1;
     limited.pushFragment(" a : b : c : ");
     assert(limited.finish() == ["a", "b : c :"]);
+}
+
+unittest {
+    // builtin-read case 63. The two escaped spaces make the intervening
+    // ordinary delimiter internal to the final field, so keep all three.
+    string[] fields(string source, bool escape = true, long limit = 1) {
+        auto splitter = new IfsSplitter("x \t");
+        splitter.maximumSplit = limit;
+        splitter.allowEscape = escape;
+        splitter.pushFragment(source);
+        return splitter.finish();
+    }
+    assert(fields("x\\  \\ ") == ["", "   "]);
+    assert(fields("x\\  \\   ") == ["", "   "]);
+    assert(fields("x\\    ") == ["", " "]);
+    assert(fields("a b c\\\t  ") == ["a", "b c\t"]);
+    assert(fields("a b c\\\t  ", false) == ["a", "b c\\"]);
+    assert(fields("a b c\\\t  ", true, -1) == ["a", "b", "c\t"]);
+    assert(fields("a b c\\\t  ", true, 0) == ["a b c\t"]);
 }
